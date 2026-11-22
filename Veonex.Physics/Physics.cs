@@ -1,5 +1,4 @@
 using BepuPhysics;
-using BepuPhysics.Collidables;
 using BepuUtilities.Memory;
 using Veonex.Core;
 using Veonex.Mathematics;
@@ -27,6 +26,7 @@ public sealed class Physics : IDisposable
 	private readonly PhysicsSolver _solver;
 
 	private readonly Dictionary<Guid, PhysicsObject> _objects = [];
+	private readonly HashSet<Guid> _seenEntities = [];
 
 	private readonly Dictionary<CollisionShapeKey, CachedCollisionShape>
 	_shapeCache = [];
@@ -288,7 +288,7 @@ public sealed class Physics : IDisposable
 
 	private void ReconcileScene(Scene scene)
 	{
-		HashSet<Guid> seen = [];
+		_seenEntities.Clear();
 
 		foreach (Entity entity in scene.Entities)
 		{
@@ -333,7 +333,7 @@ public sealed class Physics : IDisposable
 					? entity.Get<PhysicsBody>()
 					: null;
 
-			seen.Add(entity.Id);
+			_seenEntities.Add(entity.Id);
 
 			if (_objects.TryGetValue(
 					entity.Id,
@@ -413,10 +413,11 @@ public sealed class Physics : IDisposable
 				created);
 		}
 
-		foreach (KeyValuePair<Guid, PhysicsObject> pair
-				 in _objects.ToArray())
+		// .NET Core 3.0+ permits removing dictionary entries while enumerating.
+		// The .NET 11 runtime therefore needs no temporary key/value array here.
+		foreach (KeyValuePair<Guid, PhysicsObject> pair in _objects)
 		{
-			if (seen.Contains(pair.Key))
+			if (_seenEntities.Contains(pair.Key))
 				continue;
 
 			RemoveObject(pair.Value);
@@ -835,10 +836,12 @@ public sealed class Physics : IDisposable
 
 		_disposed = true;
 
-		foreach (PhysicsObject obj in _objects.Values.ToArray())
+		// RemoveObject does not mutate _objects, so no snapshot is required.
+		foreach (PhysicsObject obj in _objects.Values)
 			RemoveObject(obj);
 
 		_objects.Clear();
+		_seenEntities.Clear();
 
 		_solver.Dispose();
 
