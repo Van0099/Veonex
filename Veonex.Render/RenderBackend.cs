@@ -31,9 +31,11 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private readonly GpuTextureCompressor? _gpuTextureCompressor;
 
-	private readonly Shader[] _shaders;
-	private readonly Pipeline _pipeline;
-	private readonly Pipeline _transparentPipeline;
+	private readonly Dictionary<string, ShaderProgramResources> _shaderCache =
+		new(ShaderPathComparer);
+	private readonly Dictionary<string, string> _resolvedShaderPaths =
+		new(StringComparer.Ordinal);
+	private readonly string _defaultShaderPath;
 
 	private readonly Shader[] _skyShaders;
 	private readonly Pipeline _skyPipeline;
@@ -407,6 +409,8 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		public DeviceBuffer Buffer { get; }
 		public ResourceSet ResourceSet { get; }
+		public MaterialBuffer LastUploadedBuffer { get; set; }
+		public bool HasUploadedBuffer { get; set; }
 
 		public MaterialResources(
 			DeviceBuffer buffer,
@@ -423,20 +427,59 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 	}
 
+	/// <summary>
+	/// Owns the GPU shaders and the opaque/transparent pipelines for one .ves file.
+	/// </summary>
+	private sealed class ShaderProgramResources : IDisposable
+	{
+		public string Path { get; }
+		public Shader[] Shaders { get; }
+		public Pipeline OpaquePipeline { get; }
+		public Pipeline TransparentPipeline { get; }
+
+		public ShaderProgramResources(
+			string path,
+			Shader[] shaders,
+			Pipeline opaquePipeline,
+			Pipeline transparentPipeline)
+		{
+			Path = path;
+			Shaders = shaders;
+			OpaquePipeline = opaquePipeline;
+			TransparentPipeline = transparentPipeline;
+		}
+
+		public void Dispose()
+		{
+			TransparentPipeline.Dispose();
+			OpaquePipeline.Dispose();
+
+			foreach (Shader shader in Shaders)
+				shader.Dispose();
+		}
+	}
+
+	private static readonly StringComparer ShaderPathComparer =
+		OperatingSystem.IsWindows()
+			? StringComparer.OrdinalIgnoreCase
+			: StringComparer.Ordinal;
+
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct CameraBuffer
 	{
 		public Matrix4x4 ViewProjection;
+		public Vector4 TimeData;
 
-		public CameraBuffer(Matrix4x4 viewProjection)
+		public CameraBuffer(Matrix4x4 viewProjection, float time = 0f)
 		{
 			ViewProjection = viewProjection;
+			TimeData = new Vector4(time, 0f, 0f, 0f);
 		}
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
-	private struct MaterialBuffer
+	private struct MaterialBuffer : IEquatable<MaterialBuffer>
 	{
 		public Vector4 AlbedoColor;
 		public Vector4 EmissionColor;
@@ -467,6 +510,18 @@ public sealed unsafe class RenderBackend : IDisposable
 				offset.X,
 				offset.Y);
 		}
+
+		public bool Equals(MaterialBuffer other) =>
+			AlbedoColor.Equals(other.AlbedoColor) &&
+			EmissionColor.Equals(other.EmissionColor) &&
+			Parameters.Equals(other.Parameters) &&
+			TextureTransform.Equals(other.TextureTransform);
+
+		public override bool Equals(object? obj) =>
+			obj is MaterialBuffer other && Equals(other);
+
+		public override int GetHashCode() =>
+			HashCode.Combine(AlbedoColor, EmissionColor, Parameters, TextureTransform);
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -789,12 +844,8 @@ public sealed unsafe class RenderBackend : IDisposable
 				_skyLayout,
 				_skyBuffer));
 
-		string shaderPath = Path.Combine(
-			AppContext.BaseDirectory,
-			"Shaders",
-			"Basic.ves");
-
-		_shaders = ShaderLoader.Load(Factory, shaderPath);
+		_defaultShaderPath = ResolveShaderPath("Basic");
+		_ = GetOrCreateShaderProgram(_defaultShaderPath);
 
 		string skyShaderPath = Path.Combine(
 			AppContext.BaseDirectory,
@@ -803,8 +854,6 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		_skyShaders = ShaderLoader.Load(Factory, skyShaderPath);
 
-		_pipeline = CreatePipeline(transparent: false);
-		_transparentPipeline = CreatePipeline(transparent: true);
 		_skyPipeline = CreateSkyPipeline();
 		Logger.Info("Renderer", "Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
 
@@ -1377,7 +1426,140 @@ public sealed unsafe class RenderBackend : IDisposable
 		return Factory.CreateGraphicsPipeline(description);
 	}
 
-	private Pipeline CreatePipeline(bool transparent)
+	/// <summary>
+	/// Resolves shader names and relative paths against the output Shaders directory.
+	/// </summary>
+	private static string ResolveShaderPath(string shader)
+	{
+		if (string.IsNullOrWhiteSpace(shader))
+			throw new ArgumentException("Material shader cannot be empty.", nameof(shader));
+
+		string value = shader.Trim();
+		List<string> candidates = new(6);
+
+		if (Path.IsPathRooted(value))
+		{
+			AddShaderPathCandidate(candidates, value);
+		}
+		else
+		{
+			string baseDirectory = AppContext.BaseDirectory;
+			AddShaderPathCandidate(candidates, Path.Combine(baseDirectory, "Shaders", value));
+			AddShaderPathCandidate(candidates, Path.Combine(baseDirectory, value));
+			AddShaderPathCandidate(candidates, value);
+		}
+
+		foreach (string candidate in candidates)
+		{
+			if (File.Exists(candidate))
+				return Path.GetFullPath(candidate);
+		}
+
+		throw new FileNotFoundException(
+			$"Material shader '{shader}' was not found. Searched: {string.Join("; ", candidates)}",
+			candidates.Count > 0 ? candidates[0] : value);
+	}
+
+	private static void AddShaderPathCandidate(List<string> candidates, string path)
+	{
+		string fullPath = Path.GetFullPath(path);
+		if (!candidates.Contains(fullPath, ShaderPathComparer))
+			candidates.Add(fullPath);
+
+		if (string.IsNullOrEmpty(Path.GetExtension(path)))
+		{
+			string withExtension = Path.GetFullPath(path + ".ves");
+			if (!candidates.Contains(withExtension, ShaderPathComparer))
+				candidates.Add(withExtension);
+		}
+	}
+
+	private string ResolveMaterialShaderPath(string shader)
+	{
+		if (_resolvedShaderPaths.TryGetValue(shader, out string? cachedPath))
+			return cachedPath;
+
+		string resolvedPath = ResolveShaderPath(shader);
+		_resolvedShaderPaths.Add(shader, resolvedPath);
+		return resolvedPath;
+	}
+
+	/// <summary>
+	/// Loads a .ves file once and keeps both pipeline variants alive until renderer disposal.
+	/// </summary>
+	private ShaderProgramResources GetOrCreateShaderProgram(string shader)
+	{
+		string path = ResolveMaterialShaderPath(shader);
+		if (_shaderCache.TryGetValue(path, out ShaderProgramResources? existing))
+			return existing;
+
+		Shader[] shaders = ShaderLoader.Load(Factory, path);
+		Pipeline? opaquePipeline = null;
+		Pipeline? transparentPipeline = null;
+
+		try
+		{
+			opaquePipeline = CreatePipeline(shaders, transparent: false);
+			transparentPipeline = CreatePipeline(shaders, transparent: true);
+
+			ShaderProgramResources resources = new(
+				path,
+				shaders,
+				opaquePipeline,
+				transparentPipeline);
+
+			_shaderCache.Add(path, resources);
+			Logger.Info("Shaders", $"Loaded material shader: {path}");
+			return resources;
+		}
+		catch
+		{
+			transparentPipeline?.Dispose();
+			opaquePipeline?.Dispose();
+			foreach (Shader shaderObject in shaders)
+				shaderObject.Dispose();
+			throw;
+		}
+	}
+
+	/// <summary>
+	/// Creates shader programs before command recording so pipeline creation never occurs inside a render pass.
+	/// </summary>
+	private void PrepareShaderProgramsForFrame()
+	{
+		foreach (DrawBatch batch in _drawBatches.Values)
+		{
+			if (batch.InstanceCount > 0)
+				_ = GetOrCreateShaderProgram(batch.Material.Shader);
+		}
+
+		foreach (TransparentBatch batch in _sortedTransparentBatches)
+		{
+			if (batch.InstanceCount > 0)
+				_ = GetOrCreateShaderProgram(batch.Material.Shader);
+		}
+	}
+
+	/// <summary>
+	/// Uses the legacy Hi-Z depth pass only when its undeformed geometry matches the active shader geometry.
+	/// </summary>
+	private bool AreOpaqueBatchesUsingDefaultShader()
+	{
+		foreach (DrawBatch batch in _drawBatches.Values)
+		{
+			if (batch.InstanceCount == 0)
+				continue;
+
+			string batchShaderPath = ResolveMaterialShaderPath(batch.Material.Shader);
+			if (!ShaderPathComparer.Equals(batchShaderPath, _defaultShaderPath))
+				return false;
+		}
+
+		return true;
+	}
+
+	/// <summary>Creates a pipeline variant using the common camera, material, lighting and instance layouts.</summary>
+	private Pipeline CreatePipeline(Shader[] shaders, bool transparent)
 	{
 		VertexLayoutDescription positionLayout = new(
 			new VertexElementDescription(
@@ -1443,7 +1625,7 @@ public sealed unsafe class RenderBackend : IDisposable
 				uvLayout,
 				instanceLayout
 			],
-			_shaders);
+			shaders);
 
 		RasterizerStateDescription rasterizer = new(
 			FaceCullMode.Back,
@@ -1520,6 +1702,8 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		if (!frame.HasVisibleInstances && !hasUI)
 			return;
+
+		PrepareShaderProgramsForFrame();
 
 		DirectionalLightData light = FindDirectionalLight(scene);
 		frame.ShadowsEnabled =
@@ -1609,8 +1793,11 @@ public sealed unsafe class RenderBackend : IDisposable
 		int totalInstanceCount = CountVisibleInstances();
 		int opaqueInstanceCount = PackInstanceData(totalInstanceCount);
 
+		// Custom vertex shaders may deform geometry; until matching depth variants exist, keep Hi-Z conservative.
 		bool useOcclusionCulling =
-			_occlusionCullingSupported && opaqueInstanceCount >= 64;
+			_occlusionCullingSupported &&
+			opaqueInstanceCount >= 64 &&
+			AreOpaqueBatchesUsingDefaultShader();
 
 		return new FrameContext
 		{
@@ -2087,7 +2274,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 
 		_graphicsDevice.UpdateBuffer(
-			_cameraBuffer, 0, new CameraBuffer(frame.ViewProjection));
+			_cameraBuffer,
+			0,
+			new CameraBuffer(frame.ViewProjection, (float)time));
 
 		_graphicsDevice.UpdateBuffer(
 			_occlusionCameraBuffer, 0, new CameraBuffer(frame.OcclusionViewProjection));
@@ -2227,17 +2416,29 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private void RecordOpaquePass(FrameContext frame)
 	{
-		_commandList.SetPipeline(_pipeline);
-		_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
-		_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+		Pipeline? boundPipeline = null;
+		Guid boundMaterialId = Guid.Empty;
 
-		foreach (KeyValuePair<BatchKey, DrawBatch> pair in _drawBatches)
+		foreach (DrawBatch batch in _drawBatches.Values)
 		{
-			DrawBatch batch = pair.Value;
 			if (batch.InstanceCount == 0)
 				continue;
 
-			BindMaterial(batch.Material);
+			ShaderProgramResources program = GetOrCreateShaderProgram(batch.Material.Shader);
+			if (!ReferenceEquals(boundPipeline, program.OpaquePipeline))
+			{
+				_commandList.SetPipeline(program.OpaquePipeline);
+				_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
+				_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+				boundPipeline = program.OpaquePipeline;
+				boundMaterialId = Guid.Empty;
+			}
+
+			if (boundMaterialId != batch.Material.Id)
+			{
+				BindMaterial(batch.Material);
+				boundMaterialId = batch.Material.Id;
+			}
 
 			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
 			BindMeshVertices(meshBuffer, batch.InstanceStart);
@@ -2273,13 +2474,26 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (_sortedTransparentBatches.Count == 0)
 			return;
 
-		_commandList.SetPipeline(_transparentPipeline);
-		_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
-		_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+		Pipeline? boundPipeline = null;
+		Guid boundMaterialId = Guid.Empty;
 
 		foreach (TransparentBatch batch in _sortedTransparentBatches)
 		{
-			BindMaterial(batch.Material);
+			ShaderProgramResources program = GetOrCreateShaderProgram(batch.Material.Shader);
+			if (!ReferenceEquals(boundPipeline, program.TransparentPipeline))
+			{
+				_commandList.SetPipeline(program.TransparentPipeline);
+				_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
+				_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+				boundPipeline = program.TransparentPipeline;
+				boundMaterialId = Guid.Empty;
+			}
+
+			if (boundMaterialId != batch.Material.Id)
+			{
+				BindMaterial(batch.Material);
+				boundMaterialId = batch.Material.Id;
+			}
 
 			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
 			BindMeshVertices(meshBuffer, batch.InstanceStart);
@@ -2295,6 +2509,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 	}
 
+	/// <summary>Updates a material GPU buffer only when its parameters have actually changed.</summary>
 	private void BindMaterial(Material material)
 	{
 		MaterialResources resources = GetOrCreateMaterialResources(material);
@@ -2319,17 +2534,22 @@ public sealed unsafe class RenderBackend : IDisposable
 			(float)material.Offset.X,
 			(float)material.Offset.Y);
 
-		_graphicsDevice.UpdateBuffer(
-			resources.Buffer,
-			0,
-			new MaterialBuffer(
-				albedoColor,
-				(float)material.Opacity,
-				emissionColor,
-				(float)material.EmissionStrength,
-				material.TextureTiling,
-				tiling,
-				offset));
+		MaterialBuffer materialBuffer = new(
+			albedoColor,
+			(float)material.Opacity,
+			emissionColor,
+			(float)material.EmissionStrength,
+			material.TextureTiling,
+			tiling,
+			offset);
+
+		if (!resources.HasUploadedBuffer ||
+			!resources.LastUploadedBuffer.Equals(materialBuffer))
+		{
+			_graphicsDevice.UpdateBuffer(resources.Buffer, 0, materialBuffer);
+			resources.LastUploadedBuffer = materialBuffer;
+			resources.HasUploadedBuffer = true;
+		}
 
 		_commandList.SetGraphicsResourceSet(1, resources.ResourceSet);
 	}
@@ -2789,7 +3009,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		double cameraY,
 		double cameraZ)
 	{
-		// Важно: сначала вычитаем абсолютные позиции в double и только потом приводим к float.
+		// Subtract absolute positions in double precision before converting to float.
 		Vector3 position = new(
 			(float)(transform.Position.X - cameraX),
 			(float)(transform.Position.Y - cameraY),
@@ -2865,7 +3085,7 @@ public sealed unsafe class RenderBackend : IDisposable
 			(float)upD.Y,
 			(float)upD.Z);
 
-		// Камера находится в начале относительной системы координат.
+		// The camera is positioned at the origin of the camera-relative coordinate system.
 		return Matrix4x4.CreateLookAt(
 			Vector3.Zero,
 			forward,
@@ -2970,8 +3190,10 @@ public sealed unsafe class RenderBackend : IDisposable
 		_textureUploadCommandList.Dispose();
 		_lightingResourceSet.Dispose();
 
-		_pipeline.Dispose();
-		_transparentPipeline.Dispose();
+		foreach (ShaderProgramResources program in _shaderCache.Values)
+			program.Dispose();
+		_shaderCache.Clear();
+
 		_skyPipeline.Dispose();
 		_shadowPipeline?.Dispose();
 		if (_shadowShaders != null)
@@ -2988,9 +3210,6 @@ public sealed unsafe class RenderBackend : IDisposable
 		_shadowBatches.Clear();
 
 		DisposeOcclusionResources();
-
-		foreach (Shader shader in _shaders)
-			shader.Dispose();
 
 		foreach (Shader shader in _skyShaders)
 			shader.Dispose();
