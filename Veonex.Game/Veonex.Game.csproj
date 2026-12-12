@@ -7,6 +7,14 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+	<PropertyGroup Condition="'$(VeonexRenderDiagnostics)' == 'true'">
+		<DefineConstants>$(DefineConstants);VEONEX_RENDER_DIAGNOSTICS</DefineConstants>
+	</PropertyGroup>
+
+	<PropertyGroup Condition="'$(Configuration)' == 'Debug'">
+		<DefineConstants>$(DefineConstants);VEONEX_RENDER_DIAGNOSTICS</DefineConstants>
+	</PropertyGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\Veonex.Assets\Veonex.Assets.csproj" />
     <ProjectReference Include="..\Veonex.Core\Veonex.Core.csproj" />

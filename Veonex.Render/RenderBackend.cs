@@ -7,6 +7,10 @@ using Veonex.Mathematics;
 using UIDocument = Veonex.UI.UIDocument;
 using Veonex.Core.Logging;
 using Veonex.Render.TextureCompression;
+#if VEONEX_RENDER_DIAGNOSTICS
+using System.Diagnostics;
+using Veonex.Render.Diagnostics;
+#endif
 
 namespace Veonex.Render;
 
@@ -168,6 +172,14 @@ public sealed unsafe class RenderBackend : IDisposable
 	private bool _disposed;
 	private long _lastDrawCallLogTime;
 
+#if VEONEX_RENDER_DIAGNOSTICS
+	/// <summary>
+	/// Statistics for the most recently completed frame.
+	/// Available only when VEONEX_RENDER_DIAGNOSTICS is enabled at build time.
+	/// </summary>
+	public RenderStatistics LastFrameStatistics { get; private set; }
+#endif
+
 	public ResourceFactory Factory =>
 		_graphicsDevice.ResourceFactory;
 
@@ -194,6 +206,12 @@ public sealed unsafe class RenderBackend : IDisposable
 		public int ShadowInstanceCount;
 
 		public bool ShadowsEnabled;
+
+#if VEONEX_RENDER_DIAGNOSTICS
+		public double SceneCollectionMs;
+		public double TransparentSortMs;
+		public double InstancePackingMs;
+#endif
 
 		public Matrix4x4 ShadowViewProjection = Matrix4x4.Identity;
 
@@ -2203,22 +2221,48 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (_renderWidth <= 0 || _renderHeight <= 0)
 			return;
 
+#if VEONEX_RENDER_DIAGNOSTICS
+		long cpuFrameStart = Stopwatch.GetTimestamp();
+		long stageStart;
+#endif
+
 		FrameContext frame = PrepareFrameContext(
 			scene,
 			camera,
 			time);
 
+#if VEONEX_RENDER_DIAGNOSTICS
+		double framePreparationMs =
+			Stopwatch.GetElapsedTime(cpuFrameStart).TotalMilliseconds;
+
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		bool hasUI =
 			uiDocument is not null &&
 			_uiRenderer.Prepare(
 				uiDocument,
 				_renderWidth,
 				_renderHeight);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double uiPreparationMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		PrepareShaderProgramsForFrame();
+#if VEONEX_RENDER_DIAGNOSTICS
+		double shaderPreparationMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		DirectionalLightData light = FindDirectionalLight(scene);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double directionalLightSearchMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		frame.ShadowsEnabled =
 			_shadowMapSupported &&
 			frame.HasVisibleInstances &&
@@ -2250,14 +2294,24 @@ public sealed unsafe class RenderBackend : IDisposable
 		{
 			ResetShadowBatches();
 		}
+#if VEONEX_RENDER_DIAGNOSTICS
+		double shadowPreparationMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		UploadFrameBuffers(frame, time);
 
 		UpdateLighting(
 			light,
 			frame.ShadowsEnabled,
 			frame.ShadowViewProjection);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double bufferUploadMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		_commandList.Begin();
 
 		if (frame.ShadowsEnabled)
@@ -2271,9 +2325,65 @@ public sealed unsafe class RenderBackend : IDisposable
 			hasUI);
 
 		_commandList.End();
+#if VEONEX_RENDER_DIAGNOSTICS
+		double commandRecordingMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		_graphicsDevice.SubmitCommands(_commandList);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double submitCommandsMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
+
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		_graphicsDevice.SwapBuffers();
+#if VEONEX_RENDER_DIAGNOSTICS
+		double swapBuffersMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
+
+		LastFrameStatistics = new RenderStatistics
+		{
+			RenderFrameCpuTimeMs = Stopwatch.GetElapsedTime(cpuFrameStart).TotalMilliseconds,
+			FramePreparationMs = framePreparationMs,
+			SceneCollectionMs = frame.SceneCollectionMs,
+			TransparentSortMs = frame.TransparentSortMs,
+			InstancePackingMs = frame.InstancePackingMs,
+			UiPreparationMs = uiPreparationMs,
+			ShaderPreparationMs = shaderPreparationMs,
+			DirectionalLightSearchMs = directionalLightSearchMs,
+			ShadowPreparationMs = shadowPreparationMs,
+			BufferUploadMs = bufferUploadMs,
+			CommandRecordingMs = commandRecordingMs,
+			SubmitCommandsMs = submitCommandsMs,
+			SwapBuffersMs = swapBuffersMs,
+
+			VisibleInstanceCount = frame.TotalInstanceCount,
+			OpaqueInstanceCount = frame.OpaqueInstanceCount,
+			TransparentInstanceCount =
+				frame.TotalInstanceCount - frame.OpaqueInstanceCount,
+			ShadowInstanceCount = frame.ShadowInstanceCount,
+
+			OpaqueBatchCount = frame.OpaqueDrawCalls,
+			TransparentBatchCount = _sortedTransparentBatches.Count,
+
+			SkyDrawCalls = frame.SkyDrawCalls,
+			ShadowDrawCalls = frame.ShadowDrawCalls,
+			OpaqueDrawCalls = frame.OpaqueDrawCalls,
+			TransparentDrawCalls = frame.TransparentDrawCalls,
+
+			MeshCacheCount = _meshCache.Count,
+			MaterialCacheCount = _materialCache.Count,
+			TextureCacheCount = _textureCache.Count,
+
+			InstanceBufferCapacity = _instanceBufferCapacity,
+			ShadowInstanceBufferCapacity = _shadowInstanceBufferCapacity,
+
+			OcclusionCullingUsed = frame.UseOcclusionCulling,
+			ShadowsUsed = frame.ShadowsEnabled
+		};
+#endif
 
 		LogDrawCalls(frame);
 	}
@@ -2334,20 +2444,38 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		ResetBatchCaches();
 
+#if VEONEX_RENDER_DIAGNOSTICS
+		long stageStart = Stopwatch.GetTimestamp();
+#endif
 		CollectVisibleInstances(
 			scene,
 			cameraX,
 			cameraY,
 			cameraZ,
 			frustumPlanes);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double sceneCollectionMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		SortTransparentBatches();
-
+#if VEONEX_RENDER_DIAGNOSTICS
+		double transparentSortMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
+#endif
 		int totalInstanceCount =
 			CountVisibleInstances();
 
+#if VEONEX_RENDER_DIAGNOSTICS
+		stageStart = Stopwatch.GetTimestamp();
+#endif
 		int opaqueInstanceCount =
 			PackInstanceData(totalInstanceCount);
+#if VEONEX_RENDER_DIAGNOSTICS
+		double instancePackingMs =
+			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
+#endif
 
 		// Custom vertex shaders may deform geometry; until matching depth variants exist, keep Hi-Z conservative.
 		bool useOcclusionCulling =
@@ -2365,7 +2493,12 @@ public sealed unsafe class RenderBackend : IDisposable
 			TotalInstanceCount = totalInstanceCount,
 			OpaqueInstanceCount = opaqueInstanceCount,
 
-			UseOcclusionCulling = useOcclusionCulling
+			UseOcclusionCulling = useOcclusionCulling,
+#if VEONEX_RENDER_DIAGNOSTICS
+			SceneCollectionMs = sceneCollectionMs,
+			TransparentSortMs = transparentSortMs,
+			InstancePackingMs = instancePackingMs
+#endif
 		};
 	}
 

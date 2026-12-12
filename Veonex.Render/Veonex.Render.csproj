@@ -5,6 +5,11 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
 	  <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <VeonexRenderDiagnostics Condition="'$(VeonexRenderDiagnostics)' == ''">true</VeonexRenderDiagnostics>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(VeonexRenderDiagnostics)' == 'true'">
+    <DefineConstants>$(DefineConstants);VEONEX_RENDER_DIAGNOSTICS</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
