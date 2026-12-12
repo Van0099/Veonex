@@ -105,7 +105,7 @@ try
 		.ToList();
 	Mesh modelMesh = loadedMeshes[0];
 
-	const string texBasic = "assets/textures/prototype.png";
+	const string texBasic = "assets/textures/ground.png";
 
 	Material basicMat = new("Basic", "Basic", 
 		new DVector4(1, 1, 1, 1), 
@@ -113,73 +113,61 @@ try
 		textureTiling: true, 
 		tiling: new DVector2(10.0, 10.0));
 
+	using Terrain terrain = new(
+		scene,
+		basicMat,
+		chunkSize: 64.0,
+		resolution: 32,
+		renderDistance: 6,
+		textureRepeat: 12.0);
+
+	const string wheatModelPath = "assets/models/wheat.glb";
+
+	IReadOnlyList<Mesh> wheatMeshes = ModelLoader.Load(wheatModelPath);
+
+	Material wheatMaterial = new(
+		"WheatMaterial",
+		"Wheat",
+		new DVector4(1.0, 1.0, 1.0, 1.0));
+
+	using WheatField wheatField = new(
+		scene,
+		terrain,
+		wheatMeshes,
+		wheatMaterial,
+		new WheatFieldSettings
+		{
+			CenterX = 0.0,
+			CenterZ = 0.0,
+
+			Width = 40.0,
+			Depth = 40.0,
+
+			Spacing = 0.55,
+			Jitter = 0.35,
+			EmptyCellProbability = 0.04,
+
+			MinimumScale = 0.9,
+			MaximumScale = 1.1,
+
+			Seed = 0xD1B54A32D192ED03UL
+		});
+
+	Console.WriteLine(
+		$"Wheat field generated: {wheatField.PlantCount} plants, " +
+		$"{wheatField.RenderObjectCount} render objects.");
+
 	Material[] texturedMats = [basicMat];
 
 	Material[] brickMaterials =
 	[
-		new("BrickRed",    "Basic", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickGreen",  "Basic", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickBlue",   "Basic", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
-		new("BrickYellow", "Basic", new DVector4(1.0, 1.0, 0.2, 1.0), "assets/textures/brick.png")
+		new("BrickRed",    "Wheat", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickGreen",  "Wheat", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickBlue",   "Wheat", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
+		new("BrickYellow", "Wheat", new DVector4(1.0, 1.0, 0.2, 1.0), "assets/textures/brick.png")
 	];
 
-	// Floor
-	Entity floor = scene.Add("Floor");
-	Transform floorTransform = floor.Add<Transform>();
-	floorTransform.Position = DVector3.Zero;
-	floorTransform.Scale = new DVector3(50, 1, 50);
-
-	MeshRenderer floorRenderer = floor.Add<MeshRenderer>();
-	floorRenderer.Mesh = cubeMesh;
-	floorRenderer.Material = basicMat;
-
-	Collider floorCollider = floor.Add<Collider>();
-	floorCollider.SimpleGeometry = true;
-
-	const double floorSize = 50;
-	const double wallHeight = 5;
-	const double wallThickness = 1;
-
-	double offset = floorSize / 2 + wallThickness / 2;
-	double wallCenterY = wallHeight / 2 + 0.5;
-
-	(string name, DVector3 pos, DVector3 scale)[] walls =
-	[
-		("WallNorth", new DVector3(0, wallCenterY,  offset), new DVector3(floorSize + wallThickness * 2, wallHeight, wallThickness)),
-		("WallSouth", new DVector3(0, wallCenterY, -offset), new DVector3(floorSize + wallThickness * 2, wallHeight, wallThickness)),
-		("WallEast",  new DVector3( offset, wallCenterY, 0), new DVector3(wallThickness, wallHeight, floorSize)),
-		("WallWest",  new DVector3(-offset, wallCenterY, 0), new DVector3(wallThickness, wallHeight, floorSize)),
-	];
-
-	foreach (var (name, pos, scale) in walls)
-	{
-		Entity wall = scene.Add(name);
-
-		Transform wallTransform = wall.Add<Transform>();
-		wallTransform.Position = pos;
-		wallTransform.Scale = scale;
-
-		MeshRenderer wallRenderer = wall.Add<MeshRenderer>();
-		wallRenderer.Mesh = cubeMesh;
-		wallRenderer.Material = basicMat;
-
-		Collider wallCollider = wall.Add<Collider>();
-		wallCollider.SimpleGeometry = true;
-	}
-
-	Entity rampEntity = scene.Add("Ramp");
-
-	Transform rampTransform = rampEntity.Add<Transform>();
-	rampTransform.Position = new DVector3(0.0, 1.0, 0.0);
-	rampTransform.Scale = new DVector3(2.0, 2.0, 2.0);
-
-	MeshRenderer rampRenderer = rampEntity.Add<MeshRenderer>();
-	rampRenderer.Mesh = modelMesh;
-	rampRenderer.Material = basicMat;
-
-	Collider rampCollider = rampEntity.Add<Collider>();
-
-	const int boxesPerCorner = 5;
+	const int boxesPerCorner = 4;
 	const int randomBoxCount = 25;
 	const double cornerDistance = 30.0;
 	const double cornerHeight = 10.0;
@@ -228,7 +216,10 @@ try
 	Entity playerEntity = scene.Add("Player");
 
 	Transform playerTransform = playerEntity.Add<Transform>();
-	playerTransform.Position = new DVector3(0.0, 2, 0);
+	playerTransform.Position = new DVector3(
+	0.0,
+	terrain.GetHeight(0.0, 0.0) + 2.0,
+	0.0);
 	playerTransform.Scale = new DVector3(0.7, 0.9, 0.7);
 
 	Mesh capsuleMesh = CapsuleMeshTemplate.Create(
@@ -264,6 +255,8 @@ try
 
 	Camera camera = cameraEntity.Add<Camera>();
 	camera.AspectRatio = (double)parameters.Width / parameters.Height;
+
+	terrain.Update(playerTransform.Position);
 
 	physics.Update(scene, 0.0);
 
@@ -392,6 +385,9 @@ try
 			renderer.ToggleFullscreen();
 
 		scene.Update(deltaTime);
+
+		terrain.Update(playerTransform.Position);
+
 		physics.Update(scene, deltaTime);
 		playerController.UpdateCamera();
 
