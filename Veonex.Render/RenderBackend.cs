@@ -33,8 +33,10 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private readonly Dictionary<string, ShaderProgramResources> _shaderCache =
 		new(ShaderPathComparer);
+
 	private readonly Dictionary<string, string> _resolvedShaderPaths =
 		new(StringComparer.Ordinal);
+
 	private readonly string _defaultShaderPath;
 
 	private readonly Shader[] _skyShaders;
@@ -50,21 +52,27 @@ public sealed unsafe class RenderBackend : IDisposable
 	private readonly Sampler _linearSampler;
 	private readonly Sampler _textureSampler;
 	private readonly Sampler _shadowSampler;
+
 	private readonly Texture _whiteTexture;
 	private readonly Texture? _shadowTexture;
 	private readonly TextureView _shadowTextureView;
 	private readonly Framebuffer? _shadowFramebuffer;
+
 	private bool _shadowMapSupported;
+
 	private Shader[]? _shadowShaders;
 	private Pipeline? _shadowPipeline;
 
 	private readonly ResourceLayout _cameraLayout;
 	private readonly DeviceBuffer _cameraBuffer;
 	private readonly ResourceSet _cameraResourceSet;
+
 	private readonly DeviceBuffer _occlusionCameraBuffer;
 	private readonly ResourceSet _occlusionCameraResourceSet;
+
 	private readonly DeviceBuffer _shadowCameraBuffer;
 	private readonly ResourceSet _shadowCameraResourceSet;
+
 	private readonly DeviceBuffer _shadowMatrixBuffer;
 	private readonly ResourceLayout _materialLayout;
 
@@ -74,53 +82,77 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private readonly Dictionary<Guid, MeshBuffer> _meshCache = [];
 	private readonly Dictionary<Guid, MaterialResources> _materialCache = [];
+
 	private readonly Dictionary<string, Texture> _textureCache =
-		new(StringComparer.OrdinalIgnoreCase);
+		new(ShaderPathComparer);
+
 	private readonly Dictionary<string, bool> _textureAlphaCache =
-		new(StringComparer.OrdinalIgnoreCase);
+		new(ShaderPathComparer);
+
 	private readonly Dictionary<Guid, MeshBounds> _meshBoundsCache = [];
 
 	private readonly Dictionary<BatchKey, DrawBatch> _drawBatches = [];
-	private readonly Dictionary<BatchKey, TransparentBatch> _transparentBatches = [];
+
+	private readonly List<TransparentInstance> _transparentInstances = [];
+
+	private readonly List<TransparentBatch> _transparentBatchPool = [];
 	private readonly List<TransparentBatch> _sortedTransparentBatches = [];
+
+	private int _transparentBatchPoolUsed;
+
 	private readonly Dictionary<Guid, ShadowDrawBatch> _shadowBatches = [];
 
 	private DeviceBuffer? _shadowInstanceBuffer;
 	private int _shadowInstanceBufferCapacity;
+
 	private InstanceData[] _shadowInstanceUploadData = new InstanceData[1];
 
 	private DeviceBuffer? _instanceBuffer;
 	private int _instanceBufferCapacity;
+
 	private InstanceData[] _instanceUploadData = new InstanceData[1];
 	private OcclusionInstanceData[] _occlusionUploadData = new OcclusionInstanceData[1];
 
 	private bool _occlusionCullingSupported;
+
 	private Shader[]? _occlusionDepthShaders;
 	private Shader? _hiZCopyShader;
 	private Shader? _hiZDownsampleShader;
 	private Shader? _occlusionCullShader;
+
 	private Pipeline? _occlusionDepthPipeline;
 	private Pipeline? _hiZCopyPipeline;
 	private Pipeline? _hiZDownsamplePipeline;
 	private Pipeline? _occlusionCullPipeline;
+
 	private ResourceLayout? _occlusionBuildLayout;
 	private ResourceLayout? _occlusionCullLayout;
+
 	private DeviceBuffer? _occlusionCullParametersBuffer;
 	private DeviceBuffer? _occlusionMetadataBuffer;
 	private DeviceBuffer? _occlusionVisibleInstanceBuffer;
 	private DeviceBuffer? _occlusionIndirectBuffer;
+
 	private int _occlusionBufferCapacity;
-	private IndirectDrawIndexedArguments[] _occlusionIndirectUploadData = new IndirectDrawIndexedArguments[1];
+
+	private IndirectDrawIndexedArguments[] _occlusionIndirectUploadData =
+		new IndirectDrawIndexedArguments[1];
+
 	private ResourceSet? _occlusionCullResourceSet;
 
 	private Texture? _occlusionDepthTexture;
 	private Texture? _hiZTexture;
+
 	private TextureView? _occlusionDepthView;
 	private TextureView? _hiZFullView;
+
 	private TextureView[] _hiZMipViews = [];
+
 	private Framebuffer? _occlusionFramebuffer;
+
 	private ResourceSet? _hiZCopyResourceSet;
 	private ResourceSet[] _hiZDownsampleResourceSets = [];
+
 	private int _occlusionTextureWidth;
 	private int _occlusionTextureHeight;
 
@@ -128,6 +160,7 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private int _renderWidth;
 	private int _renderHeight;
+
 	private bool _fullscreen;
 
 	public bool MouseCaptured { get; private set; }
@@ -157,17 +190,22 @@ public sealed unsafe class RenderBackend : IDisposable
 		public int ShadowDrawCalls;
 		public int OpaqueDrawCalls;
 		public int TransparentDrawCalls;
+
 		public int ShadowInstanceCount;
+
 		public bool ShadowsEnabled;
+
 		public Matrix4x4 ShadowViewProjection = Matrix4x4.Identity;
 
-		public bool HasVisibleInstances => TotalInstanceCount > 0;
+		public bool HasVisibleInstances =>
+			TotalInstanceCount > 0;
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
 	private struct InstanceData
 	{
 		public Matrix4x4 Model;
+
 		public Vector4 NormalRow0;
 		public Vector4 NormalRow1;
 		public Vector4 NormalRow2;
@@ -180,8 +218,10 @@ public sealed unsafe class RenderBackend : IDisposable
 	private struct OcclusionInstanceData
 	{
 		public Vector4 CenterRadius;
+
 		public uint BatchIndex;
 		public uint OutputStart;
+
 		public uint Padding0;
 		public uint Padding1;
 	}
@@ -196,6 +236,7 @@ public sealed unsafe class RenderBackend : IDisposable
 	private struct OcclusionCullParameters
 	{
 		public Matrix4x4 ViewProjection;
+
 		public Vector4 HiZInfo;
 		public Vector4 ClipInfo;
 
@@ -208,8 +249,18 @@ public sealed unsafe class RenderBackend : IDisposable
 			bool clipSpaceYInverted)
 		{
 			ViewProjection = viewProjection;
-			HiZInfo = new Vector4(width, height, mipLevels, instanceCount);
-			ClipInfo = new Vector4(clipSpaceYInverted ? 1f : 0f, 0f, 0f, 0f);
+
+			HiZInfo = new Vector4(
+				width,
+				height,
+				mipLevels,
+				instanceCount);
+
+			ClipInfo = new Vector4(
+				clipSpaceYInverted ? 1f : 0f,
+				0f,
+				0f,
+				0f);
 		}
 	}
 
@@ -219,9 +270,12 @@ public sealed unsafe class RenderBackend : IDisposable
 		public Material Material { get; }
 
 		private InstanceData[] _instances = new InstanceData[4];
-		private OcclusionInstanceData[] _occlusionInstances = new OcclusionInstanceData[4];
+
+		private OcclusionInstanceData[] _occlusionInstances =
+			new OcclusionInstanceData[4];
 
 		public int InstanceCount { get; private set; }
+
 		public int InstanceStart { get; set; }
 		public int BatchIndex { get; set; }
 
@@ -246,15 +300,20 @@ public sealed unsafe class RenderBackend : IDisposable
 			if (InstanceCount == _instances.Length)
 			{
 				int newLength = checked(_instances.Length * 2);
+
 				Array.Resize(ref _instances, newLength);
 				Array.Resize(ref _occlusionInstances, newLength);
 			}
 
 			_instances[InstanceCount] = instance;
+
 			_occlusionInstances[InstanceCount] = new OcclusionInstanceData
 			{
-				CenterRadius = new Vector4(relativeCenter, worldRadius)
+				CenterRadius = new Vector4(
+					relativeCenter,
+					worldRadius)
 			};
+
 			InstanceCount++;
 		}
 
@@ -277,8 +336,10 @@ public sealed unsafe class RenderBackend : IDisposable
 			for (int i = 0; i < InstanceCount; i++)
 			{
 				OcclusionInstanceData data = _occlusionInstances[i];
+
 				data.BatchIndex = (uint)BatchIndex;
 				data.OutputStart = (uint)InstanceStart;
+
 				destination[destinationStart + i] = data;
 			}
 		}
@@ -287,7 +348,9 @@ public sealed unsafe class RenderBackend : IDisposable
 	private sealed class ShadowDrawBatch
 	{
 		public Mesh Mesh { get; }
+
 		private InstanceData[] _instances = new InstanceData[4];
+
 		public int InstanceCount { get; private set; }
 		public int InstanceStart { get; set; }
 
@@ -305,13 +368,25 @@ public sealed unsafe class RenderBackend : IDisposable
 		public void AddInstance(InstanceData instance)
 		{
 			if (InstanceCount == _instances.Length)
-				Array.Resize(ref _instances, checked(_instances.Length * 2));
+			{
+				Array.Resize(
+					ref _instances,
+					checked(_instances.Length * 2));
+			}
+
 			_instances[InstanceCount++] = instance;
 		}
 
-		public void CopyInstancesTo(InstanceData[] destination, int destinationStart)
+		public void CopyInstancesTo(
+			InstanceData[] destination,
+			int destinationStart)
 		{
-			Array.Copy(_instances, 0, destination, destinationStart, InstanceCount);
+			Array.Copy(
+				_instances,
+				0,
+				destination,
+				destinationStart,
+				InstanceCount);
 		}
 	}
 
@@ -323,51 +398,80 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private readonly struct TransparentInstance
 	{
+		public Mesh Mesh { get; }
+		public Material Material { get; }
+
 		public InstanceData Data { get; }
+
 		public float DistanceSquared { get; }
 
-		public TransparentInstance(InstanceData data, float distanceSquared)
+		public TransparentInstance(
+			Mesh mesh,
+			Material material,
+			InstanceData data,
+			float distanceSquared)
 		{
+			Mesh = mesh;
+			Material = material;
 			Data = data;
 			DistanceSquared = distanceSquared;
 		}
 	}
 
-	private sealed class TransparentInstanceComparer : IComparer<TransparentInstance>
+	private sealed class TransparentInstanceComparer :
+		IComparer<TransparentInstance>
 	{
 		public static readonly TransparentInstanceComparer Instance = new();
 
-		public int Compare(TransparentInstance left, TransparentInstance right) =>
-			right.DistanceSquared.CompareTo(left.DistanceSquared);
+		public int Compare(
+			TransparentInstance left,
+			TransparentInstance right)
+		{
+			int distanceComparison =
+				right.DistanceSquared.CompareTo(left.DistanceSquared);
+
+			if (distanceComparison != 0)
+				return distanceComparison;
+
+			int meshComparison =
+				left.Mesh.Id.CompareTo(right.Mesh.Id);
+
+			if (meshComparison != 0)
+				return meshComparison;
+
+			return left.Material.Id.CompareTo(right.Material.Id);
+		}
 	}
 
 	private sealed class TransparentBatch
 	{
-		public Mesh Mesh { get; }
-		public Material Material { get; }
+		public Mesh Mesh { get; private set; } = null!;
+		public Material Material { get; private set; } = null!;
 
-		private TransparentInstance[] _instances = new TransparentInstance[4];
-		private double _distanceSum;
+		private InstanceData[] _instances = new InstanceData[4];
 
 		public int InstanceCount { get; private set; }
 		public int InstanceStart { get; set; }
-		public float SortDistanceSquared { get; private set; }
 
-		public TransparentBatch(Mesh mesh, Material material)
+		public TransparentBatch(
+			Mesh mesh,
+			Material material)
+		{
+			Reset(mesh, material);
+		}
+
+		public void Reset(
+			Mesh mesh,
+			Material material)
 		{
 			Mesh = mesh;
 			Material = material;
-		}
 
-		public void Reset()
-		{
 			InstanceCount = 0;
 			InstanceStart = 0;
-			_distanceSum = 0.0;
-			SortDistanceSquared = 0f;
 		}
 
-		public void AddInstance(InstanceData instance, float distanceSquared)
+		public void AddInstance(InstanceData instance)
 		{
 			if (InstanceCount == _instances.Length)
 			{
@@ -376,48 +480,54 @@ public sealed unsafe class RenderBackend : IDisposable
 					checked(_instances.Length * 2));
 			}
 
-			_instances[InstanceCount++] = new TransparentInstance(
-				instance,
-				distanceSquared);
-			_distanceSum += distanceSquared;
-		}
-
-		public void SortInstances()
-		{
-			if (InstanceCount == 0)
-				return;
-
-			Array.Sort(
-				_instances,
-				0,
-				InstanceCount,
-				TransparentInstanceComparer.Instance);
-
-			SortDistanceSquared = (float)(_distanceSum / InstanceCount);
+			_instances[InstanceCount++] = instance;
 		}
 
 		public void CopyInstancesTo(
 			InstanceData[] destination,
 			int destinationStart)
 		{
-			for (int i = 0; i < InstanceCount; i++)
-				destination[destinationStart + i] = _instances[i].Data;
+			Array.Copy(
+				_instances,
+				0,
+				destination,
+				destinationStart,
+				InstanceCount);
 		}
 	}
 
 	private sealed class MaterialResources : IDisposable
 	{
 		public DeviceBuffer Buffer { get; }
-		public ResourceSet ResourceSet { get; }
+
+		public ResourceSet ResourceSet { get; private set; }
+
+		public string? TexturePath { get; private set; }
+
 		public MaterialBuffer LastUploadedBuffer { get; set; }
+
 		public bool HasUploadedBuffer { get; set; }
 
 		public MaterialResources(
 			DeviceBuffer buffer,
-			ResourceSet resourceSet)
+			ResourceSet resourceSet,
+			string? texturePath)
 		{
 			Buffer = buffer;
 			ResourceSet = resourceSet;
+			TexturePath = texturePath;
+		}
+
+		public void ReplaceTextureResource(
+			ResourceSet newResourceSet,
+			string? texturePath)
+		{
+			ResourceSet oldResourceSet = ResourceSet;
+
+			ResourceSet = newResourceSet;
+			TexturePath = texturePath;
+
+			oldResourceSet.Dispose();
 		}
 
 		public void Dispose()
@@ -433,7 +543,9 @@ public sealed unsafe class RenderBackend : IDisposable
 	private sealed class ShaderProgramResources : IDisposable
 	{
 		public string Path { get; }
+
 		public Shader[] Shaders { get; }
+
 		public Pipeline OpaquePipeline { get; }
 		public Pipeline TransparentPipeline { get; }
 
@@ -445,6 +557,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		{
 			Path = path;
 			Shaders = shaders;
+
 			OpaquePipeline = opaquePipeline;
 			TransparentPipeline = transparentPipeline;
 		}
@@ -464,14 +577,15 @@ public sealed unsafe class RenderBackend : IDisposable
 			? StringComparer.OrdinalIgnoreCase
 			: StringComparer.Ordinal;
 
-
 	[StructLayout(LayoutKind.Sequential)]
 	private struct CameraBuffer
 	{
 		public Matrix4x4 ViewProjection;
 		public Vector4 TimeData;
 
-		public CameraBuffer(Matrix4x4 viewProjection, float time = 0f)
+		public CameraBuffer(
+			Matrix4x4 viewProjection,
+			float time = 0f)
 		{
 			ViewProjection = viewProjection;
 			TimeData = new Vector4(time, 0f, 0f, 0f);
@@ -483,6 +597,7 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		public Vector4 AlbedoColor;
 		public Vector4 EmissionColor;
+
 		public Vector4 Parameters;
 		public Vector4 TextureTransform;
 
@@ -521,7 +636,11 @@ public sealed unsafe class RenderBackend : IDisposable
 			obj is MaterialBuffer other && Equals(other);
 
 		public override int GetHashCode() =>
-			HashCode.Combine(AlbedoColor, EmissionColor, Parameters, TextureTransform);
+			HashCode.Combine(
+				AlbedoColor,
+				EmissionColor,
+				Parameters,
+				TextureTransform);
 	}
 
 	[StructLayout(LayoutKind.Sequential)]
@@ -540,6 +659,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		{
 			LightDirection = new Vector4(direction, 0.0f);
 			LightColorIntensity = new Vector4(color, intensity);
+
 			ShadowParameters = new Vector4(
 				shadowsEnabled ? 1f : 0f,
 				flipShadowY ? 1f : 0f,
@@ -568,7 +688,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		public Vector3 Center { get; }
 		public float Radius { get; }
 
-		public MeshBounds(Vector3 center, float radius)
+		public MeshBounds(
+			Vector3 center,
+			float radius)
 		{
 			Center = center;
 			Radius = radius;
@@ -580,7 +702,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		public Vector3 Normal { get; }
 		public float Distance { get; }
 
-		public FrustumPlane(Vector3 normal, float distance)
+		public FrustumPlane(
+			Vector3 normal,
+			float distance)
 		{
 			float length = normal.Length();
 
@@ -599,10 +723,20 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	public RenderBackend(WindowParameters parameters)
 	{
+		ArgumentNullException.ThrowIfNull(parameters);
+
+		if (parameters.Width <= 0)
+			throw new ArgumentOutOfRangeException(nameof(parameters.Width));
+
+		if (parameters.Height <= 0)
+			throw new ArgumentOutOfRangeException(nameof(parameters.Height));
+
 		_parameters = parameters;
+
 		_window = CreateWindow();
 
 		(_renderWidth, _renderHeight) = GetWindowPixelSize();
+
 		_fullscreen = _parameters.Fullscreen;
 
 		_graphicsDevice = CreateGraphicsDevice();
@@ -620,7 +754,9 @@ public sealed unsafe class RenderBackend : IDisposable
 				0,
 				SamplerBorderColor.TransparentBlack));
 
-		bool supportsAnisotropy = _graphicsDevice.Features.SamplerAnisotropy;
+		bool supportsAnisotropy =
+			_graphicsDevice.Features.SamplerAnisotropy;
+
 		_textureSampler = Factory.CreateSampler(
 			new SamplerDescription(
 				SamplerAddressMode.Wrap,
@@ -678,27 +814,33 @@ public sealed unsafe class RenderBackend : IDisposable
 			0,
 			0);
 
-		(Texture? texture, Framebuffer? framebuffer, bool supported) = CreateShadowTarget();
+		(Texture? texture, Framebuffer? framebuffer, bool supported) =
+			CreateShadowTarget();
+
 		_shadowTexture = texture;
 		_shadowFramebuffer = framebuffer;
-		_shadowTextureView = Factory.CreateTextureView(_shadowTexture ?? _whiteTexture);
-		_shadowMapSupported = supported;
 
-		_commandList = Factory.CreateCommandList();
-		_textureUploadCommandList = Factory.CreateCommandList();
+		_shadowTextureView = Factory.CreateTextureView(
+			_shadowTexture ?? _whiteTexture);
+
+		_shadowMapSupported = supported;
 
 		_commandList = Factory.CreateCommandList();
 		_textureUploadCommandList = Factory.CreateCommandList();
 
 		_gpuTextureCompressor = null;
 
-		bool supportsCompute = _graphicsDevice.Features.ComputeShader;
-		bool supportsStructured = _graphicsDevice.Features.StructuredBuffer;
+		bool supportsCompute =
+			_graphicsDevice.Features.ComputeShader;
 
-		bool supportsBc7 = _graphicsDevice.GetPixelFormatSupport(
-			PixelFormat.BC7_UNorm,
-			TextureType.Texture2D,
-			TextureUsage.Sampled);
+		bool supportsStructured =
+			_graphicsDevice.Features.StructuredBuffer;
+
+		bool supportsBc7 =
+			_graphicsDevice.GetPixelFormatSupport(
+				PixelFormat.BC7_UNorm,
+				TextureType.Texture2D,
+				TextureUsage.Sampled);
 
 		Logger.Info(
 			"Textures",
@@ -845,6 +987,7 @@ public sealed unsafe class RenderBackend : IDisposable
 				_skyBuffer));
 
 		_defaultShaderPath = ResolveShaderPath("Basic");
+
 		_ = GetOrCreateShaderProgram(_defaultShaderPath);
 
 		string skyShaderPath = Path.Combine(
@@ -852,10 +995,15 @@ public sealed unsafe class RenderBackend : IDisposable
 			"Shaders",
 			"Sky.ves");
 
-		_skyShaders = ShaderLoader.Load(Factory, skyShaderPath);
+		_skyShaders = ShaderLoader.Load(
+			Factory,
+			skyShaderPath);
 
 		_skyPipeline = CreateSkyPipeline();
-		Logger.Info("Renderer", "Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
+
+		Logger.Info(
+			"Renderer",
+			"Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
 
 		_uiRenderer = new UIRenderer(
 			Factory,
@@ -870,8 +1018,13 @@ public sealed unsafe class RenderBackend : IDisposable
 					AppContext.BaseDirectory,
 					"Shaders",
 					"ShadowDepth.ves");
-				_shadowShaders = ShaderLoader.Load(Factory, shadowShaderPath);
+
+				_shadowShaders = ShaderLoader.Load(
+					Factory,
+					shadowShaderPath);
+
 				_shadowPipeline = CreateShadowPipeline();
+
 				Logger.Info(
 					"Shadows",
 					$"Directional shadow mapping enabled ({ShadowMapSize}x{ShadowMapSize}).");
@@ -879,14 +1032,18 @@ public sealed unsafe class RenderBackend : IDisposable
 			catch (Exception ex)
 			{
 				_shadowMapSupported = false;
+
 				_shadowPipeline?.Dispose();
 				_shadowPipeline = null;
+
 				if (_shadowShaders != null)
 				{
 					foreach (Shader shader in _shadowShaders)
 						shader.Dispose();
+
 					_shadowShaders = null;
 				}
+
 				Logger.Warning(
 					"Shadows",
 					$"Shadows disabled: {ex.Message}",
@@ -914,6 +1071,7 @@ public sealed unsafe class RenderBackend : IDisposable
 			try
 			{
 				InitializeOcclusionCulling();
+
 				Logger.Info(
 					"Occlusion",
 					"GPU Hi-Z occlusion culling enabled (64+ opaque instances).");
@@ -921,7 +1079,9 @@ public sealed unsafe class RenderBackend : IDisposable
 			catch (Exception ex)
 			{
 				DisposeOcclusionResources();
+
 				_occlusionCullingSupported = false;
+
 				Logger.Warning(
 					"Occlusion",
 					$"Hi-Z occlusion culling disabled: {ex.Message}",
@@ -935,79 +1095,184 @@ public sealed unsafe class RenderBackend : IDisposable
 		_occlusionBuildLayout = Factory.CreateResourceLayout(
 			new ResourceLayoutDescription(
 				new ResourceLayoutElementDescription(
-					"SourceTexture", ResourceKind.TextureReadOnly, ShaderStages.Compute),
+					"SourceTexture",
+					ResourceKind.TextureReadOnly,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"SourceSampler", ResourceKind.Sampler, ShaderStages.Compute),
+					"SourceSampler",
+					ResourceKind.Sampler,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"DestinationImage", ResourceKind.TextureReadWrite, ShaderStages.Compute)));
+					"DestinationImage",
+					ResourceKind.TextureReadWrite,
+					ShaderStages.Compute)));
 
 		_occlusionCullLayout = Factory.CreateResourceLayout(
 			new ResourceLayoutDescription(
 				new ResourceLayoutElementDescription(
-					"SourceInstances", ResourceKind.StructuredBufferReadOnly, ShaderStages.Compute),
+					"SourceInstances",
+					ResourceKind.StructuredBufferReadOnly,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"OcclusionInstances", ResourceKind.StructuredBufferReadOnly, ShaderStages.Compute),
+					"OcclusionInstances",
+					ResourceKind.StructuredBufferReadOnly,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"VisibleInstances", ResourceKind.StructuredBufferReadWrite, ShaderStages.Compute),
+					"VisibleInstances",
+					ResourceKind.StructuredBufferReadWrite,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"IndirectCommands", ResourceKind.StructuredBufferReadWrite, ShaderStages.Compute),
+					"IndirectCommands",
+					ResourceKind.StructuredBufferReadWrite,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"HiZTexture", ResourceKind.TextureReadOnly, ShaderStages.Compute),
+					"HiZTexture",
+					ResourceKind.TextureReadOnly,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"HiZSampler", ResourceKind.Sampler, ShaderStages.Compute),
+					"HiZSampler",
+					ResourceKind.Sampler,
+					ShaderStages.Compute),
 				new ResourceLayoutElementDescription(
-					"CullParameters", ResourceKind.UniformBuffer, ShaderStages.Compute)));
+					"CullParameters",
+					ResourceKind.UniformBuffer,
+					ShaderStages.Compute)));
 
 		_occlusionCullParametersBuffer = Factory.CreateBuffer(
 			new BufferDescription(
 				(uint)Marshal.SizeOf<OcclusionCullParameters>(),
 				BufferUsage.UniformBuffer));
 
-		string shaderDirectory = Path.Combine(AppContext.BaseDirectory, "Shaders");
-		_occlusionDepthShaders = ShaderLoader.Load(
-			Factory, Path.Combine(shaderDirectory, "OcclusionDepth.ves"));
-		_hiZCopyShader = ShaderLoader.LoadCompute(
-			Factory, Path.Combine(shaderDirectory, "HiZCopy.comp"));
-		_hiZDownsampleShader = ShaderLoader.LoadCompute(
-			Factory, Path.Combine(shaderDirectory, "HiZDownsample.comp"));
-		_occlusionCullShader = ShaderLoader.LoadCompute(
-			Factory, Path.Combine(shaderDirectory, "OcclusionCull.comp"));
+		string shaderDirectory = Path.Combine(
+			AppContext.BaseDirectory,
+			"Shaders");
 
-		CreateOcclusionTextures(_renderWidth, _renderHeight);
+		_occlusionDepthShaders = ShaderLoader.Load(
+			Factory,
+			Path.Combine(shaderDirectory, "OcclusionDepth.ves"));
+
+		_hiZCopyShader = ShaderLoader.LoadCompute(
+			Factory,
+			Path.Combine(shaderDirectory, "HiZCopy.comp"));
+
+		_hiZDownsampleShader = ShaderLoader.LoadCompute(
+			Factory,
+			Path.Combine(shaderDirectory, "HiZDownsample.comp"));
+
+		_occlusionCullShader = ShaderLoader.LoadCompute(
+			Factory,
+			Path.Combine(shaderDirectory, "OcclusionCull.comp"));
+
+		CreateOcclusionTextures(
+			_renderWidth,
+			_renderHeight);
+
 		_occlusionDepthPipeline = CreateOcclusionDepthPipeline();
+
 		_hiZCopyPipeline = Factory.CreateComputePipeline(
-			new ComputePipelineDescription(_hiZCopyShader, _occlusionBuildLayout, 8, 8, 1));
+			new ComputePipelineDescription(
+				_hiZCopyShader,
+				_occlusionBuildLayout,
+				8,
+				8,
+				1));
+
 		_hiZDownsamplePipeline = Factory.CreateComputePipeline(
-			new ComputePipelineDescription(_hiZDownsampleShader, _occlusionBuildLayout, 8, 8, 1));
+			new ComputePipelineDescription(
+				_hiZDownsampleShader,
+				_occlusionBuildLayout,
+				8,
+				8,
+				1));
+
 		_occlusionCullPipeline = Factory.CreateComputePipeline(
-			new ComputePipelineDescription(_occlusionCullShader, _occlusionCullLayout, 64, 1, 1));
+			new ComputePipelineDescription(
+				_occlusionCullShader,
+				_occlusionCullLayout,
+				64,
+				1,
+				1));
 	}
 
 	private Pipeline CreateOcclusionDepthPipeline()
 	{
 		VertexLayoutDescription positionLayout = new(
-			new VertexElementDescription("Position", VertexElementSemantic.Position, VertexElementFormat.Float3));
+			new VertexElementDescription(
+				"Position",
+				VertexElementSemantic.Position,
+				VertexElementFormat.Float3));
+
 		VertexLayoutDescription normalLayout = new(
-			new VertexElementDescription("Normal", VertexElementSemantic.Normal, VertexElementFormat.Float3));
+			new VertexElementDescription(
+				"Normal",
+				VertexElementSemantic.Normal,
+				VertexElementFormat.Float3));
+
 		VertexLayoutDescription uvLayout = new(
-			new VertexElementDescription("UV", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float2));
+			new VertexElementDescription(
+				"UV",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float2));
+
 		VertexLayoutDescription instanceLayout = new(
-			(uint)InstanceDataSize, 1,
-			new VertexElementDescription("InstanceRow0", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 0),
-			new VertexElementDescription("InstanceRow1", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 16),
-			new VertexElementDescription("InstanceRow2", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 32),
-			new VertexElementDescription("InstanceRow3", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 48),
-			new VertexElementDescription("InstanceNormalRow0", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 64),
-			new VertexElementDescription("InstanceNormalRow1", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 80),
-			new VertexElementDescription("InstanceNormalRow2", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 96));
+			(uint)InstanceDataSize,
+			1,
+			new VertexElementDescription(
+				"InstanceRow0",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				0),
+			new VertexElementDescription(
+				"InstanceRow1",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				16),
+			new VertexElementDescription(
+				"InstanceRow2",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				32),
+			new VertexElementDescription(
+				"InstanceRow3",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				48),
+			new VertexElementDescription(
+				"InstanceNormalRow0",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				64),
+			new VertexElementDescription(
+				"InstanceNormalRow1",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				80),
+			new VertexElementDescription(
+				"InstanceNormalRow2",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				96));
 
 		ShaderSetDescription shaderSet = new(
-			[positionLayout, normalLayout, uvLayout, instanceLayout],
+			[
+				positionLayout,
+				normalLayout,
+				uvLayout,
+				instanceLayout
+			],
 			_occlusionDepthShaders!);
 
 		RasterizerStateDescription rasterizer = new(
-			FaceCullMode.Back, PolygonFillMode.Solid, FrontFace.Clockwise, true, false);
-		DepthStencilStateDescription depthState = new(true, true, ComparisonKind.LessEqual);
+			FaceCullMode.Back,
+			PolygonFillMode.Solid,
+			FrontFace.Clockwise,
+			true,
+			false);
+
+		DepthStencilStateDescription depthState = new(
+			true,
+			true,
+			ComparisonKind.LessEqual);
 
 		GraphicsPipelineDescription description = new(
 			BlendStateDescription.Empty,
@@ -1021,51 +1286,92 @@ public sealed unsafe class RenderBackend : IDisposable
 		return Factory.CreateGraphicsPipeline(description);
 	}
 
-	private void CreateOcclusionTextures(int width, int height)
+	private void CreateOcclusionTextures(
+		int width,
+		int height)
 	{
 		if (_occlusionDepthTexture != null || _hiZTexture != null)
 			_graphicsDevice.WaitForIdle();
 
 		DisposeOcclusionTextures();
+
 		if (width <= 0 || height <= 0)
 			return;
 
 		_occlusionTextureWidth = width;
 		_occlusionTextureHeight = height;
+
 		_occlusionDepthTexture = Factory.CreateTexture(
 			TextureDescription.Texture2D(
-				(uint)width, (uint)height, 1, 1, PixelFormat.D32_Float_S8_UInt,
+				(uint)width,
+				(uint)height,
+				1,
+				1,
+				PixelFormat.D32_Float_S8_UInt,
 				TextureUsage.DepthStencil | TextureUsage.Sampled));
-		_occlusionFramebuffer = Factory.CreateFramebuffer(
-			new FramebufferDescription(_occlusionDepthTexture));
-		_occlusionDepthView = Factory.CreateTextureView(_occlusionDepthTexture);
 
-		int mipLevels = 1 + (int)MathF.Floor(MathF.Log2(Math.Max(width, height)));
+		_occlusionFramebuffer = Factory.CreateFramebuffer(
+			new FramebufferDescription(
+				_occlusionDepthTexture));
+
+		_occlusionDepthView = Factory.CreateTextureView(
+			_occlusionDepthTexture);
+
+		int mipLevels =
+			1 + (int)MathF.Floor(
+				MathF.Log2(Math.Max(width, height)));
+
 		_hiZTexture = Factory.CreateTexture(
 			TextureDescription.Texture2D(
-				(uint)width, (uint)height, (uint)mipLevels, 1, PixelFormat.R32_Float,
+				(uint)width,
+				(uint)height,
+				(uint)mipLevels,
+				1,
+				PixelFormat.R32_Float,
 				TextureUsage.Sampled | TextureUsage.Storage));
+
 		_hiZFullView = Factory.CreateTextureView(
 			new TextureViewDescription(
-				_hiZTexture, PixelFormat.R32_Float, 0, (uint)mipLevels, 0, 1));
+				_hiZTexture,
+				PixelFormat.R32_Float,
+				0,
+				(uint)mipLevels,
+				0,
+				1));
+
 		_hiZMipViews = new TextureView[mipLevels];
+
 		for (int mip = 0; mip < mipLevels; mip++)
 		{
 			_hiZMipViews[mip] = Factory.CreateTextureView(
 				new TextureViewDescription(
-					_hiZTexture, PixelFormat.R32_Float, (uint)mip, 1, 0, 1));
+					_hiZTexture,
+					PixelFormat.R32_Float,
+					(uint)mip,
+					1,
+					0,
+					1));
 		}
 
 		_hiZCopyResourceSet = Factory.CreateResourceSet(
 			new ResourceSetDescription(
-				_occlusionBuildLayout!, _occlusionDepthView, _linearSampler, _hiZMipViews[0]));
+				_occlusionBuildLayout!,
+				_occlusionDepthView,
+				_linearSampler,
+				_hiZMipViews[0]));
 
-		_hiZDownsampleResourceSets = new ResourceSet[Math.Max(0, mipLevels - 1)];
+		_hiZDownsampleResourceSets =
+			new ResourceSet[Math.Max(0, mipLevels - 1)];
+
 		for (int mip = 1; mip < mipLevels; mip++)
 		{
-			_hiZDownsampleResourceSets[mip - 1] = Factory.CreateResourceSet(
-				new ResourceSetDescription(
-					_occlusionBuildLayout!, _hiZMipViews[mip - 1], _linearSampler, _hiZMipViews[mip]));
+			_hiZDownsampleResourceSets[mip - 1] =
+				Factory.CreateResourceSet(
+					new ResourceSetDescription(
+						_occlusionBuildLayout!,
+						_hiZMipViews[mip - 1],
+						_linearSampler,
+						_hiZMipViews[mip]));
 		}
 
 		RecreateOcclusionCullResourceSet();
@@ -1075,44 +1381,69 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		_hiZCopyResourceSet?.Dispose();
 		_hiZCopyResourceSet = null;
+
 		foreach (ResourceSet set in _hiZDownsampleResourceSets)
 			set.Dispose();
+
 		_hiZDownsampleResourceSets = [];
+
 		_occlusionCullResourceSet?.Dispose();
 		_occlusionCullResourceSet = null;
+
 		_occlusionFramebuffer?.Dispose();
 		_occlusionFramebuffer = null;
+
 		_occlusionDepthView?.Dispose();
 		_occlusionDepthView = null;
+
 		_hiZFullView?.Dispose();
 		_hiZFullView = null;
+
 		foreach (TextureView view in _hiZMipViews)
 			view.Dispose();
+
 		_hiZMipViews = [];
+
 		_occlusionDepthTexture?.Dispose();
 		_occlusionDepthTexture = null;
+
 		_hiZTexture?.Dispose();
 		_hiZTexture = null;
+
 		_occlusionTextureWidth = 0;
 		_occlusionTextureHeight = 0;
 	}
 
 	private void EnsureOcclusionTextures()
 	{
-		if (!_occlusionCullingSupported ||
-			(_occlusionTextureWidth == _renderWidth && _occlusionTextureHeight == _renderHeight))
+		if (!_occlusionCullingSupported)
 			return;
 
-		CreateOcclusionTextures(_renderWidth, _renderHeight);
+		if (_occlusionTextureWidth == _renderWidth &&
+			_occlusionTextureHeight == _renderHeight)
+		{
+			return;
+		}
+
+		CreateOcclusionTextures(
+			_renderWidth,
+			_renderHeight);
 	}
 
 	private void EnsureOcclusionBuffersCapacity(int requiredCapacity)
 	{
-		if (_occlusionMetadataBuffer != null && _occlusionVisibleInstanceBuffer != null &&
-			_occlusionIndirectBuffer != null && _occlusionBufferCapacity >= requiredCapacity)
+		if (_occlusionMetadataBuffer != null &&
+			_occlusionVisibleInstanceBuffer != null &&
+			_occlusionIndirectBuffer != null &&
+			_occlusionBufferCapacity >= requiredCapacity)
+		{
 			return;
+		}
 
-		int capacity = Math.Max(4096, _occlusionBufferCapacity);
+		int capacity = Math.Max(
+			4096,
+			_occlusionBufferCapacity);
+
 		while (capacity < requiredCapacity)
 		{
 			if (capacity > int.MaxValue / 2)
@@ -1120,11 +1451,13 @@ public sealed unsafe class RenderBackend : IDisposable
 				capacity = requiredCapacity;
 				break;
 			}
+
 			capacity *= 2;
 		}
 
 		_occlusionCullResourceSet?.Dispose();
 		_occlusionCullResourceSet = null;
+
 		_occlusionMetadataBuffer?.Dispose();
 		_occlusionVisibleInstanceBuffer?.Dispose();
 		_occlusionIndirectBuffer?.Dispose();
@@ -1134,17 +1467,23 @@ public sealed unsafe class RenderBackend : IDisposable
 				checked((uint)(capacity * OcclusionInstanceDataSize)),
 				BufferUsage.StructuredBufferReadOnly,
 				(uint)OcclusionInstanceDataSize));
+
 		_occlusionVisibleInstanceBuffer = Factory.CreateBuffer(
 			new BufferDescription(
 				checked((uint)(capacity * InstanceDataSize)),
-				BufferUsage.VertexBuffer | BufferUsage.StructuredBufferReadWrite,
+				BufferUsage.VertexBuffer |
+				BufferUsage.StructuredBufferReadWrite,
 				(uint)InstanceDataSize));
+
 		_occlusionIndirectBuffer = Factory.CreateBuffer(
 			new BufferDescription(
 				checked((uint)(capacity * IndexedIndirectCommandSize)),
-				BufferUsage.StructuredBufferReadWrite | BufferUsage.IndirectBuffer,
+				BufferUsage.StructuredBufferReadWrite |
+				BufferUsage.IndirectBuffer,
 				(uint)IndexedIndirectCommandSize));
+
 		_occlusionBufferCapacity = capacity;
+
 		RecreateOcclusionCullResourceSet();
 	}
 
@@ -1152,6 +1491,7 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		_occlusionCullResourceSet?.Dispose();
 		_occlusionCullResourceSet = null;
+
 		if (_occlusionCullLayout == null ||
 			_instanceBuffer == null ||
 			_occlusionMetadataBuffer == null ||
@@ -1159,12 +1499,14 @@ public sealed unsafe class RenderBackend : IDisposable
 			_occlusionIndirectBuffer == null ||
 			_hiZFullView == null ||
 			_occlusionCullParametersBuffer == null)
+		{
 			return;
+		}
 
 		_occlusionCullResourceSet = Factory.CreateResourceSet(
 			new ResourceSetDescription(
 				_occlusionCullLayout,
-				_instanceBuffer!,
+				_instanceBuffer,
 				_occlusionMetadataBuffer,
 				_occlusionVisibleInstanceBuffer,
 				_occlusionIndirectBuffer,
@@ -1197,6 +1539,7 @@ public sealed unsafe class RenderBackend : IDisposable
 			if (window == null)
 			{
 				string? error = SDL3.SDL_GetError();
+
 				throw new InvalidOperationException(
 					$"Failed to create SDL3 window: {error ?? "unknown error"}");
 			}
@@ -1225,6 +1568,12 @@ public sealed unsafe class RenderBackend : IDisposable
 	private GraphicsDevice CreateGraphicsDevice()
 	{
 		(int width, int height) = GetWindowPixelSize();
+
+		if (width <= 0 || height <= 0)
+		{
+			throw new InvalidOperationException(
+				$"Invalid initial window size: {width}x{height}.");
+		}
 
 		GraphicsDeviceOptions options = new(
 			debug: true,
@@ -1260,35 +1609,56 @@ public sealed unsafe class RenderBackend : IDisposable
 			PixelFormat.D32_Float_S8_UInt,
 			_parameters.VSync);
 
-		return GraphicsDevice.CreateVulkan(options, swapchainDescription);
+		return GraphicsDevice.CreateVulkan(
+			options,
+			swapchainDescription);
 	}
 
 	private SwapchainSource CreateWin32SwapchainSource()
 	{
-		SDL_PropertiesID properties = SDL3.SDL_GetWindowProperties(_window);
+		SDL_PropertiesID properties =
+			SDL3.SDL_GetWindowProperties(_window);
 
 		void* hwnd;
 		void* hinstance;
 
-		fixed (byte* hwndProperty = SDL3.SDL_PROP_WINDOW_WIN32_HWND_POINTER)
-		fixed (byte* hinstanceProperty = SDL3.SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER)
+		fixed (byte* hwndProperty =
+			SDL3.SDL_PROP_WINDOW_WIN32_HWND_POINTER)
+		fixed (byte* hinstanceProperty =
+			SDL3.SDL_PROP_WINDOW_WIN32_INSTANCE_POINTER)
 		{
-			hwnd = (void*)SDL3.SDL_GetPointerProperty(properties, hwndProperty, 0);
-			hinstance = (void*)SDL3.SDL_GetPointerProperty(properties, hinstanceProperty, 0);
+			hwnd = (void*)SDL3.SDL_GetPointerProperty(
+				properties,
+				hwndProperty,
+				0);
+
+			hinstance = (void*)SDL3.SDL_GetPointerProperty(
+				properties,
+				hinstanceProperty,
+				0);
 		}
 
 		if (hwnd == null)
-			throw new InvalidOperationException("SDL3 did not provide a Win32 HWND.");
+		{
+			throw new InvalidOperationException(
+				"SDL3 did not provide a Win32 HWND.");
+		}
 
 		if (hinstance == null)
-			throw new InvalidOperationException("SDL3 did not provide a Win32 HINSTANCE.");
+		{
+			throw new InvalidOperationException(
+				"SDL3 did not provide a Win32 HINSTANCE.");
+		}
 
-		return SwapchainSource.CreateWin32((nint)hwnd, (nint)hinstance);
+		return SwapchainSource.CreateWin32(
+			(nint)hwnd,
+			(nint)hinstance);
 	}
 
 	private SwapchainSource CreateLinuxSwapchainSource()
 	{
-		SDL_PropertiesID properties = SDL3.SDL_GetWindowProperties(_window);
+		SDL_PropertiesID properties =
+			SDL3.SDL_GetWindowProperties(_window);
 
 		string? videoDriver = SDL3.SDL_GetCurrentVideoDriver();
 
@@ -1297,20 +1667,37 @@ public sealed unsafe class RenderBackend : IDisposable
 			void* display;
 			void* surface;
 
-			fixed (byte* displayProp = SDL3.SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER)
-			fixed (byte* surfaceProp = SDL3.SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER)
+			fixed (byte* displayProp =
+				SDL3.SDL_PROP_WINDOW_WAYLAND_DISPLAY_POINTER)
+			fixed (byte* surfaceProp =
+				SDL3.SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER)
 			{
-				display = (void*)SDL3.SDL_GetPointerProperty(properties, displayProp, 0);
-				surface = (void*)SDL3.SDL_GetPointerProperty(properties, surfaceProp, 0);
+				display = (void*)SDL3.SDL_GetPointerProperty(
+					properties,
+					displayProp,
+					0);
+
+				surface = (void*)SDL3.SDL_GetPointerProperty(
+					properties,
+					surfaceProp,
+					0);
 			}
 
 			if (display == null)
-				throw new InvalidOperationException("SDL3 did not provide a Wayland wl_display.");
+			{
+				throw new InvalidOperationException(
+					"SDL3 did not provide a Wayland wl_display.");
+			}
 
 			if (surface == null)
-				throw new InvalidOperationException("SDL3 did not provide a Wayland wl_surface.");
+			{
+				throw new InvalidOperationException(
+					"SDL3 did not provide a Wayland wl_surface.");
+			}
 
-			return SwapchainSource.CreateWayland((nint)display, (nint)surface);
+			return SwapchainSource.CreateWayland(
+				(nint)display,
+				(nint)surface);
 		}
 
 		if (videoDriver == "x11")
@@ -1318,20 +1705,37 @@ public sealed unsafe class RenderBackend : IDisposable
 			void* display;
 			long window;
 
-			fixed (byte* displayProp = SDL3.SDL_PROP_WINDOW_X11_DISPLAY_POINTER)
-			fixed (byte* windowProp = SDL3.SDL_PROP_WINDOW_X11_WINDOW_NUMBER)
+			fixed (byte* displayProp =
+				SDL3.SDL_PROP_WINDOW_X11_DISPLAY_POINTER)
+			fixed (byte* windowProp =
+				SDL3.SDL_PROP_WINDOW_X11_WINDOW_NUMBER)
 			{
-				display = (void*)SDL3.SDL_GetPointerProperty(properties, displayProp, 0);
-				window = SDL3.SDL_GetNumberProperty(properties, windowProp, 0);
+				display = (void*)SDL3.SDL_GetPointerProperty(
+					properties,
+					displayProp,
+					0);
+
+				window = SDL3.SDL_GetNumberProperty(
+					properties,
+					windowProp,
+					0);
 			}
 
 			if (display == null)
-				throw new InvalidOperationException("SDL3 did not provide an X11 Display.");
+			{
+				throw new InvalidOperationException(
+					"SDL3 did not provide an X11 Display.");
+			}
 
 			if (window == 0)
-				throw new InvalidOperationException("SDL3 did not provide an X11 window.");
+			{
+				throw new InvalidOperationException(
+					"SDL3 did not provide an X11 window.");
+			}
 
-			return SwapchainSource.CreateXlib((nint)display, (nint)window);
+			return SwapchainSource.CreateXlib(
+				(nint)display,
+				(nint)window);
 		}
 
 		throw new PlatformNotSupportedException(
@@ -1339,9 +1743,11 @@ public sealed unsafe class RenderBackend : IDisposable
 			"Only 'x11' and 'wayland' are supported.");
 	}
 
-	private (Texture? Texture, Framebuffer? Framebuffer, bool Supported) CreateShadowTarget()
+	private (Texture? Texture, Framebuffer? Framebuffer, bool Supported)
+		CreateShadowTarget()
 	{
-		bool supported = _graphicsDevice.IsDepthRangeZeroToOne &&
+		bool supported =
+			_graphicsDevice.IsDepthRangeZeroToOne &&
 			_graphicsDevice.GetPixelFormatSupport(
 				PixelFormat.D32_Float_S8_UInt,
 				TextureType.Texture2D,
@@ -1363,18 +1769,24 @@ public sealed unsafe class RenderBackend : IDisposable
 					1,
 					PixelFormat.D32_Float_S8_UInt,
 					TextureUsage.DepthStencil | TextureUsage.Sampled));
+
 			texture = createdTexture;
-			framebuffer = Factory.CreateFramebuffer(new FramebufferDescription(createdTexture));
+
+			framebuffer = Factory.CreateFramebuffer(
+				new FramebufferDescription(createdTexture));
+
 			return (texture, framebuffer, true);
 		}
 		catch (Exception ex)
 		{
 			framebuffer?.Dispose();
 			texture?.Dispose();
+
 			Logger.Warning(
 				"Shadows",
 				$"Shadow target unavailable: {ex.Message}",
 				ex);
+
 			return (null, null, false);
 		}
 	}
@@ -1390,13 +1802,41 @@ public sealed unsafe class RenderBackend : IDisposable
 		VertexLayoutDescription instanceLayout = new(
 			(uint)InstanceDataSize,
 			1,
-			new VertexElementDescription("InstanceRow0", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 0),
-			new VertexElementDescription("InstanceRow1", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 16),
-			new VertexElementDescription("InstanceRow2", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 32),
-			new VertexElementDescription("InstanceRow3", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 48),
-			new VertexElementDescription("InstanceNormalRow0", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 64),
-			new VertexElementDescription("InstanceNormalRow1", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 80),
-			new VertexElementDescription("InstanceNormalRow2", VertexElementSemantic.TextureCoordinate, VertexElementFormat.Float4, 96));
+			new VertexElementDescription(
+				"InstanceRow0",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				0),
+			new VertexElementDescription(
+				"InstanceRow1",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				16),
+			new VertexElementDescription(
+				"InstanceRow2",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				32),
+			new VertexElementDescription(
+				"InstanceRow3",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				48),
+			new VertexElementDescription(
+				"InstanceNormalRow0",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				64),
+			new VertexElementDescription(
+				"InstanceNormalRow1",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				80),
+			new VertexElementDescription(
+				"InstanceNormalRow2",
+				VertexElementSemantic.TextureCoordinate,
+				VertexElementFormat.Float4,
+				96));
 
 		ShaderSetDescription shaderSet = new(
 			[positionLayout, instanceLayout],
@@ -1432,9 +1872,14 @@ public sealed unsafe class RenderBackend : IDisposable
 	private static string ResolveShaderPath(string shader)
 	{
 		if (string.IsNullOrWhiteSpace(shader))
-			throw new ArgumentException("Material shader cannot be empty.", nameof(shader));
+		{
+			throw new ArgumentException(
+				"Material shader cannot be empty.",
+				nameof(shader));
+		}
 
 		string value = shader.Trim();
+
 		List<string> candidates = new(6);
 
 		if (Path.IsPathRooted(value))
@@ -1444,9 +1889,18 @@ public sealed unsafe class RenderBackend : IDisposable
 		else
 		{
 			string baseDirectory = AppContext.BaseDirectory;
-			AddShaderPathCandidate(candidates, Path.Combine(baseDirectory, "Shaders", value));
-			AddShaderPathCandidate(candidates, Path.Combine(baseDirectory, value));
-			AddShaderPathCandidate(candidates, value);
+
+			AddShaderPathCandidate(
+				candidates,
+				Path.Combine(baseDirectory, "Shaders", value));
+
+			AddShaderPathCandidate(
+				candidates,
+				Path.Combine(baseDirectory, value));
+
+			AddShaderPathCandidate(
+				candidates,
+				value);
 		}
 
 		foreach (string candidate in candidates)
@@ -1456,31 +1910,53 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 
 		throw new FileNotFoundException(
-			$"Material shader '{shader}' was not found. Searched: {string.Join("; ", candidates)}",
+			$"Material shader '{shader}' was not found. " +
+			$"Searched: {string.Join("; ", candidates)}",
 			candidates.Count > 0 ? candidates[0] : value);
 	}
 
-	private static void AddShaderPathCandidate(List<string> candidates, string path)
+	private static void AddShaderPathCandidate(
+		List<string> candidates,
+		string path)
 	{
 		string fullPath = Path.GetFullPath(path);
-		if (!candidates.Contains(fullPath, ShaderPathComparer))
+
+		if (!candidates.Contains(
+			fullPath,
+			ShaderPathComparer))
+		{
 			candidates.Add(fullPath);
+		}
 
 		if (string.IsNullOrEmpty(Path.GetExtension(path)))
 		{
-			string withExtension = Path.GetFullPath(path + ".ves");
-			if (!candidates.Contains(withExtension, ShaderPathComparer))
+			string withExtension =
+				Path.GetFullPath(path + ".ves");
+
+			if (!candidates.Contains(
+				withExtension,
+				ShaderPathComparer))
+			{
 				candidates.Add(withExtension);
+			}
 		}
 	}
 
 	private string ResolveMaterialShaderPath(string shader)
 	{
-		if (_resolvedShaderPaths.TryGetValue(shader, out string? cachedPath))
+		if (_resolvedShaderPaths.TryGetValue(
+			shader,
+			out string? cachedPath))
+		{
 			return cachedPath;
+		}
 
 		string resolvedPath = ResolveShaderPath(shader);
-		_resolvedShaderPaths.Add(shader, resolvedPath);
+
+		_resolvedShaderPaths.Add(
+			shader,
+			resolvedPath);
+
 		return resolvedPath;
 	}
 
@@ -1490,17 +1966,30 @@ public sealed unsafe class RenderBackend : IDisposable
 	private ShaderProgramResources GetOrCreateShaderProgram(string shader)
 	{
 		string path = ResolveMaterialShaderPath(shader);
-		if (_shaderCache.TryGetValue(path, out ShaderProgramResources? existing))
-			return existing;
 
-		Shader[] shaders = ShaderLoader.Load(Factory, path);
+		if (_shaderCache.TryGetValue(
+			path,
+			out ShaderProgramResources? existing))
+		{
+			return existing;
+		}
+
+		Shader[] shaders = ShaderLoader.Load(
+			Factory,
+			path);
+
 		Pipeline? opaquePipeline = null;
 		Pipeline? transparentPipeline = null;
 
 		try
 		{
-			opaquePipeline = CreatePipeline(shaders, transparent: false);
-			transparentPipeline = CreatePipeline(shaders, transparent: true);
+			opaquePipeline = CreatePipeline(
+				shaders,
+				transparent: false);
+
+			transparentPipeline = CreatePipeline(
+				shaders,
+				transparent: true);
 
 			ShaderProgramResources resources = new(
 				path,
@@ -1509,15 +1998,21 @@ public sealed unsafe class RenderBackend : IDisposable
 				transparentPipeline);
 
 			_shaderCache.Add(path, resources);
-			Logger.Info("Shaders", $"Loaded material shader: {path}");
+
+			Logger.Info(
+				"Shaders",
+				$"Loaded material shader: {path}");
+
 			return resources;
 		}
 		catch
 		{
 			transparentPipeline?.Dispose();
 			opaquePipeline?.Dispose();
+
 			foreach (Shader shaderObject in shaders)
 				shaderObject.Dispose();
+
 			throw;
 		}
 	}
@@ -1550,16 +2045,26 @@ public sealed unsafe class RenderBackend : IDisposable
 			if (batch.InstanceCount == 0)
 				continue;
 
-			string batchShaderPath = ResolveMaterialShaderPath(batch.Material.Shader);
-			if (!ShaderPathComparer.Equals(batchShaderPath, _defaultShaderPath))
+			string batchShaderPath =
+				ResolveMaterialShaderPath(batch.Material.Shader);
+
+			if (!ShaderPathComparer.Equals(
+				batchShaderPath,
+				_defaultShaderPath))
+			{
 				return false;
+			}
 		}
 
 		return true;
 	}
 
-	/// <summary>Creates a pipeline variant using the common camera, material, lighting and instance layouts.</summary>
-	private Pipeline CreatePipeline(Shader[] shaders, bool transparent)
+	/// <summary>
+	/// Creates a pipeline variant using the common camera, material, lighting and instance layouts.
+	/// </summary>
+	private Pipeline CreatePipeline(
+		Shader[] shaders,
+		bool transparent)
 	{
 		VertexLayoutDescription positionLayout = new(
 			new VertexElementDescription(
@@ -1661,7 +2166,9 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private Pipeline CreateSkyPipeline()
 	{
-		ShaderSetDescription shaderSet = new([], _skyShaders);
+		ShaderSetDescription shaderSet = new(
+			[],
+			_skyShaders);
 
 		RasterizerStateDescription rasterizer = new(
 			FaceCullMode.None,
@@ -1687,41 +2194,51 @@ public sealed unsafe class RenderBackend : IDisposable
 		return Factory.CreateGraphicsPipeline(description);
 	}
 
-	public void RenderFrame(Scene scene, Camera camera, double time, UIDocument? uiDocument = null)
+	public void RenderFrame(
+		Scene scene,
+		Camera camera,
+		double time,
+		UIDocument? uiDocument = null)
 	{
 		if (_renderWidth <= 0 || _renderHeight <= 0)
 			return;
 
-		FrameContext frame = PrepareFrameContext(scene, camera, time);
+		FrameContext frame = PrepareFrameContext(
+			scene,
+			camera,
+			time);
 
-		bool hasUI = uiDocument is not null &&
+		bool hasUI =
+			uiDocument is not null &&
 			_uiRenderer.Prepare(
 				uiDocument,
 				_renderWidth,
 				_renderHeight);
 
-		if (!frame.HasVisibleInstances && !hasUI)
-			return;
-
 		PrepareShaderProgramsForFrame();
 
 		DirectionalLightData light = FindDirectionalLight(scene);
+
 		frame.ShadowsEnabled =
 			_shadowMapSupported &&
 			frame.HasVisibleInstances &&
 			light.Enabled &&
 			light.Intensity > 0f;
+
 		frame.ShadowViewProjection = Matrix4x4.Identity;
 		frame.ShadowInstanceCount = 0;
 
 		if (frame.ShadowsEnabled)
 		{
-			frame.ShadowViewProjection = CreateDirectionalShadowViewProjection(
-				camera,
-				(float)_renderWidth / _renderHeight,
-				light.Direction);
+			frame.ShadowViewProjection =
+				CreateDirectionalShadowViewProjection(
+					camera,
+					(float)_renderWidth / _renderHeight,
+					light.Direction);
 
-			Transform cameraTransform = camera.Entity.Get<Transform>();
+			Transform cameraTransform =
+				camera.Entity.Get<Transform>();
+
 			frame.ShadowInstanceCount = CollectShadowCasters(
 				scene,
 				cameraTransform.Position.X,
@@ -1735,7 +2252,11 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 
 		UploadFrameBuffers(frame, time);
-		UpdateLighting(light, frame.ShadowsEnabled, frame.ShadowViewProjection);
+
+		UpdateLighting(
+			light,
+			frame.ShadowsEnabled,
+			frame.ShadowViewProjection);
 
 		_commandList.Begin();
 
@@ -1745,7 +2266,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (frame.UseOcclusionCulling)
 			RecordOcclusionCullingPass(frame);
 
-		RecordMainPass(frame, hasUI);
+		RecordMainPass(
+			frame,
+			hasUI);
 
 		_commandList.End();
 
@@ -1756,42 +2279,75 @@ public sealed unsafe class RenderBackend : IDisposable
 	}
 
 	private FrameContext PrepareFrameContext(
-	Scene scene,
-	Camera camera,
-	double time)
+		Scene scene,
+		Camera camera,
+		double time)
 	{
-		Transform cameraTransform = camera.Entity.Get<Transform>();
+		Transform cameraTransform =
+			camera.Entity.Get<Transform>();
+
 		double cameraX = cameraTransform.Position.X;
 		double cameraY = cameraTransform.Position.Y;
 		double cameraZ = cameraTransform.Position.Z;
 
-		float aspect = (float)_renderWidth / _renderHeight;
+		float aspect =
+			(float)_renderWidth / _renderHeight;
+
 		camera.AspectRatio = aspect;
 
 		Matrix4x4 view = CreateViewMatrix(camera);
-		float fieldOfView = (float)(camera.FieldOfView * Math.PI / 180.0);
+
+		float fieldOfView =
+			(float)(camera.FieldOfView * Math.PI / 180.0);
+
 		float nearClip = (float)camera.NearClip;
 		float farClip = (float)camera.FarClip;
 
 		Matrix4x4 projection = CreateReverseZPerspective(
-			fieldOfView, aspect, nearClip, farClip);
-		Matrix4x4 occlusionProjection = Matrix4x4.CreatePerspectiveFieldOfView(
-			fieldOfView, aspect, nearClip, farClip);
+			fieldOfView,
+			aspect,
+			nearClip,
+			farClip);
 
-		Matrix4x4 viewProjection = view * projection;
-		Matrix4x4 occlusionViewProjection = view * occlusionProjection;
+		Matrix4x4 occlusionProjection =
+			Matrix4x4.CreatePerspectiveFieldOfView(
+				fieldOfView,
+				aspect,
+				nearClip,
+				farClip);
 
-		if (!Matrix4x4.Invert(occlusionViewProjection, out Matrix4x4 inverseViewProjection))
+		Matrix4x4 viewProjection =
+			view * projection;
+
+		Matrix4x4 occlusionViewProjection =
+			view * occlusionProjection;
+
+		if (!Matrix4x4.Invert(
+			occlusionViewProjection,
+			out Matrix4x4 inverseViewProjection))
+		{
 			return EmptyFrameContext();
+		}
 
-		FrustumPlane[] frustumPlanes = CreateFrustumPlanes(viewProjection);
+		FrustumPlane[] frustumPlanes =
+			CreateFrustumPlanes(viewProjection);
 
 		ResetBatchCaches();
-		CollectVisibleInstances(scene, cameraX, cameraY, cameraZ, frustumPlanes);
+
+		CollectVisibleInstances(
+			scene,
+			cameraX,
+			cameraY,
+			cameraZ,
+			frustumPlanes);
+
 		SortTransparentBatches();
 
-		int totalInstanceCount = CountVisibleInstances();
-		int opaqueInstanceCount = PackInstanceData(totalInstanceCount);
+		int totalInstanceCount =
+			CountVisibleInstances();
+
+		int opaqueInstanceCount =
+			PackInstanceData(totalInstanceCount);
 
 		// Custom vertex shaders may deform geometry; until matching depth variants exist, keep Hi-Z conservative.
 		bool useOcclusionCulling =
@@ -1805,8 +2361,10 @@ public sealed unsafe class RenderBackend : IDisposable
 			OcclusionViewProjection = occlusionViewProjection,
 			InverseViewProjection = inverseViewProjection,
 			FrustumPlanes = frustumPlanes,
+
 			TotalInstanceCount = totalInstanceCount,
 			OpaqueInstanceCount = opaqueInstanceCount,
+
 			UseOcclusionCulling = useOcclusionCulling
 		};
 	}
@@ -1818,14 +2376,25 @@ public sealed unsafe class RenderBackend : IDisposable
 		float farPlane)
 	{
 		if (nearPlane <= 0f)
-			throw new ArgumentOutOfRangeException(nameof(nearPlane));
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(nearPlane));
+		}
 
 		if (farPlane <= nearPlane)
-			throw new ArgumentOutOfRangeException(nameof(farPlane));
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(farPlane));
+		}
 
-		float yScale = 1f / MathF.Tan(verticalFieldOfView * 0.5f);
-		float xScale = yScale / aspectRatio;
-		float range = farPlane - nearPlane;
+		float yScale =
+			1f / MathF.Tan(verticalFieldOfView * 0.5f);
+
+		float xScale =
+			yScale / aspectRatio;
+
+		float range =
+			farPlane - nearPlane;
 
 		return new Matrix4x4(
 			xScale, 0f, 0f, 0f,
@@ -1838,23 +2407,35 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		foreach (Entity entity in scene.Entities)
 		{
-			if (!entity.Has<Light>() || !entity.Has<Transform>())
+			if (!entity.Has<Light>() ||
+				!entity.Has<Transform>())
+			{
 				continue;
+			}
 
 			Light light = entity.Get<Light>();
-			if (!light.Enabled || light.Type != LightType.Directional)
+
+			if (!light.Enabled ||
+				light.Type != LightType.Directional)
+			{
 				continue;
+			}
 
 			DVector3 directionD = light.Direction;
+
 			Vector3 direction = new(
 				(float)directionD.X,
 				(float)directionD.Y,
 				(float)directionD.Z);
 
 			if (direction.LengthSquared() <= 0.000001f)
+			{
 				direction = Vector3.UnitZ;
+			}
 			else
+			{
 				direction = Vector3.Normalize(direction);
+			}
 
 			Vector3 color = new(
 				(float)light.Color.X,
@@ -1868,7 +2449,11 @@ public sealed unsafe class RenderBackend : IDisposable
 				(float)light.Intensity);
 		}
 
-		return new DirectionalLightData(false, Vector3.UnitZ, Vector3.One, 0f);
+		return new DirectionalLightData(
+			false,
+			Vector3.UnitZ,
+			Vector3.One,
+			0f);
 	}
 
 	private void UpdateLighting(
@@ -1899,29 +2484,61 @@ public sealed unsafe class RenderBackend : IDisposable
 	}
 
 	private void CollectVisibleInstances(
-	Scene scene,
-	double cameraX,
-	double cameraY,
-	double cameraZ,
-	FrustumPlane[] frustumPlanes)
+		Scene scene,
+		double cameraX,
+		double cameraY,
+		double cameraZ,
+		FrustumPlane[] frustumPlanes)
 	{
 		foreach (Entity entity in scene.Entities)
 		{
-			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
+			if (!TryGetRenderable(
+				entity,
+				out Mesh mesh,
+				out Material material,
+				out Transform transform))
+			{
 				continue;
+			}
 
-			BatchKey key = new(mesh.Id, material.Id);
+			BatchKey key = new(
+				mesh.Id,
+				material.Id);
+
 			InstanceData instance = CreateInstanceData(
-				transform, cameraX, cameraY, cameraZ);
+				transform,
+				cameraX,
+				cameraY,
+				cameraZ);
 
-			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
-			Vector3 relativeCenter = Vector3.Transform(bounds.Center, instance.Model);
-			float worldRadius = ComputeWorldRadius(bounds, transform);
+			MeshBounds bounds =
+				GetOrCreateMeshBounds(mesh);
 
-			if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
+			Vector3 relativeCenter =
+				Vector3.Transform(
+					bounds.Center,
+					instance.Model);
+
+			float worldRadius =
+				ComputeWorldRadius(
+					bounds,
+					transform);
+
+			if (!IsSphereVisible(
+				relativeCenter,
+				worldRadius,
+				frustumPlanes))
+			{
 				continue;
+			}
 
-			AddInstanceToBatch(key, mesh, material, instance, relativeCenter, worldRadius);
+			AddInstanceToBatch(
+				key,
+				mesh,
+				material,
+				instance,
+				relativeCenter,
+				worldRadius);
 		}
 	}
 
@@ -1933,25 +2550,54 @@ public sealed unsafe class RenderBackend : IDisposable
 		Matrix4x4 shadowViewProjection)
 	{
 		ResetShadowBatches();
-		FrustumPlane[] shadowPlanes = CreateFrustumPlanes(shadowViewProjection);
+
+		FrustumPlane[] shadowPlanes =
+			CreateFrustumPlanes(shadowViewProjection);
 
 		foreach (Entity entity in scene.Entities)
 		{
-			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
+			if (!TryGetRenderable(
+				entity,
+				out Mesh mesh,
+				out Material material,
+				out Transform transform))
+			{
 				continue;
+			}
 
 			if (IsTransparent(material))
 				continue;
 
-			InstanceData instance = CreateInstanceData(transform, cameraX, cameraY, cameraZ);
-			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
-			Vector3 relativeCenter = Vector3.Transform(bounds.Center, instance.Model);
-			float worldRadius = ComputeWorldRadius(bounds, transform);
+			InstanceData instance = CreateInstanceData(
+				transform,
+				cameraX,
+				cameraY,
+				cameraZ);
 
-			if (!IsSphereVisible(relativeCenter, worldRadius, shadowPlanes))
+			MeshBounds bounds =
+				GetOrCreateMeshBounds(mesh);
+
+			Vector3 relativeCenter =
+				Vector3.Transform(
+					bounds.Center,
+					instance.Model);
+
+			float worldRadius =
+				ComputeWorldRadius(
+					bounds,
+					transform);
+
+			if (!IsSphereVisible(
+				relativeCenter,
+				worldRadius,
+				shadowPlanes))
+			{
 				continue;
+			}
 
-			if (!_shadowBatches.TryGetValue(mesh.Id, out ShadowDrawBatch? batch))
+			if (!_shadowBatches.TryGetValue(
+				mesh.Id,
+				out ShadowDrawBatch? batch))
 			{
 				batch = new ShadowDrawBatch(mesh);
 				_shadowBatches.Add(mesh.Id, batch);
@@ -1961,6 +2607,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 
 		int total = 0;
+
 		foreach (ShadowDrawBatch batch in _shadowBatches.Values)
 			total = checked(total + batch.InstanceCount);
 
@@ -1968,6 +2615,7 @@ public sealed unsafe class RenderBackend : IDisposable
 			return 0;
 
 		EnsureShadowUploadCapacity(total);
+
 		int offset = 0;
 
 		foreach (ShadowDrawBatch batch in _shadowBatches.Values)
@@ -1976,11 +2624,16 @@ public sealed unsafe class RenderBackend : IDisposable
 				continue;
 
 			batch.InstanceStart = offset;
-			batch.CopyInstancesTo(_shadowInstanceUploadData, offset);
+
+			batch.CopyInstancesTo(
+				_shadowInstanceUploadData,
+				offset);
+
 			offset += batch.InstanceCount;
 		}
 
 		EnsureShadowInstanceBufferCapacity(total);
+
 		_graphicsDevice.UpdateBuffer(
 			_shadowInstanceBuffer!,
 			0,
@@ -2001,7 +2654,10 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (_shadowInstanceUploadData.Length >= requiredCount)
 			return;
 
-		int capacity = Math.Max(1, _shadowInstanceUploadData.Length);
+		int capacity = Math.Max(
+			1,
+			_shadowInstanceUploadData.Length);
+
 		while (capacity < requiredCount)
 		{
 			if (capacity > int.MaxValue / 2)
@@ -2009,17 +2665,28 @@ public sealed unsafe class RenderBackend : IDisposable
 				capacity = requiredCount;
 				break;
 			}
+
 			capacity *= 2;
 		}
-		Array.Resize(ref _shadowInstanceUploadData, capacity);
+
+		Array.Resize(
+			ref _shadowInstanceUploadData,
+			capacity);
 	}
 
 	private void EnsureShadowInstanceBufferCapacity(int requiredCount)
 	{
-		if (_shadowInstanceBuffer != null && _shadowInstanceBufferCapacity >= requiredCount)
+		if (_shadowInstanceBuffer != null &&
+			_shadowInstanceBufferCapacity >= requiredCount)
+		{
 			return;
+		}
 
-		int capacity = _shadowInstanceBufferCapacity == 0 ? 4096 : _shadowInstanceBufferCapacity;
+		int capacity =
+			_shadowInstanceBufferCapacity == 0
+				? 4096
+				: _shadowInstanceBufferCapacity;
+
 		while (capacity < requiredCount)
 		{
 			if (capacity > int.MaxValue / 2)
@@ -2027,6 +2694,7 @@ public sealed unsafe class RenderBackend : IDisposable
 				capacity = requiredCount;
 				break;
 			}
+
 			capacity *= 2;
 		}
 
@@ -2036,6 +2704,7 @@ public sealed unsafe class RenderBackend : IDisposable
 				BufferUsage.VertexBuffer));
 
 		_shadowInstanceBuffer?.Dispose();
+
 		_shadowInstanceBuffer = newBuffer;
 		_shadowInstanceBufferCapacity = capacity;
 	}
@@ -2045,92 +2714,159 @@ public sealed unsafe class RenderBackend : IDisposable
 		float aspectRatio,
 		Vector3 lightDirection)
 	{
-		Transform cameraTransform = camera.Entity.Get<Transform>();
-		DQuaternion rotation = cameraTransform.Quaternion;
+		Transform cameraTransform =
+			camera.Entity.Get<Transform>();
 
-		Vector3 forward = ToVector3(rotation * new DVector3(0.0, 0.0, 1.0));
-		Vector3 right = ToVector3(rotation * new DVector3(1.0, 0.0, 0.0));
-		Vector3 up = ToVector3(rotation * new DVector3(0.0, 1.0, 0.0));
+		DQuaternion rotation =
+			cameraTransform.Quaternion;
 
-		float nearDistance = MathF.Max(0.1f, (float)camera.NearClip);
+		Vector3 forward = ToVector3(
+			rotation * new DVector3(0.0, 0.0, 1.0));
+
+		Vector3 right = ToVector3(
+			rotation * new DVector3(1.0, 0.0, 0.0));
+
+		Vector3 up = ToVector3(
+			rotation * new DVector3(0.0, 1.0, 0.0));
+
+		float nearDistance =
+			MathF.Max(0.1f, (float)camera.NearClip);
+
 		float shadowDistance = MathF.Max(
 			nearDistance + 1f,
-			MathF.Min((float)camera.FarClip, MaximumShadowDistance));
-		float tanHalfFov = MathF.Tan((float)(camera.FieldOfView * Math.PI / 360.0));
-		Vector3[] corners = new Vector3[8];
+			MathF.Min(
+				(float)camera.FarClip,
+				MaximumShadowDistance));
+
+		float tanHalfFov =
+			MathF.Tan(
+				(float)(camera.FieldOfView * Math.PI / 360.0));
+
+		Span<Vector3> corners =
+			stackalloc Vector3[8];
+
 		int index = 0;
 
-		foreach (float distance in new[] { nearDistance, shadowDistance })
+		for (int slice = 0; slice < 2; slice++)
 		{
-			float halfHeight = tanHalfFov * distance;
-			float halfWidth = halfHeight * aspectRatio;
-			Vector3 center = forward * distance;
+			float distance =
+				slice == 0
+					? nearDistance
+					: shadowDistance;
 
-			corners[index++] = center - right * halfWidth - up * halfHeight;
-			corners[index++] = center - right * halfWidth + up * halfHeight;
-			corners[index++] = center + right * halfWidth - up * halfHeight;
-			corners[index++] = center + right * halfWidth + up * halfHeight;
+			float halfHeight =
+				tanHalfFov * distance;
+
+			float halfWidth =
+				halfHeight * aspectRatio;
+
+			Vector3 center =
+				forward * distance;
+
+			corners[index++] =
+				center - right * halfWidth - up * halfHeight;
+
+			corners[index++] =
+				center - right * halfWidth + up * halfHeight;
+
+			corners[index++] =
+				center + right * halfWidth - up * halfHeight;
+
+			corners[index++] =
+				center + right * halfWidth + up * halfHeight;
 		}
 
 		Vector3 centerPoint = Vector3.Zero;
+
 		foreach (Vector3 corner in corners)
 			centerPoint += corner;
+
 		centerPoint /= corners.Length;
 
-		lightDirection = lightDirection.LengthSquared() > 0.000001f
-			? Vector3.Normalize(lightDirection)
-			: Vector3.UnitZ;
+		lightDirection =
+			lightDirection.LengthSquared() > 0.000001f
+				? Vector3.Normalize(lightDirection)
+				: Vector3.UnitZ;
 
-		Vector3 lightUp = MathF.Abs(Vector3.Dot(lightDirection, Vector3.UnitY)) > 0.95f
-			? Vector3.UnitZ
-			: Vector3.UnitY;
-		Vector3 lightPosition = centerPoint - lightDirection * shadowDistance;
-		Matrix4x4 lightView = Matrix4x4.CreateLookAt(lightPosition, centerPoint, lightUp);
+		Vector3 lightUp =
+			MathF.Abs(
+				Vector3.Dot(
+					lightDirection,
+					Vector3.UnitY)) > 0.95f
+				? Vector3.UnitZ
+				: Vector3.UnitY;
+
+		Vector3 lightPosition =
+			centerPoint - lightDirection * shadowDistance;
+
+		Matrix4x4 lightView =
+			Matrix4x4.CreateLookAt(
+				lightPosition,
+				centerPoint,
+				lightUp);
 
 		float minX = float.PositiveInfinity;
 		float maxX = float.NegativeInfinity;
+
 		float minY = float.PositiveInfinity;
 		float maxY = float.NegativeInfinity;
+
 		float minDepth = float.PositiveInfinity;
 		float maxDepth = float.NegativeInfinity;
 
 		foreach (Vector3 corner in corners)
 		{
-			Vector3 lightSpace = Vector3.Transform(corner, lightView);
+			Vector3 lightSpace =
+				Vector3.Transform(
+					corner,
+					lightView);
+
 			minX = MathF.Min(minX, lightSpace.X);
 			maxX = MathF.Max(maxX, lightSpace.X);
+
 			minY = MathF.Min(minY, lightSpace.Y);
 			maxY = MathF.Max(maxY, lightSpace.Y);
+
 			float depth = -lightSpace.Z;
+
 			minDepth = MathF.Min(minDepth, depth);
 			maxDepth = MathF.Max(maxDepth, depth);
 		}
 
-		float padding = MathF.Max(shadowDistance * 0.05f, 1f);
-		float nearPlane = MathF.Max(0.1f, minDepth - shadowDistance);
-		float farPlane = MathF.Max(nearPlane + 1f, maxDepth + shadowDistance);
+		float padding =
+			MathF.Max(shadowDistance * 0.05f, 1f);
 
-		Matrix4x4 lightProjection = Matrix4x4.CreateOrthographicOffCenter(
-			minX - padding,
-			maxX + padding,
-			minY - padding,
-			maxY + padding,
-			nearPlane,
-			farPlane);
+		float nearPlane =
+			MathF.Max(0.1f, minDepth - padding);
+
+		float farPlane =
+			MathF.Max(
+				nearPlane + 1f,
+				maxDepth + padding);
+
+		Matrix4x4 lightProjection =
+			Matrix4x4.CreateOrthographicOffCenter(
+				minX - padding,
+				maxX + padding,
+				minY - padding,
+				maxY + padding,
+				nearPlane,
+				farPlane);
 
 		return lightView * lightProjection;
 	}
 
-	private static Vector3 ToVector3(DVector3 value) => new(
-		(float)value.X,
-		(float)value.Y,
-		(float)value.Z);
+	private static Vector3 ToVector3(DVector3 value) =>
+		new(
+			(float)value.X,
+			(float)value.Y,
+			(float)value.Z);
 
 	private static bool TryGetRenderable(
-	Entity entity,
-	out Mesh mesh,
-	out Material material,
-	out Transform transform)
+		Entity entity,
+		out Mesh mesh,
+		out Material material,
+		out Transform transform)
 	{
 		mesh = null!;
 		material = null!;
@@ -2139,20 +2875,36 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (!entity.Has<MeshRenderer>())
 			return false;
 
-		MeshRenderer renderer = entity.Get<MeshRenderer>();
+		MeshRenderer renderer =
+			entity.Get<MeshRenderer>();
+
 		if (!renderer.Visible ||
 			renderer.Mesh == null ||
 			renderer.Material == null ||
-			!renderer.Mesh.Data.HasNormals ||
 			!entity.Has<Transform>())
+		{
 			return false;
+		}
 
-		if (renderer.Material.Opacity <= 0.0 || renderer.Material.AlbedoColor.W <= 0.0)
+		MeshData data = renderer.Mesh.Data;
+
+		if (data.VertexCount <= 0 ||
+			data.IndexCount <= 0 ||
+			!data.HasNormals)
+		{
 			return false;
+		}
+
+		if (renderer.Material.Opacity <= 0.0 ||
+			renderer.Material.AlbedoColor.W <= 0.0)
+		{
+			return false;
+		}
 
 		mesh = renderer.Mesh;
 		material = renderer.Material;
 		transform = entity.Get<Transform>();
+
 		return true;
 	}
 
@@ -2160,32 +2912,90 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		foreach (DrawBatch batch in _drawBatches.Values)
 			batch.Reset();
-		foreach (TransparentBatch batch in _transparentBatches.Values)
-			batch.Reset();
+
+		_transparentInstances.Clear();
 		_sortedTransparentBatches.Clear();
+
+		_transparentBatchPoolUsed = 0;
+	}
+
+	private TransparentBatch RentTransparentBatch(
+		Mesh mesh,
+		Material material)
+	{
+		TransparentBatch batch;
+
+		if (_transparentBatchPoolUsed >= _transparentBatchPool.Count)
+		{
+			batch = new TransparentBatch(
+				mesh,
+				material);
+
+			_transparentBatchPool.Add(batch);
+		}
+		else
+		{
+			batch = _transparentBatchPool[_transparentBatchPoolUsed];
+
+			batch.Reset(
+				mesh,
+				material);
+		}
+
+		_transparentBatchPoolUsed++;
+
+		_sortedTransparentBatches.Add(batch);
+
+		return batch;
 	}
 
 	private void SortTransparentBatches()
 	{
-		foreach (TransparentBatch batch in _transparentBatches.Values)
-		{
-			if (batch.InstanceCount == 0)
-				continue;
-			batch.SortInstances();
-			_sortedTransparentBatches.Add(batch);
-		}
+		if (_transparentInstances.Count == 0)
+			return;
 
-		_sortedTransparentBatches.Sort(static (left, right) =>
-			right.SortDistanceSquared.CompareTo(left.SortDistanceSquared));
+		_transparentInstances.Sort(
+			TransparentInstanceComparer.Instance);
+
+		BatchKey? currentKey = null;
+		TransparentBatch? currentBatch = null;
+
+		foreach (TransparentInstance instance in _transparentInstances)
+		{
+			BatchKey key = new(
+				instance.Mesh.Id,
+				instance.Material.Id);
+
+			if (!currentKey.HasValue ||
+				currentKey.Value != key)
+			{
+				currentKey = key;
+
+				currentBatch = RentTransparentBatch(
+					instance.Mesh,
+					instance.Material);
+			}
+
+			currentBatch!.AddInstance(instance.Data);
+		}
 	}
 
 	private int CountVisibleInstances()
 	{
 		int total = 0;
+
 		foreach (DrawBatch batch in _drawBatches.Values)
-			total = checked(total + batch.InstanceCount);
+		{
+			total = checked(
+				total + batch.InstanceCount);
+		}
+
 		foreach (TransparentBatch batch in _sortedTransparentBatches)
-			total = checked(total + batch.InstanceCount);
+		{
+			total = checked(
+				total + batch.InstanceCount);
+		}
+
 		return total;
 	}
 
@@ -2194,7 +3004,8 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (totalInstanceCount == 0)
 			return 0;
 
-		EnsureInstanceUploadCapacity(totalInstanceCount);
+		EnsureInstanceUploadCapacity(
+			totalInstanceCount);
 
 		int instanceOffset = 0;
 		int batchIndex = 0;
@@ -2206,61 +3017,96 @@ public sealed unsafe class RenderBackend : IDisposable
 
 			batch.InstanceStart = instanceOffset;
 			batch.BatchIndex = batchIndex;
-			batch.CopyInstancesTo(_instanceUploadData, instanceOffset);
-			batch.CopyOcclusionInstancesTo(_occlusionUploadData, instanceOffset);
-			_occlusionIndirectUploadData[batchIndex] = new IndirectDrawIndexedArguments
-			{
-				IndexCount = checked((uint)batch.Mesh.Data.IndexCount),
-				InstanceCount = 0,
-				FirstIndex = 0,
-				VertexOffset = 0,
-				FirstInstance = 0
-			};
+
+			batch.CopyInstancesTo(
+				_instanceUploadData,
+				instanceOffset);
+
+			batch.CopyOcclusionInstancesTo(
+				_occlusionUploadData,
+				instanceOffset);
+
+			_occlusionIndirectUploadData[batchIndex] =
+				new IndirectDrawIndexedArguments
+				{
+					IndexCount = checked(
+						(uint)batch.Mesh.Data.IndexCount),
+
+					InstanceCount = 0,
+
+					FirstIndex = 0,
+					VertexOffset = 0,
+					FirstInstance = 0
+				};
+
 			batchIndex++;
+
 			instanceOffset += batch.InstanceCount;
 		}
 
-		int opaqueInstanceCount = instanceOffset;
+		int opaqueInstanceCount =
+			instanceOffset;
 
 		foreach (TransparentBatch batch in _sortedTransparentBatches)
 		{
 			batch.InstanceStart = instanceOffset;
-			batch.CopyInstancesTo(_instanceUploadData, instanceOffset);
+
+			batch.CopyInstancesTo(
+				_instanceUploadData,
+				instanceOffset);
+
 			instanceOffset += batch.InstanceCount;
 		}
 
 		return opaqueInstanceCount;
 	}
 
-	private void UploadFrameBuffers(FrameContext frame, double time)
+	private void UploadFrameBuffers(
+		FrameContext frame,
+		double time)
 	{
 		if (frame.TotalInstanceCount > 0)
 		{
-			EnsureInstanceBufferCapacity(_instanceUploadData.Length);
+			EnsureInstanceBufferCapacity(
+				_instanceUploadData.Length);
 
 			_graphicsDevice.UpdateBuffer(
 				_instanceBuffer!,
 				0,
 				ref _instanceUploadData[0],
-				checked((uint)(frame.TotalInstanceCount * InstanceDataSize)));
+				checked((uint)(
+					frame.TotalInstanceCount * InstanceDataSize)));
 		}
 
 		if (frame.UseOcclusionCulling)
 		{
-			EnsureOcclusionBuffersCapacity(frame.TotalInstanceCount);
-			_graphicsDevice.UpdateBuffer(
-				_occlusionMetadataBuffer!, 0, ref _occlusionUploadData[0],
-				checked((uint)(frame.OpaqueInstanceCount * OcclusionInstanceDataSize)));
+			EnsureOcclusionBuffersCapacity(
+				frame.TotalInstanceCount);
 
-			int opaqueBatchCount = CountOpaqueBatches();
+			_graphicsDevice.UpdateBuffer(
+				_occlusionMetadataBuffer!,
+				0,
+				ref _occlusionUploadData[0],
+				checked((uint)(
+					frame.OpaqueInstanceCount *
+					OcclusionInstanceDataSize)));
+
+			int opaqueBatchCount =
+				CountOpaqueBatches();
+
 			if (opaqueBatchCount > 0)
 			{
 				_graphicsDevice.UpdateBuffer(
-					_occlusionIndirectBuffer!, 0, ref _occlusionIndirectUploadData[0],
-					checked((uint)(opaqueBatchCount * IndexedIndirectCommandSize)));
+					_occlusionIndirectBuffer!,
+					0,
+					ref _occlusionIndirectUploadData[0],
+					checked((uint)(
+						opaqueBatchCount *
+						IndexedIndirectCommandSize)));
 			}
 
 			EnsureOcclusionTextures();
+
 			_graphicsDevice.UpdateBuffer(
 				_occlusionCullParametersBuffer!,
 				0,
@@ -2276,71 +3122,132 @@ public sealed unsafe class RenderBackend : IDisposable
 		_graphicsDevice.UpdateBuffer(
 			_cameraBuffer,
 			0,
-			new CameraBuffer(frame.ViewProjection, (float)time));
+			new CameraBuffer(
+				frame.ViewProjection,
+				(float)time));
 
 		_graphicsDevice.UpdateBuffer(
-			_occlusionCameraBuffer, 0, new CameraBuffer(frame.OcclusionViewProjection));
+			_occlusionCameraBuffer,
+			0,
+			new CameraBuffer(
+				frame.OcclusionViewProjection));
 
 		_graphicsDevice.UpdateBuffer(
 			_skyBuffer,
 			0,
-			new SkyBuffer(frame.InverseViewProjection, (float)time));
+			new SkyBuffer(
+				frame.InverseViewProjection,
+				(float)time));
 	}
 
 	private int CountOpaqueBatches()
 	{
 		int count = 0;
+
 		foreach (DrawBatch batch in _drawBatches.Values)
+		{
 			if (batch.InstanceCount > 0)
 				count++;
+		}
+
 		return count;
 	}
 
 	private void RecordOcclusionCullingPass(FrameContext frame)
 	{
-		_commandList.SetFramebuffer(_occlusionFramebuffer!);
+		_commandList.SetFramebuffer(
+			_occlusionFramebuffer!);
+
 		_commandList.SetFullViewports();
+
 		_commandList.ClearDepthStencil(1.0f);
-		_commandList.SetPipeline(_occlusionDepthPipeline!);
-		_commandList.SetGraphicsResourceSet(0, _occlusionCameraResourceSet);
+
+		_commandList.SetPipeline(
+			_occlusionDepthPipeline!);
+
+		_commandList.SetGraphicsResourceSet(
+			0,
+			_occlusionCameraResourceSet);
 
 		foreach (DrawBatch batch in _drawBatches.Values)
 		{
 			if (batch.InstanceCount == 0)
 				continue;
 
-			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
-			_commandList.SetVertexBuffer(0, meshBuffer.PositionBuffer);
+			MeshBuffer meshBuffer =
+				GetOrCreateMeshBuffer(batch.Mesh);
+
+			_commandList.SetVertexBuffer(
+				0,
+				meshBuffer.PositionBuffer);
+
 			if (meshBuffer.NormalBuffer != null)
-				_commandList.SetVertexBuffer(1, meshBuffer.NormalBuffer);
+			{
+				_commandList.SetVertexBuffer(
+					1,
+					meshBuffer.NormalBuffer);
+			}
+
 			if (meshBuffer.UVBuffer != null)
-				_commandList.SetVertexBuffer(2, meshBuffer.UVBuffer);
-			_commandList.SetVertexBuffer(3, _instanceBuffer!,
-				checked((uint)(batch.InstanceStart * InstanceDataSize)));
-			_commandList.SetIndexBuffer(meshBuffer.IndexBuffer, IndexFormat.UInt32);
+			{
+				_commandList.SetVertexBuffer(
+					2,
+					meshBuffer.UVBuffer);
+			}
+
+			_commandList.SetVertexBuffer(
+				3,
+				_instanceBuffer!,
+				checked((uint)(
+					batch.InstanceStart *
+					InstanceDataSize)));
+
+			_commandList.SetIndexBuffer(
+				meshBuffer.IndexBuffer,
+				IndexFormat.UInt32);
+
 			_commandList.DrawIndexed(
-				meshBuffer.IndexCount, (uint)batch.InstanceCount, 0, 0, 0);
+				meshBuffer.IndexCount,
+				(uint)batch.InstanceCount,
+				0,
+				0,
+				0);
 		}
 
 		BuildHiZMipChain();
+
 		DispatchOcclusionCull(frame);
 	}
 
 	private void BuildHiZMipChain()
 	{
-		_commandList.SetPipeline(_hiZCopyPipeline!);
-		_commandList.SetComputeResourceSet(0, _hiZCopyResourceSet!);
+		_commandList.SetPipeline(
+			_hiZCopyPipeline!);
+
+		_commandList.SetComputeResourceSet(
+			0,
+			_hiZCopyResourceSet!);
+
 		_commandList.Dispatch(
 			(uint)((_renderWidth + 7) / 8),
 			(uint)((_renderHeight + 7) / 8),
 			1);
 
-		_commandList.SetPipeline(_hiZDownsamplePipeline!);
+		_commandList.SetPipeline(
+			_hiZDownsamplePipeline!);
+
 		for (int mip = 1; mip < _hiZMipViews.Length; mip++)
 		{
-			_commandList.SetComputeResourceSet(0, _hiZDownsampleResourceSets[mip - 1]);
-			int mipWidth = Math.Max(1, _renderWidth >> mip);
-			int mipHeight = Math.Max(1, _renderHeight >> mip);
+			_commandList.SetComputeResourceSet(
+				0,
+				_hiZDownsampleResourceSets[mip - 1]);
+
+			int mipWidth =
+				Math.Max(1, _renderWidth >> mip);
+
+			int mipHeight =
+				Math.Max(1, _renderHeight >> mip);
+
 			_commandList.Dispatch(
 				(uint)((mipWidth + 7) / 8),
 				(uint)((mipHeight + 7) / 8),
@@ -2350,50 +3257,89 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private void DispatchOcclusionCull(FrameContext frame)
 	{
-		_commandList.SetPipeline(_occlusionCullPipeline!);
-		_commandList.SetComputeResourceSet(0, _occlusionCullResourceSet!);
+		_commandList.SetPipeline(
+			_occlusionCullPipeline!);
+
+		_commandList.SetComputeResourceSet(
+			0,
+			_occlusionCullResourceSet!);
+
 		_commandList.Dispatch(
-			(uint)((frame.OpaqueInstanceCount + 63) / 64), 1, 1);
+			(uint)((frame.OpaqueInstanceCount + 63) / 64),
+			1,
+			1);
 	}
 
 	private void RecordShadowPass(FrameContext frame)
 	{
-		if (!_shadowMapSupported || _shadowFramebuffer == null || _shadowPipeline == null)
+		if (!_shadowMapSupported ||
+			_shadowFramebuffer == null ||
+			_shadowPipeline == null)
+		{
 			return;
+		}
 
-		_commandList.SetFramebuffer(_shadowFramebuffer);
+		_commandList.SetFramebuffer(
+			_shadowFramebuffer);
+
 		_commandList.SetFullViewports();
+
 		_commandList.ClearDepthStencil(1.0f);
-		_commandList.SetPipeline(_shadowPipeline);
-		_commandList.SetGraphicsResourceSet(0, _shadowCameraResourceSet);
+
+		_commandList.SetPipeline(
+			_shadowPipeline);
+
+		_commandList.SetGraphicsResourceSet(
+			0,
+			_shadowCameraResourceSet);
 
 		foreach (ShadowDrawBatch batch in _shadowBatches.Values)
 		{
 			if (batch.InstanceCount == 0)
 				continue;
 
-			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
-			_commandList.SetVertexBuffer(0, meshBuffer.PositionBuffer);
+			MeshBuffer meshBuffer =
+				GetOrCreateMeshBuffer(batch.Mesh);
+
+			_commandList.SetVertexBuffer(
+				0,
+				meshBuffer.PositionBuffer);
+
 			_commandList.SetVertexBuffer(
 				1,
 				_shadowInstanceBuffer!,
-				checked((uint)(batch.InstanceStart * InstanceDataSize)));
-			_commandList.SetIndexBuffer(meshBuffer.IndexBuffer, IndexFormat.UInt32);
+				checked((uint)(
+					batch.InstanceStart *
+					InstanceDataSize)));
+
+			_commandList.SetIndexBuffer(
+				meshBuffer.IndexBuffer,
+				IndexFormat.UInt32);
+
 			_commandList.DrawIndexed(
 				meshBuffer.IndexCount,
 				(uint)batch.InstanceCount,
 				0,
 				0,
 				0);
+
 			frame.ShadowDrawCalls++;
 		}
 	}
 
-	private void RecordMainPass(FrameContext frame, bool renderUI)
+	private void RecordMainPass(
+		FrameContext frame,
+		bool renderUI)
 	{
-		_commandList.SetFramebuffer(_graphicsDevice.SwapchainFramebuffer);
+		_commandList.SetFramebuffer(
+			_graphicsDevice.SwapchainFramebuffer);
+
 		_commandList.SetFullViewports();
-		_commandList.ClearColorTarget(0, RgbaFloat.Black);
+
+		_commandList.ClearColorTarget(
+			0,
+			RgbaFloat.Black);
+
 		_commandList.ClearDepthStencil(0.0f);
 
 		RecordSkyPass(frame);
@@ -2401,16 +3347,20 @@ public sealed unsafe class RenderBackend : IDisposable
 		RecordTransparentPass(frame);
 
 		if (renderUI)
-		{
 			_uiRenderer.Record(_commandList);
-		}
 	}
 
 	private void RecordSkyPass(FrameContext frame)
 	{
-		_commandList.SetPipeline(_skyPipeline);
-		_commandList.SetGraphicsResourceSet(0, _skyResourceSet);
+		_commandList.SetPipeline(
+			_skyPipeline);
+
+		_commandList.SetGraphicsResourceSet(
+			0,
+			_skyResourceSet);
+
 		_commandList.Draw(3);
+
 		frame.SkyDrawCalls++;
 	}
 
@@ -2418,51 +3368,84 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		Pipeline? boundPipeline = null;
 		Guid boundMaterialId = Guid.Empty;
+		bool hasBoundMaterial = false;
 
 		foreach (DrawBatch batch in _drawBatches.Values)
 		{
 			if (batch.InstanceCount == 0)
 				continue;
 
-			ShaderProgramResources program = GetOrCreateShaderProgram(batch.Material.Shader);
-			if (!ReferenceEquals(boundPipeline, program.OpaquePipeline))
+			ShaderProgramResources program =
+				GetOrCreateShaderProgram(batch.Material.Shader);
+
+			if (!ReferenceEquals(
+				boundPipeline,
+				program.OpaquePipeline))
 			{
-				_commandList.SetPipeline(program.OpaquePipeline);
-				_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
-				_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+				_commandList.SetPipeline(
+					program.OpaquePipeline);
+
+				_commandList.SetGraphicsResourceSet(
+					0,
+					_cameraResourceSet);
+
+				_commandList.SetGraphicsResourceSet(
+					2,
+					_lightingResourceSet);
+
 				boundPipeline = program.OpaquePipeline;
-				boundMaterialId = Guid.Empty;
+
+				hasBoundMaterial = false;
 			}
 
-			if (boundMaterialId != batch.Material.Id)
+			if (!hasBoundMaterial ||
+				boundMaterialId != batch.Material.Id)
 			{
 				BindMaterial(batch.Material);
+
 				boundMaterialId = batch.Material.Id;
+				hasBoundMaterial = true;
 			}
 
-			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
-			BindMeshVertices(meshBuffer, batch.InstanceStart);
+			MeshBuffer meshBuffer =
+				GetOrCreateMeshBuffer(batch.Mesh);
+
+			BindMeshVertices(
+				meshBuffer,
+				batch.InstanceStart);
 
 			if (frame.UseOcclusionCulling)
 			{
-				_commandList.SetVertexBuffer(3, _occlusionVisibleInstanceBuffer!,
-					checked((uint)(batch.InstanceStart * InstanceDataSize)));
+				_commandList.SetVertexBuffer(
+					3,
+					_occlusionVisibleInstanceBuffer!,
+					checked((uint)(
+						batch.InstanceStart *
+						InstanceDataSize)));
 
 				_commandList.DrawIndexedIndirect(
 					_occlusionIndirectBuffer!,
-					checked((uint)(batch.BatchIndex * IndexedIndirectCommandSize)),
+					checked((uint)(
+						batch.BatchIndex *
+						IndexedIndirectCommandSize)),
 					1,
 					(uint)IndexedIndirectCommandSize);
 			}
 			else
 			{
-				_commandList.SetVertexBuffer(3, _instanceBuffer!,
-					checked((uint)(batch.InstanceStart * InstanceDataSize)));
+				_commandList.SetVertexBuffer(
+					3,
+					_instanceBuffer!,
+					checked((uint)(
+						batch.InstanceStart *
+						InstanceDataSize)));
 
 				_commandList.DrawIndexed(
 					meshBuffer.IndexCount,
 					(uint)batch.InstanceCount,
-					0, 0, 0);
+					0,
+					0,
+					0);
 			}
 
 			frame.OpaqueDrawCalls++;
@@ -2476,43 +3459,77 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		Pipeline? boundPipeline = null;
 		Guid boundMaterialId = Guid.Empty;
+		bool hasBoundMaterial = false;
 
 		foreach (TransparentBatch batch in _sortedTransparentBatches)
 		{
-			ShaderProgramResources program = GetOrCreateShaderProgram(batch.Material.Shader);
-			if (!ReferenceEquals(boundPipeline, program.TransparentPipeline))
+			if (batch.InstanceCount == 0)
+				continue;
+
+			ShaderProgramResources program =
+				GetOrCreateShaderProgram(batch.Material.Shader);
+
+			if (!ReferenceEquals(
+				boundPipeline,
+				program.TransparentPipeline))
 			{
-				_commandList.SetPipeline(program.TransparentPipeline);
-				_commandList.SetGraphicsResourceSet(0, _cameraResourceSet);
-				_commandList.SetGraphicsResourceSet(2, _lightingResourceSet);
+				_commandList.SetPipeline(
+					program.TransparentPipeline);
+
+				_commandList.SetGraphicsResourceSet(
+					0,
+					_cameraResourceSet);
+
+				_commandList.SetGraphicsResourceSet(
+					2,
+					_lightingResourceSet);
+
 				boundPipeline = program.TransparentPipeline;
-				boundMaterialId = Guid.Empty;
+
+				hasBoundMaterial = false;
 			}
 
-			if (boundMaterialId != batch.Material.Id)
+			if (!hasBoundMaterial ||
+				boundMaterialId != batch.Material.Id)
 			{
 				BindMaterial(batch.Material);
+
 				boundMaterialId = batch.Material.Id;
+				hasBoundMaterial = true;
 			}
 
-			MeshBuffer meshBuffer = GetOrCreateMeshBuffer(batch.Mesh);
-			BindMeshVertices(meshBuffer, batch.InstanceStart);
-			_commandList.SetVertexBuffer(3, _instanceBuffer!,
-				checked((uint)(batch.InstanceStart * InstanceDataSize)));
+			MeshBuffer meshBuffer =
+				GetOrCreateMeshBuffer(batch.Mesh);
+
+			BindMeshVertices(
+				meshBuffer,
+				batch.InstanceStart);
+
+			_commandList.SetVertexBuffer(
+				3,
+				_instanceBuffer!,
+				checked((uint)(
+					batch.InstanceStart *
+					InstanceDataSize)));
 
 			_commandList.DrawIndexed(
 				meshBuffer.IndexCount,
 				(uint)batch.InstanceCount,
-				0, 0, 0);
+				0,
+				0,
+				0);
 
 			frame.TransparentDrawCalls++;
 		}
 	}
 
-	/// <summary>Updates a material GPU buffer only when its parameters have actually changed.</summary>
+	/// <summary>
+	/// Updates a material GPU buffer only when its parameters have actually changed.
+	/// </summary>
 	private void BindMaterial(Material material)
 	{
-		MaterialResources resources = GetOrCreateMaterialResources(material);
+		MaterialResources resources =
+			GetOrCreateMaterialResources(material);
 
 		Vector4 albedoColor = new(
 			(float)material.AlbedoColor.X,
@@ -2546,26 +3563,52 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (!resources.HasUploadedBuffer ||
 			!resources.LastUploadedBuffer.Equals(materialBuffer))
 		{
-			_graphicsDevice.UpdateBuffer(resources.Buffer, 0, materialBuffer);
-			resources.LastUploadedBuffer = materialBuffer;
+			_graphicsDevice.UpdateBuffer(
+				resources.Buffer,
+				0,
+				materialBuffer);
+
+			resources.LastUploadedBuffer =
+				materialBuffer;
+
 			resources.HasUploadedBuffer = true;
 		}
 
-		_commandList.SetGraphicsResourceSet(1, resources.ResourceSet);
+		_commandList.SetGraphicsResourceSet(
+			1,
+			resources.ResourceSet);
 	}
 
-	private void BindMeshVertices(MeshBuffer meshBuffer, int instanceStart)
+	private void BindMeshVertices(
+		MeshBuffer meshBuffer,
+		int instanceStart)
 	{
-		_commandList.SetVertexBuffer(0, meshBuffer.PositionBuffer);
-		if (meshBuffer.NormalBuffer != null)
-			_commandList.SetVertexBuffer(1, meshBuffer.NormalBuffer);
-		if (meshBuffer.UVBuffer != null)
-			_commandList.SetVertexBuffer(2, meshBuffer.UVBuffer);
+		_commandList.SetVertexBuffer(
+			0,
+			meshBuffer.PositionBuffer);
 
-		_commandList.SetIndexBuffer(meshBuffer.IndexBuffer, IndexFormat.UInt32);
+		if (meshBuffer.NormalBuffer != null)
+		{
+			_commandList.SetVertexBuffer(
+				1,
+				meshBuffer.NormalBuffer);
+		}
+
+		if (meshBuffer.UVBuffer != null)
+		{
+			_commandList.SetVertexBuffer(
+				2,
+				meshBuffer.UVBuffer);
+		}
+
+		_commandList.SetIndexBuffer(
+			meshBuffer.IndexBuffer,
+			IndexFormat.UInt32);
 	}
 
-	private static float ComputeWorldRadius(MeshBounds bounds, Transform transform)
+	private static float ComputeWorldRadius(
+		MeshBounds bounds,
+		Transform transform)
 	{
 		Vector3 scale = new(
 			(float)transform.Scale.X,
@@ -2574,7 +3617,9 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		float maxScale = MathF.Max(
 			MathF.Abs(scale.X),
-			MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
+			MathF.Max(
+				MathF.Abs(scale.Y),
+				MathF.Abs(scale.Z)));
 
 		return bounds.Radius * maxScale;
 	}
@@ -2589,35 +3634,53 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		if (IsTransparent(material))
 		{
-			float distanceSquared = relativeCenter.LengthSquared();
-			if (!_transparentBatches.TryGetValue(key, out TransparentBatch? batch))
-			{
-				batch = new TransparentBatch(mesh, material);
-				_transparentBatches.Add(key, batch);
-			}
-			batch.AddInstance(instance, distanceSquared);
+			float distanceSquared =
+				relativeCenter.LengthSquared();
+
+			_transparentInstances.Add(
+				new TransparentInstance(
+					mesh,
+					material,
+					instance,
+					distanceSquared));
 		}
 		else
 		{
-			if (!_drawBatches.TryGetValue(key, out DrawBatch? batch))
+			if (!_drawBatches.TryGetValue(
+				key,
+				out DrawBatch? batch))
 			{
-				batch = new DrawBatch(mesh, material);
-				_drawBatches.Add(key, batch);
+				batch = new DrawBatch(
+					mesh,
+					material);
+
+				_drawBatches.Add(
+					key,
+					batch);
 			}
-			batch.AddInstance(instance, relativeCenter, worldRadius);
+
+			batch.AddInstance(
+				instance,
+				relativeCenter,
+				worldRadius);
 		}
 	}
 
 	private void LogDrawCalls(FrameContext frame)
 	{
-		long currentTime = Environment.TickCount64;
+		long currentTime =
+			Environment.TickCount64;
+
 		if (currentTime - _lastDrawCallLogTime < 1000)
 			return;
 
 		_lastDrawCallLogTime = currentTime;
 
-		int totalDrawCalls = frame.SkyDrawCalls + frame.ShadowDrawCalls +
-			frame.OpaqueDrawCalls + frame.TransparentDrawCalls;
+		int totalDrawCalls =
+			frame.SkyDrawCalls +
+			frame.ShadowDrawCalls +
+			frame.OpaqueDrawCalls +
+			frame.TransparentDrawCalls;
 
 		Logger.Debug(
 			"RenderStats",
@@ -2632,20 +3695,31 @@ public sealed unsafe class RenderBackend : IDisposable
 		ViewProjection = Matrix4x4.Identity,
 		OcclusionViewProjection = Matrix4x4.Identity,
 		InverseViewProjection = Matrix4x4.Identity,
+
 		FrustumPlanes = [],
+
 		TotalInstanceCount = 0,
 		OpaqueInstanceCount = 0,
+
 		UseOcclusionCulling = false,
+
 		ShadowsEnabled = false,
 		ShadowViewProjection = Matrix4x4.Identity,
 		ShadowInstanceCount = 0
 	};
 
 	private bool IsTransparent(Material material) =>
-	material.Opacity < 1.0 ||
-	material.AlbedoColor.W < 1.0 ||
-	material.UseAlphaBlending ||
-	TextureHasAlpha(material.Albedo);
+		material.Opacity < 1.0 ||
+		material.AlbedoColor.W < 1.0 ||
+		material.UseAlphaBlending ||
+		TextureHasAlpha(material.Albedo);
+
+	private static string? NormalizeTexturePath(string? path)
+	{
+		return string.IsNullOrWhiteSpace(path)
+			? null
+			: Path.GetFullPath(path);
+	}
 
 	private bool TextureHasAlpha(string? path)
 	{
@@ -2654,8 +3728,12 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		string fullPath = Path.GetFullPath(path);
 
-		if (_textureAlphaCache.TryGetValue(fullPath, out bool cached))
+		if (_textureAlphaCache.TryGetValue(
+			fullPath,
+			out bool cached))
+		{
 			return cached;
+		}
 
 		_ = GetOrCreateTexture(fullPath);
 
@@ -2669,11 +3747,17 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (_instanceUploadData.Length >= requiredCount &&
 			_occlusionUploadData.Length >= requiredCount &&
 			_occlusionIndirectUploadData.Length >= requiredCount)
+		{
 			return;
+		}
 
-		int capacity = Math.Max(1, Math.Max(
-			Math.Max(_instanceUploadData.Length, _occlusionUploadData.Length),
-			_occlusionIndirectUploadData.Length));
+		int capacity = Math.Max(
+			1,
+			Math.Max(
+				Math.Max(
+					_instanceUploadData.Length,
+					_occlusionUploadData.Length),
+				_occlusionIndirectUploadData.Length));
 
 		while (capacity < requiredCount)
 		{
@@ -2686,9 +3770,17 @@ public sealed unsafe class RenderBackend : IDisposable
 			capacity *= 2;
 		}
 
-		Array.Resize(ref _instanceUploadData, capacity);
-		Array.Resize(ref _occlusionUploadData, capacity);
-		Array.Resize(ref _occlusionIndirectUploadData, capacity);
+		Array.Resize(
+			ref _instanceUploadData,
+			capacity);
+
+		Array.Resize(
+			ref _occlusionUploadData,
+			capacity);
+
+		Array.Resize(
+			ref _occlusionIndirectUploadData,
+			capacity);
 	}
 
 	private void EnsureInstanceBufferCapacity(int requiredCapacity)
@@ -2699,9 +3791,10 @@ public sealed unsafe class RenderBackend : IDisposable
 			return;
 		}
 
-		int capacity = _instanceBufferCapacity == 0
-			? 4096
-			: _instanceBufferCapacity;
+		int capacity =
+			_instanceBufferCapacity == 0
+				? 4096
+				: _instanceBufferCapacity;
 
 		while (capacity < requiredCapacity)
 		{
@@ -2714,18 +3807,28 @@ public sealed unsafe class RenderBackend : IDisposable
 			capacity *= 2;
 		}
 
-		uint bufferSize = checked((uint)(capacity * InstanceDataSize));
+		uint bufferSize =
+			checked((uint)(capacity * InstanceDataSize));
 
-		BufferUsage instanceBufferUsage = BufferUsage.VertexBuffer;
+		BufferUsage instanceBufferUsage =
+			BufferUsage.VertexBuffer;
+
 		uint instanceStride = 0;
+
 		if (_occlusionCullingSupported)
 		{
-			instanceBufferUsage |= BufferUsage.StructuredBufferReadOnly;
-			instanceStride = (uint)InstanceDataSize;
+			instanceBufferUsage |=
+				BufferUsage.StructuredBufferReadOnly;
+
+			instanceStride =
+				(uint)InstanceDataSize;
 		}
 
 		DeviceBuffer newBuffer = Factory.CreateBuffer(
-			new BufferDescription(bufferSize, instanceBufferUsage, instanceStride));
+			new BufferDescription(
+				bufferSize,
+				instanceBufferUsage,
+				instanceStride));
 
 		if (_occlusionCullingSupported)
 		{
@@ -2734,18 +3837,25 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 
 		_instanceBuffer?.Dispose();
+
 		_instanceBuffer = newBuffer;
 		_instanceBufferCapacity = capacity;
+
 		if (_occlusionCullingSupported)
 			RecreateOcclusionCullResourceSet();
 	}
 
 	private Texture GetOrCreateTexture(string path)
 	{
-		string fullPath = Path.GetFullPath(path);
+		string fullPath =
+			Path.GetFullPath(path);
 
-		if (_textureCache.TryGetValue(fullPath, out Texture? existing))
+		if (_textureCache.TryGetValue(
+			fullPath,
+			out Texture? existing))
+		{
 			return existing;
+		}
 
 		Texture texture = TextureLoader.Load(
 			Factory,
@@ -2756,65 +3866,133 @@ public sealed unsafe class RenderBackend : IDisposable
 			out bool hasAlpha,
 			out int mipLevels);
 
-		_textureCache.Add(fullPath, texture);
-		_textureAlphaCache[fullPath] = hasAlpha;
+		_textureCache.Add(
+			fullPath,
+			texture);
+
+		_textureAlphaCache[fullPath] =
+			hasAlpha;
 
 		return texture;
 	}
 
-	private MaterialResources GetOrCreateMaterialResources(Material material)
+	private MaterialResources GetOrCreateMaterialResources(
+		Material material)
 	{
+		string? texturePath =
+			NormalizeTexturePath(material.Albedo);
+
 		if (_materialCache.TryGetValue(
 			material.Id,
 			out MaterialResources? existing))
 		{
+			if (!ShaderPathComparer.Equals(
+				existing.TexturePath ?? string.Empty,
+				texturePath ?? string.Empty))
+			{
+				Texture replacementTexture =
+					texturePath == null
+						? _whiteTexture
+						: GetOrCreateTexture(texturePath);
+
+				ResourceSet replacementResourceSet =
+					Factory.CreateResourceSet(
+						new ResourceSetDescription(
+							_materialLayout,
+							existing.Buffer,
+							replacementTexture,
+							_textureSampler));
+
+				existing.ReplaceTextureResource(
+					replacementResourceSet,
+					texturePath);
+			}
+
 			return existing;
 		}
 
-		DeviceBuffer buffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<MaterialBuffer>(),
-				BufferUsage.UniformBuffer));
+		Texture texture =
+			texturePath == null
+				? _whiteTexture
+				: GetOrCreateTexture(texturePath);
 
-		Texture texture = string.IsNullOrWhiteSpace(material.Albedo)
-			? _whiteTexture
-			: GetOrCreateTexture(material.Albedo);
+		DeviceBuffer? buffer = null;
+		ResourceSet? resourceSet = null;
 
-		ResourceSet resourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_materialLayout,
+		try
+		{
+			buffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<MaterialBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			resourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_materialLayout,
+					buffer,
+					texture,
+					_textureSampler));
+
+			MaterialResources resources = new(
 				buffer,
-				texture,
-				_textureSampler));
+				resourceSet,
+				texturePath);
 
-		MaterialResources resources = new(buffer, resourceSet);
-		_materialCache.Add(material.Id, resources);
+			_materialCache.Add(
+				material.Id,
+				resources);
 
-		return resources;
+			return resources;
+		}
+		catch
+		{
+			resourceSet?.Dispose();
+			buffer?.Dispose();
+
+			throw;
+		}
 	}
 
 	private MeshBuffer GetOrCreateMeshBuffer(Mesh mesh)
 	{
-		if (_meshCache.TryGetValue(mesh.Id, out MeshBuffer? existing))
+		if (_meshCache.TryGetValue(
+			mesh.Id,
+			out MeshBuffer? existing))
+		{
 			return existing;
+		}
 
-		MeshBuffer created = CreateMeshBuffer(mesh);
-		_meshCache.Add(mesh.Id, created);
+		MeshBuffer created =
+			CreateMeshBuffer(mesh);
+
+		_meshCache.Add(
+			mesh.Id,
+			created);
 
 		return created;
 	}
 
 	private MeshBounds GetOrCreateMeshBounds(Mesh mesh)
 	{
-		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBounds existing))
+		if (_meshBoundsCache.TryGetValue(
+			mesh.Id,
+			out MeshBounds existing))
+		{
 			return existing;
+		}
 
 		MeshData data = mesh.Data;
 
 		if (data.VertexCount == 0)
 		{
-			MeshBounds emptyBounds = new(Vector3.Zero, 0f);
-			_meshBoundsCache.Add(mesh.Id, emptyBounds);
+			MeshBounds emptyBounds = new(
+				Vector3.Zero,
+				0f);
+
+			_meshBoundsCache.Add(
+				mesh.Id,
+				emptyBounds);
+
 			return emptyBounds;
 		}
 
@@ -2837,7 +4015,9 @@ public sealed unsafe class RenderBackend : IDisposable
 			max = Vector3.Max(max, position);
 		}
 
-		Vector3 center = (min + max) * 0.5f;
+		Vector3 center =
+			(min + max) * 0.5f;
+
 		float radiusSquared = 0f;
 
 		for (int i = 0; i < data.VertexCount; i++)
@@ -2849,16 +4029,24 @@ public sealed unsafe class RenderBackend : IDisposable
 
 			radiusSquared = MathF.Max(
 				radiusSquared,
-				Vector3.DistanceSquared(center, position));
+				Vector3.DistanceSquared(
+					center,
+					position));
 		}
 
-		MeshBounds bounds = new(center, MathF.Sqrt(radiusSquared));
-		_meshBoundsCache.Add(mesh.Id, bounds);
+		MeshBounds bounds = new(
+			center,
+			MathF.Sqrt(radiusSquared));
+
+		_meshBoundsCache.Add(
+			mesh.Id,
+			bounds);
 
 		return bounds;
 	}
 
-	private static FrustumPlane[] CreateFrustumPlanes(Matrix4x4 matrix)
+	private static FrustumPlane[] CreateFrustumPlanes(
+		Matrix4x4 matrix)
 	{
 		return
 		[
@@ -2914,7 +4102,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		foreach (FrustumPlane plane in planes)
 		{
 			float distance =
-				Vector3.Dot(plane.Normal, center) +
+				Vector3.Dot(
+					plane.Normal,
+					center) +
 				plane.Distance;
 
 			if (distance < -radius)
@@ -2928,7 +4118,20 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		MeshData data = mesh.Data;
 
-		Vector3[] positions = new Vector3[data.VertexCount];
+		if (data.VertexCount <= 0)
+		{
+			throw new InvalidOperationException(
+				$"Mesh {mesh.Id} has no vertices.");
+		}
+
+		if (data.IndexCount <= 0)
+		{
+			throw new InvalidOperationException(
+				$"Mesh {mesh.Id} has no indices.");
+		}
+
+		Vector3[] positions =
+			new Vector3[data.VertexCount];
 
 		for (int i = 0; i < data.VertexCount; i++)
 		{
@@ -2938,69 +4141,119 @@ public sealed unsafe class RenderBackend : IDisposable
 				(float)data.Positions[i].Z);
 		}
 
-		DeviceBuffer positionBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)(data.VertexCount * sizeof(float) * 3),
-				BufferUsage.VertexBuffer));
-
-		_graphicsDevice.UpdateBuffer(positionBuffer, 0, positions);
-
-		DeviceBuffer? normalBuffer = null;
-
-		if (data.HasNormals)
+		if (!data.HasNormals)
 		{
-			Vector3[] normals = new Vector3[data.VertexCount];
-
-			for (int i = 0; i < data.VertexCount; i++)
-			{
-				normals[i] = new Vector3(
-					(float)data.Normals[i].X,
-					(float)data.Normals[i].Y,
-					(float)data.Normals[i].Z);
-			}
-
-			normalBuffer = Factory.CreateBuffer(
-				new BufferDescription(
-					(uint)(data.VertexCount * sizeof(float) * 3),
-					BufferUsage.VertexBuffer));
-
-			_graphicsDevice.UpdateBuffer(normalBuffer, 0, normals);
+			throw new InvalidOperationException(
+				$"Mesh {mesh.Id} has no normals. " +
+				"Veonex material pipelines require a normal vertex stream.");
 		}
 
-		DeviceBuffer? uvBuffer = null;
+		Vector3[] normals =
+			new Vector3[data.VertexCount];
+
+		for (int i = 0; i < data.VertexCount; i++)
+		{
+			normals[i] = new Vector3(
+				(float)data.Normals[i].X,
+				(float)data.Normals[i].Y,
+				(float)data.Normals[i].Z);
+		}
+
+		Vector2[] uvs =
+			new Vector2[data.VertexCount];
 
 		if (data.HasUVs)
 		{
-			Vector2[] uvs = new Vector2[data.VertexCount];
-
 			for (int i = 0; i < data.VertexCount; i++)
 			{
 				uvs[i] = new Vector2(
 					(float)data.UVs[i].X,
 					(float)data.UVs[i].Y);
 			}
-
-			uvBuffer = Factory.CreateBuffer(
-				new BufferDescription(
-					(uint)(data.VertexCount * sizeof(float) * 2),
-					BufferUsage.VertexBuffer));
-
-			_graphicsDevice.UpdateBuffer(uvBuffer, 0, uvs);
 		}
 
-		DeviceBuffer indexBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)(data.IndexCount * sizeof(uint)),
-				BufferUsage.IndexBuffer));
+		DeviceBuffer? positionBuffer = null;
+		DeviceBuffer? normalBuffer = null;
+		DeviceBuffer? uvBuffer = null;
+		DeviceBuffer? indexBuffer = null;
 
-		_graphicsDevice.UpdateBuffer(indexBuffer, 0, data.Indices);
+		try
+		{
+			positionBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					checked((uint)(
+						data.VertexCount *
+						sizeof(float) *
+						3)),
+					BufferUsage.VertexBuffer));
 
-		return new MeshBuffer(
-			positionBuffer,
-			indexBuffer,
-			(uint)data.IndexCount,
-			normalBuffer,
-			uvBuffer);
+			_graphicsDevice.UpdateBuffer(
+				positionBuffer,
+				0,
+				positions);
+
+			normalBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					checked((uint)(
+						data.VertexCount *
+						sizeof(float) *
+						3)),
+					BufferUsage.VertexBuffer));
+
+			_graphicsDevice.UpdateBuffer(
+				normalBuffer,
+				0,
+				normals);
+
+			// Meshes without UVs receive a zero-filled UV stream.
+			uvBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					checked((uint)(
+						data.VertexCount *
+						sizeof(float) *
+						2)),
+					BufferUsage.VertexBuffer));
+
+			_graphicsDevice.UpdateBuffer(
+				uvBuffer,
+				0,
+				uvs);
+
+			indexBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					checked((uint)(
+						data.IndexCount *
+						sizeof(uint))),
+					BufferUsage.IndexBuffer));
+
+			_graphicsDevice.UpdateBuffer(
+				indexBuffer,
+				0,
+				data.Indices);
+
+			MeshBuffer result = new(
+				positionBuffer,
+				indexBuffer,
+				(uint)data.IndexCount,
+				normalBuffer,
+				uvBuffer);
+
+			positionBuffer = null;
+			normalBuffer = null;
+			uvBuffer = null;
+			indexBuffer = null;
+
+			return result;
+		}
+		catch
+		{
+			positionBuffer?.Dispose();
+			normalBuffer?.Dispose();
+			uvBuffer?.Dispose();
+			indexBuffer?.Dispose();
+
+			throw;
+		}
 	}
 
 	private static InstanceData CreateInstanceData(
@@ -3025,37 +4278,53 @@ public sealed unsafe class RenderBackend : IDisposable
 			(float)transform.Rotation.Y,
 			(float)transform.Rotation.Z);
 
-		float radiansX = rotation.X * (MathF.PI / 180.0f);
-		float radiansY = rotation.Y * (MathF.PI / 180.0f);
-		float radiansZ = rotation.Z * (MathF.PI / 180.0f);
+		float radiansX =
+			rotation.X * (MathF.PI / 180.0f);
 
-		Quaternion quaternion = Quaternion.CreateFromYawPitchRoll(
-			radiansY,
-			radiansX,
-			radiansZ);
+		float radiansY =
+			rotation.Y * (MathF.PI / 180.0f);
 
-		Matrix4x4 model = Matrix4x4.CreateScale(scale) *
-						  Matrix4x4.CreateFromQuaternion(quaternion) *
-						  Matrix4x4.CreateTranslation(position);
+		float radiansZ =
+			rotation.Z * (MathF.PI / 180.0f);
 
-		Matrix4x4 normalMatrix = Matrix4x4.Identity;
+		Quaternion quaternion =
+			Quaternion.CreateFromYawPitchRoll(
+				radiansY,
+				radiansX,
+				radiansZ);
 
-		if (Matrix4x4.Invert(model, out Matrix4x4 inverseModel))
-			normalMatrix = Matrix4x4.Transpose(inverseModel);
+		Matrix4x4 model =
+			Matrix4x4.CreateScale(scale) *
+			Matrix4x4.CreateFromQuaternion(quaternion) *
+			Matrix4x4.CreateTranslation(position);
+
+		Matrix4x4 normalMatrix =
+			Matrix4x4.Identity;
+
+		if (Matrix4x4.Invert(
+			model,
+			out Matrix4x4 inverseModel))
+		{
+			normalMatrix =
+				Matrix4x4.Transpose(inverseModel);
+		}
 
 		return new InstanceData
 		{
 			Model = model,
+
 			NormalRow0 = new Vector4(
 				normalMatrix.M11,
 				normalMatrix.M12,
 				normalMatrix.M13,
 				normalMatrix.M14),
+
 			NormalRow1 = new Vector4(
 				normalMatrix.M21,
 				normalMatrix.M22,
 				normalMatrix.M23,
 				normalMatrix.M24),
+
 			NormalRow2 = new Vector4(
 				normalMatrix.M31,
 				normalMatrix.M32,
@@ -3066,8 +4335,11 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private static Matrix4x4 CreateViewMatrix(Camera camera)
 	{
-		Transform transform = camera.Entity.Get<Transform>();
-		DQuaternion rotation = transform.Quaternion;
+		Transform transform =
+			camera.Entity.Get<Transform>();
+
+		DQuaternion rotation =
+			transform.Quaternion;
 
 		DVector3 forwardD =
 			rotation * new DVector3(0.0, 0.0, 1.0);
@@ -3092,15 +4364,22 @@ public sealed unsafe class RenderBackend : IDisposable
 			up);
 	}
 
-	public void ResizeRenderTarget(int width, int height)
+	public void ResizeRenderTarget(
+		int width,
+		int height)
 	{
 		if (width <= 0 || height <= 0)
 			return;
 
-		if (_renderWidth == width && _renderHeight == height)
+		if (_renderWidth == width &&
+			_renderHeight == height)
+		{
 			return;
+		}
 
-		_graphicsDevice.ResizeMainWindow((uint)width, (uint)height);
+		_graphicsDevice.ResizeMainWindow(
+			(uint)width,
+			(uint)height);
 
 		_renderWidth = width;
 		_renderHeight = height;
@@ -3108,8 +4387,7 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	public void ToggleFullscreen()
 	{
-		_fullscreen = !_fullscreen;
-		SDL3.SDL_SetWindowFullscreen(_window, _fullscreen);
+		SetFullscreen(!_fullscreen);
 	}
 
 	public void SetFullscreen(bool fullscreen)
@@ -3117,8 +4395,15 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (_fullscreen == fullscreen)
 			return;
 
+		if (!SDL3.SDL_SetWindowFullscreen(
+			_window,
+			fullscreen))
+		{
+			throw new InvalidOperationException(
+				$"Failed to change fullscreen mode: {SDL3.SDL_GetError()}");
+		}
+
 		_fullscreen = fullscreen;
-		SDL3.SDL_SetWindowFullscreen(_window, fullscreen);
 	}
 
 	public void SetMouseCapture(bool captured)
@@ -3126,7 +4411,9 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (MouseCaptured == captured)
 			return;
 
-		if (!SDL3.SDL_SetWindowRelativeMouseMode(_window, captured))
+		if (!SDL3.SDL_SetWindowRelativeMouseMode(
+			_window,
+			captured))
 		{
 			throw new InvalidOperationException(
 				$"Failed to change mouse capture mode: {SDL3.SDL_GetError()}");
@@ -3139,14 +4426,18 @@ public sealed unsafe class RenderBackend : IDisposable
 	{
 		_occlusionCullResourceSet?.Dispose();
 		_occlusionCullResourceSet = null;
+
 		DisposeOcclusionTextures();
 
 		_occlusionDepthPipeline?.Dispose();
 		_occlusionDepthPipeline = null;
+
 		_hiZCopyPipeline?.Dispose();
 		_hiZCopyPipeline = null;
+
 		_hiZDownsamplePipeline?.Dispose();
 		_hiZDownsamplePipeline = null;
+
 		_occlusionCullPipeline?.Dispose();
 		_occlusionCullPipeline = null;
 
@@ -3154,27 +4445,36 @@ public sealed unsafe class RenderBackend : IDisposable
 		{
 			foreach (Shader shader in _occlusionDepthShaders)
 				shader.Dispose();
+
 			_occlusionDepthShaders = null;
 		}
+
 		_hiZCopyShader?.Dispose();
 		_hiZCopyShader = null;
+
 		_hiZDownsampleShader?.Dispose();
 		_hiZDownsampleShader = null;
+
 		_occlusionCullShader?.Dispose();
 		_occlusionCullShader = null;
 
 		_occlusionMetadataBuffer?.Dispose();
 		_occlusionMetadataBuffer = null;
+
 		_occlusionVisibleInstanceBuffer?.Dispose();
 		_occlusionVisibleInstanceBuffer = null;
+
 		_occlusionIndirectBuffer?.Dispose();
 		_occlusionIndirectBuffer = null;
+
 		_occlusionBufferCapacity = 0;
+
 		_occlusionCullParametersBuffer?.Dispose();
 		_occlusionCullParametersBuffer = null;
 
 		_occlusionBuildLayout?.Dispose();
 		_occlusionBuildLayout = null;
+
 		_occlusionCullLayout?.Dispose();
 		_occlusionCullLayout = null;
 	}
@@ -3186,27 +4486,50 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		_disposed = true;
 
+		try
+		{
+			_graphicsDevice.WaitForIdle();
+		}
+		catch (Exception ex)
+		{
+			Logger.Warning(
+				"Renderer",
+				$"Waiting for GPU idle during disposal failed: {ex.Message}",
+				ex);
+		}
+
 		_commandList.Dispose();
 		_textureUploadCommandList.Dispose();
+
 		_lightingResourceSet.Dispose();
 
 		foreach (ShaderProgramResources program in _shaderCache.Values)
 			program.Dispose();
+
 		_shaderCache.Clear();
+		_resolvedShaderPaths.Clear();
 
 		_skyPipeline.Dispose();
+
 		_shadowPipeline?.Dispose();
+
 		if (_shadowShaders != null)
 		{
 			foreach (Shader shader in _shadowShaders)
 				shader.Dispose();
 		}
+
 		_shadowFramebuffer?.Dispose();
+
 		_shadowTextureView.Dispose();
 		_shadowTexture?.Dispose();
+
 		_shadowInstanceBuffer?.Dispose();
 		_shadowInstanceBuffer = null;
-		_shadowInstanceUploadData = Array.Empty<InstanceData>();
+
+		_shadowInstanceUploadData =
+			Array.Empty<InstanceData>();
+
 		_shadowBatches.Clear();
 
 		DisposeOcclusionResources();
@@ -3230,32 +4553,48 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		_meshCache.Clear();
 		_meshBoundsCache.Clear();
+
 		_drawBatches.Clear();
-		_transparentBatches.Clear();
+
+		_transparentInstances.Clear();
+		_transparentBatchPool.Clear();
 		_sortedTransparentBatches.Clear();
+
+		_transparentBatchPoolUsed = 0;
 
 		_instanceBuffer?.Dispose();
 		_instanceBuffer = null;
+
 		_instanceBufferCapacity = 0;
-		_instanceUploadData = Array.Empty<InstanceData>();
-		_occlusionUploadData = Array.Empty<OcclusionInstanceData>();
-		_occlusionIndirectUploadData = Array.Empty<IndirectDrawIndexedArguments>();
+
+		_instanceUploadData =
+			Array.Empty<InstanceData>();
+
+		_occlusionUploadData =
+			Array.Empty<OcclusionInstanceData>();
+
+		_occlusionIndirectUploadData =
+			Array.Empty<IndirectDrawIndexedArguments>();
 
 		_cameraResourceSet.Dispose();
 		_cameraBuffer.Dispose();
+
 		_occlusionCameraResourceSet.Dispose();
 		_occlusionCameraBuffer.Dispose();
+
 		_shadowCameraResourceSet.Dispose();
 		_shadowCameraBuffer.Dispose();
-		_shadowMatrixBuffer.Dispose();
-		_cameraLayout.Dispose();
 
+		_shadowMatrixBuffer.Dispose();
+
+		_cameraLayout.Dispose();
 		_materialLayout.Dispose();
 
 		_lightingBuffer.Dispose();
 		_lightingLayout.Dispose();
 
 		_whiteTexture.Dispose();
+
 		_textureSampler.Dispose();
 		_linearSampler.Dispose();
 		_shadowSampler.Dispose();
