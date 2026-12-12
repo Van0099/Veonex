@@ -1,0 +1,35 @@
+diff --git a/RenderBackend.cs b/RenderBackend.cs
+--- a/RenderBackend.cs
++++ b/RenderBackend.cs
+@@ -21,4 +21,5 @@ public sealed class WindowParameters
+ 	public bool VSync { get; init; } = false;
+ 	public bool Resizable { get; init; } = true;
+ 	public bool Fullscreen { get; init; } = false;
++	public bool EnableGraphicsValidation { get; init; } = false;
+ }
+@@ -900,7 +900,7 @@
+ 		GraphicsDeviceOptions options = new(
+-			debug: true,
++			debug: _parameters.EnableGraphicsValidation,
+ 			swapchainDepthFormat: PixelFormat.D32_Float_S8_UInt,
+ 			syncToVerticalBlank: _parameters.VSync,
+ 			resourceBindingModel: ResourceBindingModel.Improved,
+ 			preferDepthRangeZeroToOne: true,
+ 			preferStandardClipSpaceYDirection: true);
+@@ -907,4 +907,13 @@
+-		return GraphicsDevice.CreateVulkan(
+-			options,
+-			swapchainDescription);
++		GraphicsDevice device = GraphicsDevice.CreateVulkan(
++			options,
++			swapchainDescription);
++
++		Logger.Info(
++			"Renderer",
++			$"Vulkan device: {device.DeviceName} ({device.VendorName}), " +
++			$"API={device.ApiVersion}, requested extent={width}x{height}, " +
++			$"VSync={device.MainSwapchain.SyncToVerticalBlank}, " +
++			$"debug requested={_parameters.EnableGraphicsValidation}.");
++
++		return device;
+ }

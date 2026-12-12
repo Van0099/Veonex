@@ -129,15 +129,14 @@ try
 		renderDistance: 6,
 		textureRepeat: 12.0);
 
-	const string wheatModelPath = "assets/models/wheat_simple.glb";
+	const string wheatModelPath = "assets/models/wheat_a.glb";
 
 	IReadOnlyList<Mesh> wheatMeshes = ModelLoader.Load(wheatModelPath);
 
 	Material wheatMaterial = new(
 		"WheatMaterial",
 		"Wheat",
-		new DVector4(1.0, 1.0, 1.0, 1.0),
-		"assets/textures/wheat.png");
+		new DVector4(0.96, 0.87, 0.70, 1.0));
 
 	using WheatField wheatField = new(
 		scene,
@@ -170,14 +169,14 @@ try
 
 	Material[] brickMaterials =
 	[
-		new("BrickRed",    "Wheat", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickGreen",  "Wheat", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickBlue",   "Wheat", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
-		new("BrickYellow", "Wheat", new DVector4(1.0, 1.0, 0.2, 1.0), "assets/textures/brick.png")
+		new("BrickRed",    "Basic", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickGreen",  "Basic", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickBlue",   "Basic", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
+		new("BrickYellow", "Basic", new DVector4(1.0, 1.0, 0.2, 1.0), "assets/textures/brick.png")
 	];
 
-	const int boxesPerCorner = 4;
-	const int randomBoxCount = 25;
+	const int boxesPerCorner = 0;
+	const int randomBoxCount = 0;
 	const double cornerDistance = 30.0;
 	const double cornerHeight = 10.0;
 	const double spawnRadius = 20.0;

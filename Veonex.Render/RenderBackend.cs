@@ -97,12 +97,8 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private readonly Dictionary<BatchKey, DrawBatch> _drawBatches = [];
 
-	private readonly List<TransparentInstance> _transparentInstances = [];
-
-	private readonly List<TransparentBatch> _transparentBatchPool = [];
+	private readonly Dictionary<BatchKey, TransparentBatch> _transparentBatches = [];
 	private readonly List<TransparentBatch> _sortedTransparentBatches = [];
-
-	private int _transparentBatchPoolUsed;
 
 	private readonly Dictionary<Guid, ShadowDrawBatch> _shadowBatches = [];
 
@@ -414,45 +410,27 @@ public sealed unsafe class RenderBackend : IDisposable
 		Vector3 Color,
 		float Intensity);
 
-	private readonly struct TransparentInstance
+	private sealed class TransparentDepthComparer : IComparer<float>
 	{
-		public Mesh Mesh { get; }
-		public Material Material { get; }
+		public static readonly TransparentDepthComparer Instance = new();
 
-		public InstanceData Data { get; }
-
-		public float DistanceSquared { get; }
-
-		public TransparentInstance(
-			Mesh mesh,
-			Material material,
-			InstanceData data,
-			float distanceSquared)
-		{
-			Mesh = mesh;
-			Material = material;
-			Data = data;
-			DistanceSquared = distanceSquared;
-		}
+		public int Compare(float left, float right) =>
+			right.CompareTo(left);
 	}
 
-	private sealed class TransparentInstanceComparer :
-		IComparer<TransparentInstance>
+	private sealed class TransparentBatchComparer : IComparer<TransparentBatch>
 	{
-		public static readonly TransparentInstanceComparer Instance = new();
+		public static readonly TransparentBatchComparer Instance = new();
 
-		public int Compare(
-			TransparentInstance left,
-			TransparentInstance right)
+		public int Compare(TransparentBatch left, TransparentBatch right)
 		{
-			int distanceComparison =
-				right.DistanceSquared.CompareTo(left.DistanceSquared);
+			int depthComparison =
+				right.AverageViewDepth.CompareTo(left.AverageViewDepth);
 
-			if (distanceComparison != 0)
-				return distanceComparison;
+			if (depthComparison != 0)
+				return depthComparison;
 
-			int meshComparison =
-				left.Mesh.Id.CompareTo(right.Mesh.Id);
+			int meshComparison = left.Mesh.Id.CompareTo(right.Mesh.Id);
 
 			if (meshComparison != 0)
 				return meshComparison;
@@ -463,42 +441,61 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private sealed class TransparentBatch
 	{
-		public Mesh Mesh { get; private set; } = null!;
-		public Material Material { get; private set; } = null!;
+		public Mesh Mesh { get; }
+		public Material Material { get; }
 
 		private InstanceData[] _instances = new InstanceData[4];
+		private float[] _viewDepths = new float[4];
+		private double _viewDepthSum;
 
 		public int InstanceCount { get; private set; }
 		public int InstanceStart { get; set; }
 
-		public TransparentBatch(
-			Mesh mesh,
-			Material material)
-		{
-			Reset(mesh, material);
-		}
+		public double AverageViewDepth =>
+			InstanceCount == 0
+				? double.NegativeInfinity
+				: _viewDepthSum / InstanceCount;
 
-		public void Reset(
-			Mesh mesh,
-			Material material)
+		public TransparentBatch(Mesh mesh, Material material)
 		{
 			Mesh = mesh;
 			Material = material;
-
-			InstanceCount = 0;
-			InstanceStart = 0;
 		}
 
-		public void AddInstance(InstanceData instance)
+		public void Reset()
+		{
+			InstanceCount = 0;
+			InstanceStart = 0;
+			_viewDepthSum = 0.0;
+		}
+
+		public void AddInstance(InstanceData instance, float viewDepth)
 		{
 			if (InstanceCount == _instances.Length)
 			{
-				Array.Resize(
-					ref _instances,
-					checked(_instances.Length * 2));
+				int newLength = checked(_instances.Length * 2);
+
+				Array.Resize(ref _instances, newLength);
+				Array.Resize(ref _viewDepths, newLength);
 			}
 
-			_instances[InstanceCount++] = instance;
+			_instances[InstanceCount] = instance;
+			_viewDepths[InstanceCount] = viewDepth;
+			_viewDepthSum += viewDepth;
+			InstanceCount++;
+		}
+
+		public void SortInstances()
+		{
+			if (InstanceCount <= 1)
+				return;
+
+			Array.Sort(
+				_viewDepths,
+				_instances,
+				0,
+				InstanceCount,
+				TransparentDepthComparer.Instance);
 		}
 
 		public void CopyInstancesTo(
@@ -2400,6 +2397,19 @@ public sealed unsafe class RenderBackend : IDisposable
 		double cameraY = cameraTransform.Position.Y;
 		double cameraZ = cameraTransform.Position.Z;
 
+		DVector3 cameraForwardD =
+			cameraTransform.Quaternion * new DVector3(0.0, 0.0, 1.0);
+
+		Vector3 cameraForward = new(
+			(float)cameraForwardD.X,
+			(float)cameraForwardD.Y,
+			(float)cameraForwardD.Z);
+
+		if (cameraForward.LengthSquared() <= 0.000001f)
+			cameraForward = Vector3.UnitZ;
+		else
+			cameraForward = Vector3.Normalize(cameraForward);
+
 		float aspect =
 			(float)_renderWidth / _renderHeight;
 
@@ -2452,6 +2462,7 @@ public sealed unsafe class RenderBackend : IDisposable
 			cameraX,
 			cameraY,
 			cameraZ,
+			cameraForward,
 			frustumPlanes);
 #if VEONEX_RENDER_DIAGNOSTICS
 		double sceneCollectionMs =
@@ -2477,11 +2488,9 @@ public sealed unsafe class RenderBackend : IDisposable
 			Stopwatch.GetElapsedTime(stageStart).TotalMilliseconds;
 #endif
 
-		// Custom vertex shaders may deform geometry; until matching depth variants exist, keep Hi-Z conservative.
 		bool useOcclusionCulling =
 			_occlusionCullingSupported &&
-			opaqueInstanceCount >= 64 &&
-			AreOpaqueBatchesUsingDefaultShader();
+			opaqueInstanceCount >= 64;
 
 		return new FrameContext
 		{
@@ -2621,6 +2630,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		double cameraX,
 		double cameraY,
 		double cameraZ,
+		Vector3 cameraForward,
 		FrustumPlane[] frustumPlanes)
 	{
 		foreach (Entity entity in scene.Entities)
@@ -2671,7 +2681,8 @@ public sealed unsafe class RenderBackend : IDisposable
 				material,
 				instance,
 				relativeCenter,
-				worldRadius);
+				worldRadius,
+				Vector3.Dot(relativeCenter, cameraForward));
 		}
 	}
 
@@ -3046,71 +3057,27 @@ public sealed unsafe class RenderBackend : IDisposable
 		foreach (DrawBatch batch in _drawBatches.Values)
 			batch.Reset();
 
-		_transparentInstances.Clear();
+		foreach (TransparentBatch batch in _transparentBatches.Values)
+			batch.Reset();
+
 		_sortedTransparentBatches.Clear();
-
-		_transparentBatchPoolUsed = 0;
-	}
-
-	private TransparentBatch RentTransparentBatch(
-		Mesh mesh,
-		Material material)
-	{
-		TransparentBatch batch;
-
-		if (_transparentBatchPoolUsed >= _transparentBatchPool.Count)
-		{
-			batch = new TransparentBatch(
-				mesh,
-				material);
-
-			_transparentBatchPool.Add(batch);
-		}
-		else
-		{
-			batch = _transparentBatchPool[_transparentBatchPoolUsed];
-
-			batch.Reset(
-				mesh,
-				material);
-		}
-
-		_transparentBatchPoolUsed++;
-
-		_sortedTransparentBatches.Add(batch);
-
-		return batch;
 	}
 
 	private void SortTransparentBatches()
 	{
-		if (_transparentInstances.Count == 0)
-			return;
+		_sortedTransparentBatches.Clear();
 
-		_transparentInstances.Sort(
-			TransparentInstanceComparer.Instance);
-
-		BatchKey? currentKey = null;
-		TransparentBatch? currentBatch = null;
-
-		foreach (TransparentInstance instance in _transparentInstances)
+		foreach (TransparentBatch batch in _transparentBatches.Values)
 		{
-			BatchKey key = new(
-				instance.Mesh.Id,
-				instance.Material.Id);
+			if (batch.InstanceCount == 0)
+				continue;
 
-			if (!currentKey.HasValue ||
-				currentKey.Value != key)
-			{
-				currentKey = key;
-
-				currentBatch = RentTransparentBatch(
-					instance.Mesh,
-					instance.Material);
-			}
-
-			currentBatch!.AddInstance(instance.Data);
+			batch.SortInstances();
+			_sortedTransparentBatches.Add(batch);
 		}
+
+		_sortedTransparentBatches.Sort(
+			TransparentBatchComparer.Instance);
 	}
 
 	private int CountVisibleInstances()
@@ -3201,7 +3168,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (frame.TotalInstanceCount > 0)
 		{
 			EnsureInstanceBufferCapacity(
-				_instanceUploadData.Length);
+				frame.TotalInstanceCount);
 
 			_graphicsDevice.UpdateBuffer(
 				_instanceBuffer!,
@@ -3763,19 +3730,20 @@ public sealed unsafe class RenderBackend : IDisposable
 		Material material,
 		InstanceData instance,
 		Vector3 relativeCenter,
-		float worldRadius)
+		float worldRadius,
+		float viewDepth)
 	{
 		if (IsTransparent(material))
 		{
-			float distanceSquared =
-				relativeCenter.LengthSquared();
+			if (!_transparentBatches.TryGetValue(
+				key,
+				out TransparentBatch? batch))
+			{
+				batch = new TransparentBatch(mesh, material);
+				_transparentBatches.Add(key, batch);
+			}
 
-			_transparentInstances.Add(
-				new TransparentInstance(
-					mesh,
-					material,
-					instance,
-					distanceSquared));
+			batch.AddInstance(instance, viewDepth);
 		}
 		else
 		{
@@ -4426,20 +4394,29 @@ public sealed unsafe class RenderBackend : IDisposable
 				radiansX,
 				radiansZ);
 
+		Matrix4x4 rotationMatrix =
+			Matrix4x4.CreateFromQuaternion(quaternion);
+
 		Matrix4x4 model =
 			Matrix4x4.CreateScale(scale) *
-			Matrix4x4.CreateFromQuaternion(quaternion) *
+			rotationMatrix *
 			Matrix4x4.CreateTranslation(position);
 
 		Matrix4x4 normalMatrix =
 			Matrix4x4.Identity;
 
-		if (Matrix4x4.Invert(
-			model,
-			out Matrix4x4 inverseModel))
+		if (MathF.Abs(scale.X) > 0.00000001f &&
+			MathF.Abs(scale.Y) > 0.00000001f &&
+			MathF.Abs(scale.Z) > 0.00000001f)
 		{
+			// For a pure TRS transform, inverse-transpose(M) is S^-1 * R.
+			// This avoids a general 4x4 matrix inversion per instance.
 			normalMatrix =
-				Matrix4x4.Transpose(inverseModel);
+				Matrix4x4.CreateScale(
+					1f / scale.X,
+					1f / scale.Y,
+					1f / scale.Z) *
+				rotationMatrix;
 		}
 
 		return new InstanceData
@@ -4689,11 +4666,8 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		_drawBatches.Clear();
 
-		_transparentInstances.Clear();
-		_transparentBatchPool.Clear();
+		_transparentBatches.Clear();
 		_sortedTransparentBatches.Clear();
-
-		_transparentBatchPoolUsed = 0;
 
 		_instanceBuffer?.Dispose();
 		_instanceBuffer = null;
