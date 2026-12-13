@@ -1,4 +1,3 @@
-
 using SDL;
 using Veonex.Core;
 using Veonex.Input;
@@ -7,6 +6,7 @@ using Veonex.Physics;
 using Veonex.Render;
 
 namespace Veonex.Game;
+
 public sealed class PhysicsPlayerController
 {
 	private const byte LeftMouseButton = 1;
@@ -44,11 +44,6 @@ public sealed class PhysicsPlayerController
 	private readonly RenderBackend _renderer;
 	private readonly Veonex.Physics.Physics _physics;
 
-	private const double ThirdPersonDistance = 4.0;
-	private const double ThirdPersonHeightOffset = 0.15;
-	private const double MinThirdPersonDistance = 0.5;
-	private const double MaxThirdPersonDistance = 20.0;
-
 	private readonly double _moveSpeed;
 	private readonly double _jumpSpeed;
 	private readonly double _mouseSensitivity;
@@ -59,11 +54,9 @@ public sealed class PhysicsPlayerController
 
 	private double _yaw;
 	private double _pitch;
+
 	private double _targetYaw;
 	private double _targetPitch;
-
-	private double _cameraDistance = ThirdPersonDistance;
-	private double _shoulderOffset = 0.0;
 
 	private double _jumpBufferTimer;
 	private double _coyoteTimer;
@@ -207,9 +200,6 @@ public sealed class PhysicsPlayerController
 		_jumpSpeed = jumpSpeed;
 		_mouseSensitivity = mouseSensitivity;
 		_eyeHeight = eyeHeight;
-
-		_cameraDistance = ThirdPersonDistance;
-		_shoulderOffset = 0.0;
 
 		_baseFieldOfView = camera.FieldOfView;
 
@@ -494,7 +484,7 @@ public sealed class PhysicsPlayerController
 			movement -= forward;
 		}
 
-		// Preserve the A/D inversion from your current controller.
+		// Preserve the A/D inversion from the original controller.
 		if (_input.IsKeyDown(SDL_Scancode.SDL_SCANCODE_A))
 		{
 			movement += right;
@@ -613,37 +603,19 @@ public sealed class PhysicsPlayerController
 			(targetFov - _camera.FieldOfView) * factor;
 	}
 
+	/// <summary>
+	/// Positions the camera directly at the player's eye level.
+	/// </summary>
 	private void UpdateCameraTransform()
 	{
-		DVector3 eye = _playerTransform.Position +
-			new DVector3(0.0, _eyeHeight + ThirdPersonHeightOffset, 0.0);
+		DVector3 eyePosition = _playerTransform.Position +
+			new DVector3(0.0, _eyeHeight, 0.0);
 
-		double yawRad = _yaw * Math.PI / 180.0;
-		double pitchRad = _pitch * Math.PI / 180.0;
-
-		DVector3 lookDirection = new(
-			Math.Sin(yawRad) * Math.Cos(pitchRad),
-			-Math.Sin(pitchRad),
-			Math.Cos(yawRad) * Math.Cos(pitchRad));
-
-		DVector3 forward = new(
-			Math.Sin(yawRad),
-			0.0,
-			Math.Cos(yawRad));
-
-		DVector3 right = new(
-			Math.Cos(yawRad),
-			0.0,
-			-Math.Sin(yawRad));
-
-		DVector3 cameraPosition =
-			eye -
-			lookDirection * _cameraDistance +
-			right * _shoulderOffset;
-
-		_cameraTransform.Position = cameraPosition;
-
-		_cameraTransform.Rotation = new DVector3(_pitch, _yaw, 0.0);
+		_cameraTransform.Position = eyePosition;
+		_cameraTransform.Rotation = new DVector3(
+			_pitch,
+			_yaw,
+			0.0);
 	}
 
 	private static double NormalizeAngle(double angle)
