@@ -1,0 +1,409 @@
+using Veonex.Game;
+using Veonex.Render;
+#if VEONEX_RENDER_DIAGNOSTICS
+using Veonex.Render.Diagnostics;
+#endif
+
+/// <summary>
+/// Optional performance diagnostics for the sandbox.
+/// The public surface remains available even when
+/// VEONEX_RENDER_DIAGNOSTICS is not defined.
+/// </summary>
+internal sealed class Diagnostics
+{
+#if VEONEX_RENDER_DIAGNOSTICS
+	private readonly PerformanceSession _session;
+#endif
+
+	public bool IsEnabled
+	{
+		get
+		{
+#if VEONEX_RENDER_DIAGNOSTICS
+			return true;
+#else
+			return false;
+#endif
+		}
+	}
+
+	public Diagnostics(
+		WindowParameters parameters,
+		WheatField wheatField)
+	{
+#if VEONEX_RENDER_DIAGNOSTICS
+		_session = new PerformanceSession(parameters, wheatField);
+#endif
+	}
+
+	public bool TryFormatOverlay(
+		RenderBackend renderer,
+		out string content)
+	{
+#if VEONEX_RENDER_DIAGNOSTICS
+		content = _session.FormatOverlay(renderer.LastFrameStatistics);
+		return true;
+#else
+		content = string.Empty;
+		return false;
+#endif
+	}
+
+	public void Record(RenderBackend renderer)
+	{
+#if VEONEX_RENDER_DIAGNOSTICS
+		_session.Record(renderer.LastFrameStatistics);
+#endif
+	}
+
+	public void Save()
+	{
+#if VEONEX_RENDER_DIAGNOSTICS
+		_session.Save();
+#endif
+	}
+
+#if VEONEX_RENDER_DIAGNOSTICS
+	private sealed class PerformanceSession
+	{
+		private static readonly System.Text.Json.JsonSerializerOptions JsonOptions = new()
+		{
+			WriteIndented = true,
+			PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase
+		};
+
+		private readonly DateTimeOffset _startedAt = DateTimeOffset.Now;
+		private readonly System.Diagnostics.Stopwatch _stopwatch =
+			System.Diagnostics.Stopwatch.StartNew();
+
+		private readonly int _requestedWidth;
+		private readonly int _requestedHeight;
+		private readonly bool _vSync;
+		private readonly bool _fullscreen;
+		private readonly WheatField _wheatField;
+
+		private int _wheatPlantCount;
+		private int _wheatRenderObjectCount;
+		private int _wheatLoadedChunkCount;
+
+		private int[] _wheatLodPlantCounts = [];
+
+		private long _wheatTriangles;
+		private long _wheatGpuBytes;
+
+		private bool _wheatHasFarCover;
+
+		private long _frameCount;
+
+		private double _renderFrameCpuTimeSumMs;
+		private double _renderFrameCpuTimeMinMs = double.PositiveInfinity;
+		private double _renderFrameCpuTimeMaxMs;
+
+		private double _framePreparationSumMs;
+		private double _sceneCollectionSumMs;
+		private double _transparentSortSumMs;
+		private double _instancePackingSumMs;
+		private double _uiPreparationSumMs;
+		private double _shaderPreparationSumMs;
+		private double _directionalLightSearchSumMs;
+		private double _shadowPreparationSumMs;
+		private double _bufferUploadSumMs;
+		private double _commandRecordingSumMs;
+		private double _submitCommandsSumMs;
+		private double _swapBuffersSumMs;
+
+		private long _visibleInstanceSum;
+		private long _opaqueInstanceSum;
+		private long _transparentInstanceSum;
+		private long _shadowInstanceSum;
+
+		private long _drawCallSum;
+		private long _shadowDrawCallSum;
+		private long _opaqueDrawCallSum;
+		private long _transparentDrawCallSum;
+
+		private long _opaqueBatchSum;
+		private long _transparentBatchSum;
+
+		private int _maximumVisibleInstanceCount;
+		private int _maximumDrawCallCount;
+		private int _maximumMeshCacheCount;
+		private int _maximumMaterialCacheCount;
+		private int _maximumTextureCacheCount;
+
+		private RenderStatistics _lastFrame;
+		private bool _hasFrame;
+		private bool _saved;
+
+		public PerformanceSession(
+			WindowParameters parameters,
+			WheatField wheatField)
+		{
+			_requestedWidth = parameters.Width;
+			_requestedHeight = parameters.Height;
+			_vSync = parameters.VSync;
+			_fullscreen = parameters.Fullscreen;
+			_wheatField = wheatField;
+		}
+
+		public void Record(RenderStatistics statistics)
+		{
+			_wheatPlantCount = _wheatField.PlantCount;
+			_wheatRenderObjectCount = _wheatField.RenderObjectCount;
+			_wheatLoadedChunkCount = _wheatField.LoadedChunkCount;
+
+			_wheatLodPlantCounts =
+				_wheatField.LodPlantCounts.ToArray();
+
+			_wheatTriangles =
+				_wheatField.EstimatedTotalTriangles;
+
+			_wheatGpuBytes =
+				_wheatField.EstimatedGpuGeometryBytes;
+
+			_wheatHasFarCover =
+				_wheatField.HasFarCover;
+
+			_frameCount++;
+			_lastFrame = statistics;
+			_hasFrame = true;
+
+			_renderFrameCpuTimeSumMs += statistics.RenderFrameCpuTimeMs;
+			_renderFrameCpuTimeMinMs = Math.Min(
+				_renderFrameCpuTimeMinMs,
+				statistics.RenderFrameCpuTimeMs);
+			_renderFrameCpuTimeMaxMs = Math.Max(
+				_renderFrameCpuTimeMaxMs,
+				statistics.RenderFrameCpuTimeMs);
+
+			_framePreparationSumMs += statistics.FramePreparationMs;
+			_sceneCollectionSumMs += statistics.SceneCollectionMs;
+			_transparentSortSumMs += statistics.TransparentSortMs;
+			_instancePackingSumMs += statistics.InstancePackingMs;
+			_uiPreparationSumMs += statistics.UiPreparationMs;
+			_shaderPreparationSumMs += statistics.ShaderPreparationMs;
+			_directionalLightSearchSumMs += statistics.DirectionalLightSearchMs;
+			_shadowPreparationSumMs += statistics.ShadowPreparationMs;
+			_bufferUploadSumMs += statistics.BufferUploadMs;
+			_commandRecordingSumMs += statistics.CommandRecordingMs;
+			_submitCommandsSumMs += statistics.SubmitCommandsMs;
+			_swapBuffersSumMs += statistics.SwapBuffersMs;
+
+			_visibleInstanceSum += statistics.VisibleInstanceCount;
+			_opaqueInstanceSum += statistics.OpaqueInstanceCount;
+			_transparentInstanceSum += statistics.TransparentInstanceCount;
+			_shadowInstanceSum += statistics.ShadowInstanceCount;
+
+			int drawCallCount =
+				statistics.SkyDrawCalls +
+				statistics.ShadowDrawCalls +
+				statistics.OpaqueDrawCalls +
+				statistics.TransparentDrawCalls;
+
+			_drawCallSum += drawCallCount;
+			_shadowDrawCallSum += statistics.ShadowDrawCalls;
+			_opaqueDrawCallSum += statistics.OpaqueDrawCalls;
+			_transparentDrawCallSum += statistics.TransparentDrawCalls;
+
+			_opaqueBatchSum += statistics.OpaqueBatchCount;
+			_transparentBatchSum += statistics.TransparentBatchCount;
+
+			_maximumVisibleInstanceCount = Math.Max(
+				_maximumVisibleInstanceCount,
+				statistics.VisibleInstanceCount);
+			_maximumDrawCallCount = Math.Max(
+				_maximumDrawCallCount,
+				drawCallCount);
+			_maximumMeshCacheCount = Math.Max(
+				_maximumMeshCacheCount,
+				statistics.MeshCacheCount);
+			_maximumMaterialCacheCount = Math.Max(
+				_maximumMaterialCacheCount,
+				statistics.MaterialCacheCount);
+			_maximumTextureCacheCount = Math.Max(
+				_maximumTextureCacheCount,
+				statistics.TextureCacheCount);
+		}
+
+		public string FormatOverlay(RenderStatistics statistics)
+		{
+			return
+				$"CPU Frame: {statistics.RenderFrameCpuTimeMs:F2} ms | " +
+				$"Prepare: {statistics.FramePreparationMs:F2} ms | " +
+				$"Scene: {statistics.SceneCollectionMs:F2} ms | " +
+				$"Upload: {statistics.BufferUploadMs:F2} ms | " +
+				$"Record: {statistics.CommandRecordingMs:F2} ms\n" +
+				$"Draws: {statistics.SkyDrawCalls + statistics.ShadowDrawCalls + statistics.OpaqueDrawCalls + statistics.TransparentDrawCalls} | " +
+				$"Batches: {statistics.OpaqueBatchCount + statistics.TransparentBatchCount} | " +
+				$"Instances: {statistics.VisibleInstanceCount} | " +
+				$"Shadows: {(statistics.ShadowsUsed ? "On" : "Off")} | " +
+				$"Hi-Z: {(statistics.OcclusionCullingUsed ? "On" : "Off")}";
+		}
+
+		public void Save()
+		{
+			if (_saved)
+				return;
+
+			_saved = true;
+			_stopwatch.Stop();
+
+			if (!_hasFrame || _frameCount == 0)
+				return;
+
+			double durationSeconds = _stopwatch.Elapsed.TotalSeconds;
+			double averageRenderFrameCpuTimeMs = Average(_renderFrameCpuTimeSumMs);
+
+			DateTimeOffset endedAt = DateTimeOffset.Now;
+
+			var report = new
+			{
+				schemaVersion = 1,
+				session = new
+				{
+					startedAt = _startedAt,
+					endedAt,
+					durationSeconds
+				},
+				environment = new
+				{
+					graphicsApi = "Vulkan",
+					requestedResolution = $"{_requestedWidth}x{_requestedHeight}",
+					vSync = _vSync,
+					fullscreen = _fullscreen,
+
+					wheatPlantCount = _wheatPlantCount,
+					wheatRenderObjectCount = _wheatRenderObjectCount,
+					wheatLoadedChunkCount = _wheatLoadedChunkCount,
+					wheatLodPlantCounts = _wheatLodPlantCounts,
+
+					wheatHasFarCover = _wheatHasFarCover,
+
+					wheatEstimatedTotalTriangles = _wheatTriangles,
+					wheatEstimatedGpuGeometryBytes = _wheatGpuBytes
+				},
+				summary = new
+				{
+					frameCount = _frameCount,
+					averageRendererFps = durationSeconds > 0.0
+						? _frameCount / durationSeconds
+						: 0.0,
+					averageRenderFrameCpuTimeMs,
+					minimumRenderFrameCpuTimeMs = _renderFrameCpuTimeMinMs,
+					maximumRenderFrameCpuTimeMs = _renderFrameCpuTimeMaxMs
+				},
+				averageCpuTimingsMs = new
+				{
+					framePreparation = Average(_framePreparationSumMs),
+					sceneCollection = Average(_sceneCollectionSumMs),
+					transparentSort = Average(_transparentSortSumMs),
+					instancePacking = Average(_instancePackingSumMs),
+					uiPreparation = Average(_uiPreparationSumMs),
+					shaderPreparation = Average(_shaderPreparationSumMs),
+					directionalLightSearch = Average(_directionalLightSearchSumMs),
+					shadowPreparation = Average(_shadowPreparationSumMs),
+					bufferUpload = Average(_bufferUploadSumMs),
+					commandRecording = Average(_commandRecordingSumMs),
+					submitCommands = Average(_submitCommandsSumMs),
+					swapBuffers = Average(_swapBuffersSumMs)
+				},
+				averageRendering = new
+				{
+					drawCalls = Average(_drawCallSum),
+					shadowDrawCalls = Average(_shadowDrawCallSum),
+					opaqueDrawCalls = Average(_opaqueDrawCallSum),
+					transparentDrawCalls = Average(_transparentDrawCallSum),
+					opaqueBatches = Average(_opaqueBatchSum),
+					transparentBatches = Average(_transparentBatchSum),
+					visibleInstances = Average(_visibleInstanceSum),
+					opaqueInstances = Average(_opaqueInstanceSum),
+					transparentInstances = Average(_transparentInstanceSum),
+					shadowInstances = Average(_shadowInstanceSum)
+				},
+				observedMaximums = new
+				{
+					visibleInstances = _maximumVisibleInstanceCount,
+					drawCalls = _maximumDrawCallCount,
+					meshCacheEntries = _maximumMeshCacheCount,
+					materialCacheEntries = _maximumMaterialCacheCount,
+					textureCacheEntries = _maximumTextureCacheCount
+				},
+				lastFrame = new
+				{
+					_lastFrame.RenderFrameCpuTimeMs,
+					_lastFrame.FramePreparationMs,
+					_lastFrame.SceneCollectionMs,
+					_lastFrame.TransparentSortMs,
+					_lastFrame.InstancePackingMs,
+					_lastFrame.UiPreparationMs,
+					_lastFrame.ShaderPreparationMs,
+					_lastFrame.DirectionalLightSearchMs,
+					_lastFrame.ShadowPreparationMs,
+					_lastFrame.BufferUploadMs,
+					_lastFrame.CommandRecordingMs,
+					_lastFrame.SubmitCommandsMs,
+					_lastFrame.SwapBuffersMs,
+					_lastFrame.VisibleInstanceCount,
+					_lastFrame.OpaqueInstanceCount,
+					_lastFrame.TransparentInstanceCount,
+					_lastFrame.ShadowInstanceCount,
+					_lastFrame.OpaqueBatchCount,
+					_lastFrame.TransparentBatchCount,
+					_lastFrame.SkyDrawCalls,
+					_lastFrame.ShadowDrawCalls,
+					_lastFrame.OpaqueDrawCalls,
+					_lastFrame.TransparentDrawCalls,
+					_lastFrame.MeshCacheCount,
+					_lastFrame.MaterialCacheCount,
+					_lastFrame.TextureCacheCount,
+					_lastFrame.InstanceBufferCapacity,
+					_lastFrame.ShadowInstanceBufferCapacity,
+					_lastFrame.OcclusionCullingUsed,
+					_lastFrame.ShadowsUsed
+				},
+				notes = new[]
+				{
+					"All timings are CPU-side measurements.",
+					"SubmitCommands and SwapBuffers measure CPU call duration, not GPU execution time.",
+					"FramePreparation includes SceneCollection, TransparentSort and InstancePacking; these breakdown values must not be added to FramePreparation.",
+					"Renderer FPS is calculated from recorded RenderFrame calls over the diagnostics session duration."
+				}
+			};
+
+			string outputDirectory = Path.Combine(
+				Environment.CurrentDirectory,
+				"Logs",
+				"Performance");
+
+			Directory.CreateDirectory(outputDirectory);
+
+			string fileName =
+				$"Veonex_Performance_{_startedAt:yyyy-MM-dd_HH-mm-ss}.json";
+
+			string outputPath = Path.Combine(
+				outputDirectory,
+				fileName);
+
+			string json = System.Text.Json.JsonSerializer.Serialize(
+				report,
+				JsonOptions);
+
+			File.WriteAllText(outputPath, json);
+
+			Console.WriteLine(
+				$"Performance session saved: {Path.GetFullPath(outputPath)} " +
+				$"({_frameCount} frames, {averageRenderFrameCpuTimeMs:F2} ms average RenderFrame CPU time).");
+		}
+
+		private double Average(double sum) =>
+			_frameCount > 0
+				? sum / _frameCount
+				: 0.0;
+
+		private double Average(long sum) =>
+			_frameCount > 0
+				? (double)sum / _frameCount
+				: 0.0;
+	}
+#endif
+}
