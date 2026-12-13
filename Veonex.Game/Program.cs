@@ -129,9 +129,23 @@ try
 		renderDistance: 6,
 		textureRepeat: 12.0);
 
-	const string wheatModelPath = "assets/models/wheat_a.glb";
+	const string wheatHighModelPath =
+	"assets/models/wheat_a.glb";
 
-	IReadOnlyList<Mesh> wheatMeshes = ModelLoader.Load(wheatModelPath);
+	const string wheatMediumModelPath =
+		"assets/models/lods/wheat_lod1.glb";
+
+	const string wheatLowModelPath =
+		"assets/models/lods/wheat_lod2.glb";
+
+	IReadOnlyList<Mesh> wheatHighMeshes =
+		ModelLoader.Load(wheatHighModelPath);
+
+	IReadOnlyList<Mesh> wheatMediumMeshes =
+		ModelLoader.Load(wheatMediumModelPath);
+
+	IReadOnlyList<Mesh> wheatLowMeshes =
+		ModelLoader.Load(wheatLowModelPath);
 
 	Material wheatMaterial = new(
 		"WheatMaterial",
@@ -141,15 +155,14 @@ try
 	using WheatField wheatField = new(
 		scene,
 		terrain,
-		wheatMeshes,
+		wheatHighMeshes,
 		wheatMaterial,
 		new WheatFieldSettings
 		{
 			CenterX = 0.0,
 			CenterZ = 0.0,
 
-			Width = 40.0,
-			Depth = 40.0,
+			ChunkSize = 32.0,
 
 			Spacing = 0.55,
 			Jitter = 0.35,
@@ -157,6 +170,54 @@ try
 
 			MinimumScale = 0.9,
 			MaximumScale = 1.1,
+
+			MinimumYaw = 0.0,
+			MaximumYaw = 360.0,
+
+			LoadDistance = 192.0,
+			UnloadDistance = 224.0,
+
+			MaximumChunkBuildsPerFrame = 1,
+			MaximumLoadedChunkCount = 160,
+			MaximumPlantsPerChunk = 4_096,
+
+			MaximumVerticesPerChunk = 3_000_000,
+			MaximumTotalVertexCount = 8_000_000,
+			MaximumTotalTriangleCount = 40_000_000,
+
+			TransitionHysteresis = 3.0,
+
+			EnableFarCover = true,
+			FarCoverResolution = 16,
+			FarCoverStartDistance = 128.0,
+			FarPlaneYOffset = 0.06,
+
+			FarColor = new DVector4(
+				0.68,
+				0.55,
+				0.23,
+				1.0),
+
+			Lods =
+			[
+				new WheatFieldLodSettings
+			{
+				Name = "LOD1",
+				StartDistance = 25.0,
+				Density = 0.55,
+				Meshes = wheatMediumMeshes,
+				MaximumVerticesPerChunk = 250_000
+			},
+
+			new WheatFieldLodSettings
+			{
+				Name = "LOD2",
+				StartDistance = 96.0,
+				Density = 0.20,
+				Meshes = wheatLowMeshes,
+				MaximumVerticesPerChunk = 150_000
+			}
+			],
 
 			Seed = 0xD1B54A32D192ED03UL
 		});
@@ -268,6 +329,8 @@ try
 
 	physics.Update(scene, 0.0);
 
+	wheatField.UpdateStreaming(playerTransform.Position);
+
 	PhysicsPlayerController playerController = new(
 		playerEntity,
 		camera,
@@ -286,8 +349,7 @@ try
 #if VEONEX_RENDER_DIAGNOSTICS
 	performanceSession = new PerformanceSession(
 		parameters,
-		wheatField.PlantCount,
-		wheatField.RenderObjectCount);
+		wheatField);
 #endif
 
 	double previousTime = stopwatch.Elapsed.TotalSeconds;
@@ -408,9 +470,12 @@ try
 
 		scene.Update(deltaTime);
 
+		physics.Update(scene, deltaTime);
+
 		terrain.Update(playerTransform.Position);
 
-		physics.Update(scene, deltaTime);
+		wheatField.UpdateStreaming(playerTransform.Position);
+
 		playerController.UpdateCamera();
 
 		renderer.RenderFrame(
@@ -460,8 +525,18 @@ internal sealed class PerformanceSession
 	private readonly int _requestedHeight;
 	private readonly bool _vSync;
 	private readonly bool _fullscreen;
-	private readonly int _wheatPlantCount;
-	private readonly int _wheatRenderObjectCount;
+	private readonly WheatField _wheatField;
+
+	private int _wheatPlantCount;
+	private int _wheatRenderObjectCount;
+	private int _wheatLoadedChunkCount;
+
+	private int[] _wheatLodPlantCounts = [];
+
+	private long _wheatTriangles;
+	private long _wheatGpuBytes;
+
+	private bool _wheatHasFarCover;
 
 	private long _frameCount;
 
@@ -507,19 +582,33 @@ internal sealed class PerformanceSession
 
 	public PerformanceSession(
 		WindowParameters parameters,
-		int wheatPlantCount,
-		int wheatRenderObjectCount)
+		WheatField wheatField)
 	{
 		_requestedWidth = parameters.Width;
 		_requestedHeight = parameters.Height;
 		_vSync = parameters.VSync;
 		_fullscreen = parameters.Fullscreen;
-		_wheatPlantCount = wheatPlantCount;
-		_wheatRenderObjectCount = wheatRenderObjectCount;
+		_wheatField = wheatField;
 	}
 
 	public void Record(RenderStatistics statistics)
 	{
+		_wheatPlantCount = _wheatField.PlantCount;
+		_wheatRenderObjectCount = _wheatField.RenderObjectCount;
+		_wheatLoadedChunkCount = _wheatField.LoadedChunkCount;
+
+		_wheatLodPlantCounts =
+			_wheatField.LodPlantCounts.ToArray();
+
+		_wheatTriangles =
+			_wheatField.EstimatedTotalTriangles;
+
+		_wheatGpuBytes =
+			_wheatField.EstimatedGpuGeometryBytes;
+
+		_wheatHasFarCover =
+			_wheatField.HasFarCover;
+
 		_frameCount++;
 		_lastFrame = statistics;
 		_hasFrame = true;
@@ -627,8 +716,16 @@ internal sealed class PerformanceSession
 				requestedResolution = $"{_requestedWidth}x{_requestedHeight}",
 				vSync = _vSync,
 				fullscreen = _fullscreen,
+
 				wheatPlantCount = _wheatPlantCount,
-				wheatRenderObjectCount = _wheatRenderObjectCount
+				wheatRenderObjectCount = _wheatRenderObjectCount,
+				wheatLoadedChunkCount = _wheatLoadedChunkCount,
+				wheatLodPlantCounts = _wheatLodPlantCounts,
+
+				wheatHasFarCover = _wheatHasFarCover,
+
+				wheatEstimatedTotalTriangles = _wheatTriangles,
+				wheatEstimatedGpuGeometryBytes = _wheatGpuBytes
 			},
 			summary = new
 			{
