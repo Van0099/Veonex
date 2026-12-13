@@ -2853,6 +2853,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		_shadowInstanceBufferCapacity = capacity;
 	}
 
+
 	private static Matrix4x4 CreateDirectionalShadowViewProjection(
 		Camera camera,
 		float aspectRatio,
@@ -2927,6 +2928,20 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		centerPoint /= corners.Length;
 
+		float radiusSquared = 0f;
+
+		foreach (Vector3 corner in corners)
+		{
+			radiusSquared = MathF.Max(
+				radiusSquared,
+				Vector3.DistanceSquared(
+					centerPoint,
+					corner));
+		}
+
+		float radius =
+			MathF.Sqrt(radiusSquared);
+
 		lightDirection =
 			lightDirection.LengthSquared() > 0.000001f
 				? Vector3.Normalize(lightDirection)
@@ -2940,20 +2955,88 @@ public sealed unsafe class RenderBackend : IDisposable
 				? Vector3.UnitZ
 				: Vector3.UnitY;
 
+		const float projectionPadding = 2f;
+
+		float halfExtent =
+			MathF.Max(1f, radius + projectionPadding);
+
+		float lightEyeDistance =
+			radius +
+			MaximumShadowDistance +
+			projectionPadding;
+
+		Matrix4x4 referenceView =
+			Matrix4x4.CreateLookAt(
+				centerPoint - lightDirection * lightEyeDistance,
+				centerPoint,
+				lightUp);
+
+		Vector3 lightRight = Vector3.Normalize(
+			new Vector3(
+				referenceView.M11,
+				referenceView.M21,
+				referenceView.M31));
+
+		Vector3 lightViewUp = Vector3.Normalize(
+			new Vector3(
+				referenceView.M12,
+				referenceView.M22,
+				referenceView.M32));
+
+		double centerWorldX =
+			cameraTransform.Position.X + centerPoint.X;
+
+		double centerWorldY =
+			cameraTransform.Position.Y + centerPoint.Y;
+
+		double centerWorldZ =
+			cameraTransform.Position.Z + centerPoint.Z;
+
+		double lightCenterX =
+			centerWorldX * lightRight.X +
+			centerWorldY * lightRight.Y +
+			centerWorldZ * lightRight.Z;
+
+		double lightCenterY =
+			centerWorldX * lightViewUp.X +
+			centerWorldY * lightViewUp.Y +
+			centerWorldZ * lightViewUp.Z;
+
+		double texelWorldSize =
+			(halfExtent * 2.0) / ShadowMapSize;
+
+		double snappedCenterX =
+			Math.Round(
+				lightCenterX / texelWorldSize,
+				MidpointRounding.AwayFromZero) *
+			texelWorldSize;
+
+		double snappedCenterY =
+			Math.Round(
+				lightCenterY / texelWorldSize,
+				MidpointRounding.AwayFromZero) *
+			texelWorldSize;
+
+		float offsetX =
+			(float)(snappedCenterX - lightCenterX);
+
+		float offsetY =
+			(float)(snappedCenterY - lightCenterY);
+
+		Vector3 snappedCenter =
+			centerPoint +
+			lightRight * offsetX +
+			lightViewUp * offsetY;
+
 		Vector3 lightPosition =
-			centerPoint - lightDirection * shadowDistance;
+			snappedCenter -
+			lightDirection * lightEyeDistance;
 
 		Matrix4x4 lightView =
 			Matrix4x4.CreateLookAt(
 				lightPosition,
-				centerPoint,
+				snappedCenter,
 				lightUp);
-
-		float minX = float.PositiveInfinity;
-		float maxX = float.NegativeInfinity;
-
-		float minY = float.PositiveInfinity;
-		float maxY = float.NegativeInfinity;
 
 		float minDepth = float.PositiveInfinity;
 		float maxDepth = float.NegativeInfinity;
@@ -2965,35 +3048,30 @@ public sealed unsafe class RenderBackend : IDisposable
 					corner,
 					lightView);
 
-			minX = MathF.Min(minX, lightSpace.X);
-			maxX = MathF.Max(maxX, lightSpace.X);
-
-			minY = MathF.Min(minY, lightSpace.Y);
-			maxY = MathF.Max(maxY, lightSpace.Y);
-
 			float depth = -lightSpace.Z;
 
 			minDepth = MathF.Min(minDepth, depth);
 			maxDepth = MathF.Max(maxDepth, depth);
 		}
 
-		float padding =
-			MathF.Max(shadowDistance * 0.05f, 1f);
+		float depthPadding = 2f;
 
-		float nearPlane =
-			MathF.Max(0.1f, minDepth - padding);
+		float nearPlane = MathF.Max(
+			0.1f,
+			minDepth -
+			MaximumShadowDistance -
+			depthPadding);
 
-		float farPlane =
-			MathF.Max(
-				nearPlane + 1f,
-				maxDepth + padding);
+		float farPlane = MathF.Max(
+			nearPlane + 1f,
+			maxDepth + depthPadding);
 
 		Matrix4x4 lightProjection =
 			Matrix4x4.CreateOrthographicOffCenter(
-				minX - padding,
-				maxX + padding,
-				minY - padding,
-				maxY + padding,
+				-halfExtent,
+				halfExtent,
+				-halfExtent,
+				halfExtent,
 				nearPlane,
 				farPlane);
 

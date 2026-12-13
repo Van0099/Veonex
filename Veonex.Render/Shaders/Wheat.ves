@@ -1,4 +1,5 @@
-﻿###VERT
+﻿
+###VERT
 #version 450
 
 layout(location = 0) in vec3 Position;
@@ -36,65 +37,129 @@ void main()
         InstanceRow2,
         InstanceRow3);
 
-    float time = TimeData.x;
-
-    float heightWeight =
-        clamp(Position.y + 0.5, 0.0, 1.0);
-
-    vec2 localPosition = Position.xz;
-
-    float phaseA =
-        dot(localPosition, vec2(5.0, 2.75)) -
-        time * 1.7;
-
-    float phaseB =
-        dot(localPosition, vec2(-1.12, 3.2)) -
-        time * 0.95;
-
-    float waveA = sin(phaseA);
-    float waveB = sin(phaseB);
-
-    float bendX =
-        waveA * 0.22 +
-        waveB * 0.08;
-
-    float bendZ =
-        cos(phaseA * 0.73 + phaseB * 0.41) * 0.12;
-
-    float bendWeight = heightWeight;
-
-    vec3 deformedPosition = Position;
-
-    deformedPosition.x += bendX * bendWeight;
-    deformedPosition.z += bendZ * bendWeight;
-
-    vec4 worldPosition =
-        model * vec4(deformedPosition, 1.0);
-
-    gl_Position =
-        ViewProjection * worldPosition;
-
     mat3 normalMatrix = mat3(
         InstanceNormalRow0.xyz,
         InstanceNormalRow1.xyz,
         InstanceNormalRow2.xyz);
 
-    float normalBendWeight =
-        bendWeight * 0.5;
+    float time = TimeData.x;
 
-    vec3 deformedNormal = Normal + vec3(
-        -bendX * normalBendWeight,
+    float encodedNormalLength = max(length(Normal), 0.000001);
+
+    float heightWeight = clamp(
+        encodedNormalLength - 1.0,
         0.0,
-        -bendZ * normalBendWeight);
+        1.0);
+
+    float bladeWeight = pow(heightWeight, 1.35);
+
+    vec3 baseNormal = Normal / encodedNormalLength;
+
+    vec4 baseWorldPosition =
+        model * vec4(Position, 1.0);
+
+    vec3 worldPosition = baseWorldPosition.xyz;
+
+    vec2 windDirection = normalize(vec2(0.82, 0.57));
+    vec2 crossDirection = vec2(
+        -windDirection.y,
+        windDirection.x);
+
+    float alongWind = dot(
+        worldPosition.xz,
+        windDirection);
+
+    float acrossWind = dot(
+        worldPosition.xz,
+        crossDirection);
+
+    float phaseA =
+        alongWind * 0.24 +
+        acrossWind * 0.055 -
+        time * 1.15 +
+        sin(acrossWind * 0.12 - time * 0.22) * 0.55;
+
+    float phaseB =
+        alongWind * 0.47 -
+        acrossWind * 0.13 -
+        time * 1.75;
+
+    float phaseC =
+        alongWind * 0.91 +
+        acrossWind * 0.29 -
+        time * 2.65;
+
+    float gustPhase =
+        alongWind * 0.09 +
+        acrossWind * 0.045 -
+        time * 0.42;
+
+    float gust = 0.76 +
+        0.24 * (0.5 + 0.5 * sin(gustPhase));
+
+    float waveA = sin(phaseA);
+    float waveB = sin(phaseB);
+    float waveC = sin(phaseC);
+
+    float mainWave =
+        waveA * 0.28 +
+        waveB * 0.085 +
+        waveC * 0.022;
+
+    float lateralWave =
+        sin(phaseA * 0.62 + acrossWind * 0.08 + time * 0.12) * 0.045 +
+        sin(phaseB * 0.75) * 0.016;
+
+    float windStrength =
+        0.06 + mainWave * gust;
+
+    vec2 windBend =
+        windDirection * windStrength +
+        crossDirection * lateralWave * gust;
+
+    float flutterPhase =
+        alongWind * 1.7 +
+        acrossWind * 0.9 -
+        time * 4.4;
+
+    float flutter =
+        sin(flutterPhase) * 0.012;
+
+    windBend += windDirection * flutter;
+
+    vec3 deformedWorldPosition = worldPosition;
+
+    deformedWorldPosition.xz +=
+        windBend * bladeWeight;
+
+    vec4 finalWorldPosition = vec4(
+        deformedWorldPosition,
+        1.0);
+
+    gl_Position =
+        ViewProjection * finalWorldPosition;
+
+    vec3 worldNormal =
+        normalize(normalMatrix * baseNormal);
+
+    vec3 normalBend = vec3(
+        -windBend.x,
+        0.0,
+        -windBend.y);
+
+    vec3 deformedNormal =
+        worldNormal +
+        normalBend * bladeWeight * 0.75;
 
     FragNormal =
-        normalize(normalMatrix * deformedNormal);
+        normalize(deformedNormal);
 
     FragUV = UV;
 
     FragShadowPosition =
-        LightViewProjection * worldPosition;
+        LightViewProjection * finalWorldPosition;
 }
+
 
 ###FRAG
 #version 450
@@ -126,12 +191,63 @@ layout(location = 2) in vec4 FragShadowPosition;
 
 layout(location = 0) out vec4 OutColor;
 
-float SampleShadowDepth(vec2 uv)
+float SampleShadow(
+    vec2 uv,
+    float compareDepth)
 {
-    return textureLod(
+    if (any(lessThan(uv, vec2(0.0))) ||
+        any(greaterThan(uv, vec2(1.0))))
+    {
+        return 1.0;
+    }
+
+    float closestDepth = texture(
         sampler2D(ShadowMap, ShadowSampler),
-        uv,
-        0.0).r;
+        uv).r;
+
+    return compareDepth <= closestDepth
+        ? 1.0
+        : 0.0;
+}
+
+float CalculateReceiverPlaneBias(
+    vec2 shadowUV,
+    float projectedDepth,
+    vec2 texelSize)
+{
+    vec2 uvDx = dFdx(shadowUV);
+    vec2 uvDy = dFdy(shadowUV);
+
+    float depthDx = dFdx(projectedDepth);
+    float depthDy = dFdy(projectedDepth);
+
+    float determinant =
+        uvDx.x * uvDy.y -
+        uvDx.y * uvDy.x;
+
+    if (abs(determinant) < 0.00000001)
+        return 0.0;
+
+    float inverseDeterminant =
+        1.0 / determinant;
+
+    float depthDu =
+        (depthDx * uvDy.y -
+         depthDy * uvDx.y) *
+        inverseDeterminant;
+
+    float depthDv =
+        (uvDx.x * depthDy -
+         uvDy.x * depthDx) *
+        inverseDeterminant;
+
+    float depthGradient = max(
+        abs(depthDu),
+        abs(depthDv));
+
+    return depthGradient *
+        max(texelSize.x, texelSize.y) *
+        1.25;
 }
 
 float CalculateShadow(
@@ -139,18 +255,16 @@ float CalculateShadow(
     vec3 normal,
     vec3 lightDirection)
 {
-    if (shadowPosition.w <= 0.0)
+    if (ShadowParameters.x < 0.5)
         return 1.0;
+
+    float safeW =
+        abs(shadowPosition.w) > 0.000001
+            ? shadowPosition.w
+            : 1.0;
 
     vec3 projected =
-        shadowPosition.xyz / shadowPosition.w;
-
-    if (projected.x < -1.0 || projected.x > 1.0 ||
-        projected.y < -1.0 || projected.y > 1.0 ||
-        projected.z < 0.0 || projected.z > 1.0)
-    {
-        return 1.0;
-    }
+        shadowPosition.xyz / safeW;
 
     vec2 shadowUV =
         projected.xy * 0.5 + 0.5;
@@ -158,91 +272,89 @@ float CalculateShadow(
     if (ShadowParameters.y > 0.5)
         shadowUV.y = 1.0 - shadowUV.y;
 
-    float normalBias =
-        1.0 - max(dot(normal, lightDirection), 0.0);
-
-    float bias = max(
-        ShadowParameters.z * normalBias,
-        ShadowParameters.z * 0.2);
-
     vec2 texelSize =
         1.0 / vec2(textureSize(
             sampler2D(ShadowMap, ShadowSampler),
             0));
+
+    float receiverPlaneBias =
+        CalculateReceiverPlaneBias(
+            shadowUV,
+            projected.z,
+            texelSize);
+
+    float normalDotLight = clamp(
+        dot(normal, lightDirection),
+        0.0,
+        1.0);
+
+    float angleBias =
+        ShadowParameters.w *
+        (1.0 - normalDotLight);
+
+    float bias = max(
+        ShadowParameters.z + angleBias,
+        receiverPlaneBias);
+
+    if (shadowPosition.w <= 0.0 ||
+        projected.x < -1.0 ||
+        projected.x > 1.0 ||
+        projected.y < -1.0 ||
+        projected.y > 1.0 ||
+        projected.z < 0.0 ||
+        projected.z > 1.0)
+    {
+        return 1.0;
+    }
 
     float compareDepth =
         projected.z - bias;
 
     float shadow = 0.0;
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(-1.0, -1.0)));
+    for (int y = -1; y <= 1; y++)
+    {
+        for (int x = -1; x <= 1; x++)
+        {
+            float weightX =
+                x == 0 ? 2.0 : 1.0;
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(0.0, -1.0)));
+            float weightY =
+                y == 0 ? 2.0 : 1.0;
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(1.0, -1.0)));
+            float weight =
+                weightX * weightY;
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(-1.0, 0.0)));
+            vec2 sampleUV =
+                shadowUV +
+                vec2(float(x), float(y)) *
+                texelSize;
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(shadowUV));
+            shadow += SampleShadow(
+                sampleUV,
+                compareDepth) * weight;
+        }
+    }
 
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(1.0, 0.0)));
-
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(-1.0, 1.0)));
-
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(0.0, 1.0)));
-
-    shadow += step(
-        compareDepth,
-        SampleShadowDepth(
-            shadowUV + texelSize * vec2(1.0, 1.0)));
-
-    return shadow * (1.0 / 9.0);
+    return shadow * (1.0 / 16.0);
 }
 
 void main()
 {
-    vec3 normal = normalize(FragNormal);
+    vec3 normal =
+        normalize(FragNormal);
 
     vec3 lightDirection =
-        -LightDirection.xyz;
+        normalize(-LightDirection.xyz);
 
     float diffuse = max(
         dot(normal, lightDirection),
         0.0);
 
-    float shadow = 1.0;
-
-    if (diffuse > 0.0001 &&
-        ShadowParameters.x > 0.5)
-    {
-        shadow = CalculateShadow(
-            FragShadowPosition,
-            normal,
-            lightDirection);
-    }
+    float shadow = CalculateShadow(
+        FragShadowPosition,
+        normal,
+        lightDirection);
 
     vec3 lighting =
         vec3(0.2) +
