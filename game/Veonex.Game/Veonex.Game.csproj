@@ -16,13 +16,13 @@
 	</PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Veonex.Assets\Veonex.Assets.csproj" />
-    <ProjectReference Include="..\Veonex.Core\Veonex.Core.csproj" />
-    <ProjectReference Include="..\Veonex.Input\Veonex.Input.csproj" />
-    <ProjectReference Include="..\Veonex.Mathematics\Veonex.Mathematics.csproj" />
-    <ProjectReference Include="..\Veonex.Physics\Veonex.Physics.csproj" />
-    <ProjectReference Include="..\Veonex.Render\Veonex.Render.csproj" />
-	<ProjectReference Include="..\Veonex.UI\Veonex.UI.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Assets\Veonex.Assets.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Core\Veonex.Core.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Input\Veonex.Input.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Mathematics\Veonex.Mathematics.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Physics\Veonex.Physics.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Render\Veonex.Render.csproj" />
+	<ProjectReference Include="..\..\src\Veonex.UI\Veonex.UI.csproj" />
   </ItemGroup>
 
   <ItemGroup>
