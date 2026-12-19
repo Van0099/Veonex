@@ -162,11 +162,12 @@ public sealed class Physics : IDisposable
 		ArgumentNullException.ThrowIfNull(entity);
 
 		return _objects.TryGetValue(
-				   entity.Id,
-				   out PhysicsObject obj) &&
-			   obj.IsDynamic &&
-			   _collisionDetector.IsGrounded(
-				   obj.BodyHandle);
+		   entity.Id,
+		   out PhysicsObject? obj) &&
+		   obj is not null &&
+		   obj.IsDynamic &&
+		   _collisionDetector.IsGrounded(
+			   obj.BodyHandle);
 	}
 
 	public bool TryGetLinearVelocity(
