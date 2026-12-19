@@ -9,6 +9,10 @@ using Veonex.Physics;
 using Veonex.Render;
 using Veonex.UI;
 
+// (temp) for dotnet run
+Directory.SetCurrentDirectory(AppContext.BaseDirectory);
+
+
 /// <summary>
 /// test sandbox project
 /// </summary>

@@ -1,10 +1,13 @@
 <Solution>
+  <Project Path="game/Veonex.Game/Veonex.Game.csproj" Id="c0120880-2abb-461a-b81f-2db50c8b7eb7" />
   <Project Path="src/Veonex.Assets/Veonex.Assets.csproj" Id="88ba66bf-c7f4-4afa-b4f1-5e05fa9a507e" />
   <Project Path="src/Veonex.Core/Veonex.Core.csproj" />
-  <Project Path="game/Veonex.Game/Veonex.Game.csproj" Id="c0120880-2abb-461a-b81f-2db50c8b7eb7" />
   <Project Path="src/Veonex.Input/Veonex.Input.csproj" Id="a06bb076-3510-4b8c-b16e-de5dfeea5d75" />
   <Project Path="src/Veonex.Mathematics/Veonex.Mathematics.csproj" />
   <Project Path="src/Veonex.Physics/Veonex.Physics.csproj" Id="f89bfb5e-9e81-4f91-9078-aed2375df951" />
   <Project Path="src/Veonex.Render/Veonex.Render.csproj" />
   <Project Path="src/Veonex.UI/Veonex.UI.csproj" Id="32dffd02-242a-4443-8336-b1a9aea01ede" />
+  <Project Path="tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj" Id="f0c4a18e-c554-443c-afc7-4d0863235907" />
+  <Project Path="tests/Veonex.Mathematics.Tests/Veonex.Mathematics.Tests.csproj" />
+  <Project Path="tests/Veonex.Physics.Tests/Veonex.Physics.Tests.csproj" Id="2918f53f-d845-4e1f-acd8-e33658b3b103" />
 </Solution>

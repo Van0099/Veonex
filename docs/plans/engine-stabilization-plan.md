@@ -1,6 +1,6 @@
 # Veonex Engine Stabilization and Audit Remediation Plan
 
-**Status (2026-13-12):** Proposed  
+**Status (2026-12-19):** In Progress — M0 Complete; M1 Ready
 
 ---
 
@@ -154,43 +154,72 @@ The work is divided into milestones. The ordering is intentional: later work dep
 | M8 | Assets, platform, UI, and repository consistency | Clear paths, package versions, support matrix, and documented limitations | M0; can overlap after M2 design is stable |
 | M9 | Stabilization verification | Regression, stress, and runtime verification on supported hardware | M1–M8 |
 
+**Current progress (2026-12-19):**
+
+- M0 — Complete.
+- M1 — Ready to start.
+- M2–M9 — Not started.
+
 M1 and M2 can be developed independently after M0. M3 should not begin by adding arbitrary cache eviction; first define resource ownership and safe release. M4 depends on M3 because unloading streamed chunks is not complete while GPU resources remain cached indefinitely. M7 must follow M3 so that renderer extraction does not simply move unclear ownership into more classes.
 
 ---
 
-## 7. Milestone M0 — Establish a reproducible baseline
-
-**Priority:** P0 foundation  
-**Primary areas:** solution, project files, tests, CI, diagnostics  
-**Goal:** make every later change measurable and distinguish source-level findings from runtime behavior.
 
 ### 7.1. Tasks
 
-- [ ] Record the exact .NET SDK/runtime versions required by the current repository.
-- [ ] Confirm the target framework and package versions used by every project.
-- [ ] Run `dotnet restore` and `dotnet build` for the solution using the intended SDK.
-- [ ] Record current compiler warnings and errors before changing code.
-- [ ] Create a test project structure for Mathematics, Core, and Physics if none exists.
-- [ ] Add a minimal automated test command that can run without opening a graphics window.
-- [ ] Identify which tests require a Vulkan device or a window and keep them separate from headless unit tests.
-- [ ] Record the current demo startup procedure and required assets/content paths.
-- [ ] Add or identify a place for benchmark and runtime test notes.
-- [ ] Capture baseline renderer statistics that are already available.
-- [ ] Identify how diagnostic builds enable Vulkan validation and debug output.
+- [x] Record the exact .NET SDK/runtime versions used by the repository.
+- [x] Confirm the target framework and record package versions used by every project.
+- [x] Run `dotnet restore` and `dotnet build --no-restore`.
+- [x] Record build results and known warning-count limitations.
+- [x] Create separate test projects for Mathematics, Core, and Physics.
+- [x] Configure the automated test command using Microsoft Testing Platform.
+- [x] Verify that the test projects can execute without opening a graphics window.
+- [x] Separate headless test execution from GPU/window runtime verification.
+- [x] Record the demo startup procedure and content-path behavior.
+- [x] Identify the location of runtime performance diagnostics.
+- [x] Verify that renderer statistics are visible and diagnostic JSON files are saved.
+- [x] Record the diagnostic build configuration and the observed Vulkan validation/debug output.
 
-### 7.2. Important constraints
+### 7.2. Verification notes and limitations
 
-Do not use the baseline milestone to perform unrelated cleanup. It exists to record the current state, not to make the source look cleaner before measurements are taken.
+The baseline is documented in:
 
-Do not claim that a test passed unless it was actually executed. Source inspection, compilation, unit testing, and hardware runtime testing are different levels of evidence.
+`docs/development/baseline.md`
+
+Verified results:
+
+- .NET SDK `11.0.100`, target framework `net11.0`.
+- `dotnet restore` completed successfully.
+- `dotnet build --no-restore` completed successfully.
+- `dotnet test` discovered and executed all three test projects.
+- The recorded test run had zero failures and zero skipped tests.
+- The test classes did not yet contain meaningful behavioral regression checks.
+- The game was confirmed to launch, run, and close normally after the content-path issue was fixed.
+- Renderer statistics were visible in the HUD.
+- Vulkan validation/debug messages were observed.
+- Performance diagnostic JSON files were saved under `Logs/Performance/`.
+- No vulnerable packages were reported by `dotnet list package --vulnerable --include-transitive`.
+
+Known limitations:
+
+- The exact compiler warning count was not retained.
+- The final content-root resolution implementation was not recorded.
+- Individual Vulkan message contents and severity were not classified.
+- The successful test run confirms test infrastructure execution, not engine correctness.
+- Release-build verification after the dependency updates was not included in the recorded results.
+- Package version centralization and remaining version drift are tracked separately under M8.
 
 ### 7.3. Acceptance criteria
 
-- [ ] The expected SDK and build commands are documented.
-- [ ] The solution can be restored and built, or all pre-existing blockers are recorded with exact output.
-- [ ] A headless test command exists.
-- [ ] The distinction between unit tests and GPU/runtime tests is explicit.
-- [ ] A baseline test/build result is stored for comparison.
+- [x] The expected SDK and build commands are documented.
+- [x] The solution restores and builds successfully.
+- [x] A headless test command exists and executes successfully.
+- [x] The distinction between unit tests and GPU/runtime tests is explicit.
+- [x] A baseline test/build result is stored in `docs/development/baseline.md`.
+
+**M0 Status: COMPLETE — 2026-12-19.**
+
+All M0 acceptance criteria have been satisfied. Known limitations and follow-up work are documented in the baseline and subsequent milestones.
 
 ---
 

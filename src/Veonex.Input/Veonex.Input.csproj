@@ -8,6 +8,6 @@
   </PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="ppy.SDL3-CS" Version="2026.722.0" />
+		<PackageReference Include="ppy.SDL3-CS" Version="2026.1217.0" />
 	</ItemGroup>
 </Project>
