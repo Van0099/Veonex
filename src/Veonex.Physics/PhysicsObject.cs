@@ -24,8 +24,9 @@ internal readonly record struct CollisionShapeKey(
 /// </summary>
 internal sealed class PhysicsObject
 {
-    public Entity Entity { get; }
-    public Transform Transform { get; }
+	public Entity Entity { get; }
+	public Guid EntityId { get; }
+	public Transform Transform { get; }
     public Collider Collider { get; }
     public PhysicsBody? BodyModule { get; }
     public Guid MeshId { get; }
@@ -58,9 +59,10 @@ internal sealed class PhysicsObject
         CollisionShapeData shapeData,
         CollisionShapeKey shapeKey)
     {
-        Entity = entity;
-        Transform = transform;
-        Collider = collider;
+		Entity = entity;
+		EntityId = entity.Id;
+		Transform = transform;
+		Collider = collider;
         BodyModule = bodyModule;
         MeshId = mesh.Id;
 

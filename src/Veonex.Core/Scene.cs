@@ -1,211 +1,325 @@
-﻿using System.Collections.ObjectModel;
+using System.Collections.ObjectModel;
+using System.Runtime.ExceptionServices;
 
 namespace Veonex.Core;
 
 public sealed class Scene
 {
-	private readonly List<Entity> _entities = [];
-	private readonly ReadOnlyCollection<Entity> _entitiesView;
-	private readonly Dictionary<string, Entity> _entityMap = new(StringComparer.Ordinal);
+    private readonly List<Entity> _entities = [];
+    private readonly ReadOnlyCollection<Entity> _entitiesView;
+    private readonly Dictionary<string, Entity> _entityMap = new(StringComparer.Ordinal);
 
-	private Module[] _updateModules = Array.Empty<Module>();
-	private int _updateModuleCount;
+    private Module[] _updateModules = Array.Empty<Module>();
+    private int _updateModuleCount;
 
-	private int _entityCounter;
-	private int _structureVersion;
+    private int _entityCounter;
+    private int _structureVersion;
 
-	private bool _updateModulesDirty = true;
+    private bool _updateModulesDirty = true;
+    private bool _isUpdating;
+    private bool _isInLifecycleOperation;
 
-	public Scene()
-	{
-		_entitiesView = _entities.AsReadOnly();
-	}
+    public Scene()
+    {
+        _entitiesView = _entities.AsReadOnly();
+    }
 
-	public ReadOnlyCollection<Entity> Entities => _entitiesView;
+    public ReadOnlyCollection<Entity> Entities => _entitiesView;
 
+    public Entity Add(string? name = null)
+    {
+        EnsureStructuralMutationAllowed();
 
-	public Entity Add(string? name = null)
-	{
-		name = CreateUniqueName(name);
+        name = CreateUniqueName(name);
 
-		var entity = new Entity(this, name);
+        var entity = new Entity(this, name);
 
-		_entities.Add(entity);
-		_entityMap.Add(name, entity);
+        _entities.Add(entity);
+        _entityMap.Add(name, entity);
 
-		NotifyStructureChanged();
+        NotifyStructureChanged();
 
-		return entity;
-	}
+        return entity;
+    }
 
+    public bool Remove(Entity entity)
+    {
+        ArgumentNullException.ThrowIfNull(entity);
 
-	public bool Remove(Entity entity)
-	{
-		if (!_entities.Remove(entity))
-			return false;
+        BeginLifecycleOperation();
 
-		_entityMap.Remove(entity.Name);
+        try
+        {
+            if (!entity.IsAttachedTo(this))
+                return false;
 
-		entity.DetachFromScene();
+            int index = _entities.IndexOf(entity);
 
-		NotifyStructureChanged();
+            if (index < 0)
+            {
+                throw new InvalidOperationException(
+                    "Scene contains an Entity ownership mismatch.");
+            }
 
-		// Preserve fail-fast behavior when OnRemoved modifies this entity.
-		int moduleVersion = entity.ModuleVersion;
+            string oldName = entity.DiagnosticName;
+            entity.BeginSceneRemoval(this);
 
-		for (int i = 0; i < entity.ModuleCount; i++)
-		{
-			if (entity.ModuleVersion != moduleVersion)
-				throw new InvalidOperationException(
-					"Entity modules were modified during removal.");
+            _entities.RemoveAt(index);
 
-			entity.GetModuleAt(i).OnRemoved();
-		}
+            if (_entityMap.TryGetValue(oldName, out Entity? mapped) &&
+                ReferenceEquals(mapped, entity))
+            {
+                _entityMap.Remove(oldName);
+            }
 
-		if (entity.ModuleVersion != moduleVersion)
-			throw new InvalidOperationException(
-				"Entity modules were modified during removal.");
+            NotifyStructureChanged();
 
-		return true;
-	}
+            List<Exception> failures = [];
 
+            try
+            {
+                entity.RemoveAllModulesForSceneRemoval(failures);
+            }
+            finally
+            {
+                entity.CompleteSceneRemoval();
+            }
 
-	public Entity? Find(string name)
-	{
-		return _entityMap.GetValueOrDefault(name);
-	}
+            ThrowTeardownFailures(failures);
+            return true;
+        }
+        finally
+        {
+            EndLifecycleOperation();
+        }
+    }
 
+    public Entity? Find(string name)
+    {
+        return _entityMap.GetValueOrDefault(name);
+    }
 
-	public bool Contains(string name)
-	{
-		return _entityMap.ContainsKey(name);
-	}
+    public bool Contains(string name)
+    {
+        return _entityMap.ContainsKey(name);
+    }
 
+    internal void NotifyStructureChanged()
+    {
+        unchecked
+        {
+            _structureVersion++;
+        }
 
-	internal void NotifyStructureChanged()
-	{
-		unchecked
-		{
-			_structureVersion++;
-		}
+        // Release stale module references immediately instead of retaining them
+        // until the next Scene.Update call rebuilds the cache.
+        if (_updateModuleCount > 0)
+        {
+            Array.Clear(_updateModules, 0, _updateModuleCount);
+            _updateModuleCount = 0;
+        }
 
-		_updateModulesDirty = true;
-	}
-
+        _updateModulesDirty = true;
+    }
 
 	internal void Rename(Entity entity, string newName)
 	{
+		EnsureStructuralMutationAllowed();
+
 		ArgumentException.ThrowIfNullOrWhiteSpace(newName);
 
-		if (entity.Name == newName)
+		if (!entity.IsAttachedTo(this) || !_entities.Contains(entity))
+		{
+			throw new InvalidOperationException(
+				"Only an active Entity belonging to this Scene can be renamed.");
+		}
+
+		string oldName = entity.DiagnosticName;
+
+		if (oldName == newName)
 			return;
 
 		if (_entityMap.ContainsKey(newName))
+		{
 			throw new InvalidOperationException(
 				$"Entity \"{newName}\" already exists.");
+		}
 
-		_entityMap.Remove(entity.Name);
+		if (!_entityMap.TryGetValue(oldName, out Entity? mapped) ||
+			!ReferenceEquals(mapped, entity))
+		{
+			throw new InvalidOperationException(
+				"Scene entity-name index is inconsistent.");
+		}
 
+		_entityMap.Remove(oldName);
 		entity.SetName(newName);
-
 		_entityMap.Add(newName, entity);
 	}
 
+	internal void EnsureStructuralMutationAllowed()
+    {
+        if (_isUpdating)
+        {
+            throw new InvalidOperationException(
+                "Scene structure cannot be modified during Scene.Update.");
+        }
 
-	public void Update(double deltaTime)
-	{
-		if (_updateModulesDirty)
-			RebuildUpdateModuleCache();
+        if (_isInLifecycleOperation)
+        {
+            throw new InvalidOperationException(
+                "Nested structural changes are not allowed from lifecycle callbacks.");
+        }
+    }
 
-		int version = _structureVersion;
+    internal void BeginLifecycleOperation()
+    {
+        EnsureStructuralMutationAllowed();
+        _isInLifecycleOperation = true;
+    }
 
-		for (int i = 0; i < _updateModuleCount; i++)
-		{
-			if (_structureVersion != version)
-				throw new InvalidOperationException(
-					"Scene structure was modified during update.");
+    internal void EndLifecycleOperation()
+    {
+        if (!_isInLifecycleOperation)
+        {
+            throw new InvalidOperationException(
+                "No Scene lifecycle operation is active.");
+        }
 
-			_updateModules[i].Update(deltaTime);
-		}
+        _isInLifecycleOperation = false;
+    }
 
-		if (_structureVersion != version)
-			throw new InvalidOperationException(
-				"Scene structure was modified during update.");
-	}
+    public void Update(double deltaTime)
+    {
+        if (_isUpdating)
+        {
+            throw new InvalidOperationException(
+                "Scene.Update cannot be called recursively.");
+        }
 
+        if (_isInLifecycleOperation)
+        {
+            throw new InvalidOperationException(
+                "Scene.Update cannot run during a lifecycle callback.");
+        }
 
-	private void RebuildUpdateModuleCache()
-	{
-		int requiredCount = 0;
+        _isUpdating = true;
 
-		for (int i = 0; i < _entities.Count; i++)
-			requiredCount += _entities[i].ModuleCount;
+        try
+        {
+            if (_updateModulesDirty)
+                RebuildUpdateModuleCache();
 
-		if (requiredCount > _updateModules.Length)
-		{
-			int capacity = _updateModules.Length == 0
-				? 4
-				: _updateModules.Length;
+            int version = _structureVersion;
 
-			while (capacity < requiredCount)
-			{
-				capacity = capacity <= int.MaxValue / 2
-					? capacity * 2
-					: requiredCount;
-			}
+            for (int i = 0; i < _updateModuleCount; i++)
+            {
+                if (_structureVersion != version)
+                {
+                    throw new InvalidOperationException(
+                        "Scene structure was modified during update.");
+                }
 
-			Array.Resize(ref _updateModules, capacity);
-		}
+                _updateModules[i].Update(deltaTime);
+            }
 
-		int writeIndex = 0;
+            if (_structureVersion != version)
+            {
+                throw new InvalidOperationException(
+                    "Scene structure was modified during update.");
+            }
+        }
+        finally
+        {
+            _isUpdating = false;
+        }
+    }
 
-		// Preserve the original entity/module update order.
-		for (int i = 0; i < _entities.Count; i++)
-		{
-			var entity = _entities[i];
-			int moduleCount = entity.ModuleCount;
+    private void RebuildUpdateModuleCache()
+    {
+        int requiredCount = 0;
 
-			for (int j = 0; j < moduleCount; j++)
-				_updateModules[writeIndex++] = entity.GetModuleAt(j);
-		}
+        for (int i = 0; i < _entities.Count; i++)
+            requiredCount += _entities[i].ModuleCount;
 
-		// Release references to modules that are no longer in the scene.
-		if (_updateModuleCount > requiredCount)
-		{
-			Array.Clear(
-				_updateModules,
-				requiredCount,
-				_updateModuleCount - requiredCount);
-		}
+        if (requiredCount > _updateModules.Length)
+        {
+            int capacity = _updateModules.Length == 0
+                ? 4
+                : _updateModules.Length;
 
-		_updateModuleCount = requiredCount;
-		_updateModulesDirty = false;
-	}
+            while (capacity < requiredCount)
+            {
+                capacity = capacity <= int.MaxValue / 2
+                    ? capacity * 2
+                    : requiredCount;
+            }
 
+            Array.Resize(ref _updateModules, capacity);
+        }
 
-	private string CreateUniqueName(string? name)
-	{
-		if (!string.IsNullOrWhiteSpace(name))
-		{
-			if (_entityMap.ContainsKey(name))
-				throw new InvalidOperationException(
-					$"Entity \"{name}\" already exists.");
+        int writeIndex = 0;
 
-			return name;
-		}
+        // Preserve the original entity/module update order.
+        for (int i = 0; i < _entities.Count; i++)
+        {
+            Entity entity = _entities[i];
+            int moduleCount = entity.ModuleCount;
 
-		string generated;
+            for (int j = 0; j < moduleCount; j++)
+                _updateModules[writeIndex++] = entity.GetModuleAt(j);
+        }
 
-		do
-		{
-			generated = _entityCounter == 0
-				? "Entity"
-				: $"Entity_{_entityCounter}";
+        if (_updateModuleCount > requiredCount)
+        {
+            Array.Clear(
+                _updateModules,
+                requiredCount,
+                _updateModuleCount - requiredCount);
+        }
 
-			_entityCounter++;
-		}
-		while (_entityMap.ContainsKey(generated));
+        _updateModuleCount = requiredCount;
+        _updateModulesDirty = false;
+    }
 
-		return generated;
-	}
+    private string CreateUniqueName(string? name)
+    {
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            if (_entityMap.ContainsKey(name))
+            {
+                throw new InvalidOperationException(
+                    $"Entity \"{name}\" already exists.");
+            }
+
+            return name;
+        }
+
+        string generated;
+
+        do
+        {
+            generated = _entityCounter == 0
+                ? "Entity"
+                : $"Entity_{_entityCounter}";
+
+            _entityCounter++;
+        }
+        while (_entityMap.ContainsKey(generated));
+
+        return generated;
+    }
+
+    private static void ThrowTeardownFailures(List<Exception> failures)
+    {
+        if (failures.Count == 1)
+            ExceptionDispatchInfo.Capture(failures[0]).Throw();
+
+        if (failures.Count > 1)
+        {
+            throw new AggregateException(
+                "One or more module OnRemoved callbacks failed during Entity teardown.",
+                failures);
+        }
+    }
 }

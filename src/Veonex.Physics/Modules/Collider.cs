@@ -12,12 +12,27 @@ public sealed class Collider : Module
     private DVector3 _sizePercent = new(100.0, 100.0, 100.0);
     private DVector3 _offset = DVector3.Zero;
     private double _collisionQuality = 1.0;
+    private bool _simpleGeometry;
+    private bool _isTrigger;
+    private Action<Collider>? _onTriggered;
 
     /// <summary>
     /// When enabled, collision geometry is an oriented box fitted to the mesh bounds.
     /// When disabled, the mesh's indexed triangles are used.
     /// </summary>
-    public bool SimpleGeometry { get; set; }
+    public bool SimpleGeometry
+    {
+        get
+        {
+            ThrowIfRemoved();
+            return _simpleGeometry;
+        }
+        set
+        {
+            ThrowIfRemoved();
+            _simpleGeometry = value;
+        }
+    }
 
     /// <summary>
     /// Target triangle ratio used to simplify complex collision geometry.
@@ -27,9 +42,15 @@ public sealed class Collider : Module
     /// </summary>
     public double CollisionQuality
     {
-        get => _collisionQuality;
+        get
+        {
+            ThrowIfRemoved();
+            return _collisionQuality;
+        }
         set
         {
+            ThrowIfRemoved();
+
             if (!double.IsFinite(value) || value <= 0.0 || value > 1.0)
             {
                 throw new ArgumentOutOfRangeException(
@@ -47,9 +68,14 @@ public sealed class Collider : Module
     /// </summary>
     public DVector3 SizePercent
     {
-        get => _sizePercent;
+        get
+        {
+            ThrowIfRemoved();
+            return _sizePercent;
+        }
         set
         {
+            ThrowIfRemoved();
             ValidatePositiveVector(value, nameof(SizePercent));
             _sizePercent = value;
         }
@@ -61,9 +87,14 @@ public sealed class Collider : Module
     /// </summary>
     public DVector3 Offset
     {
-        get => _offset;
+        get
+        {
+            ThrowIfRemoved();
+            return _offset;
+        }
         set
         {
+            ThrowIfRemoved();
             ValidateFiniteVector(value, nameof(Offset));
             _offset = value;
         }
@@ -72,17 +103,48 @@ public sealed class Collider : Module
     /// <summary>
     /// If enabled, this collider reports overlap events instead of blocking movement.
     /// </summary>
-    public bool IsTrigger { get; set; }
+    public bool IsTrigger
+    {
+        get
+        {
+            ThrowIfRemoved();
+            return _isTrigger;
+        }
+        set
+        {
+            ThrowIfRemoved();
+            _isTrigger = value;
+        }
+    }
 
     /// <summary>
     /// Raised on this collider when it is a trigger and begins overlapping another collider.
     /// The argument is the other collider.
     /// </summary>
-    public event Action<Collider>? OnTriggered;
+    public event Action<Collider>? OnTriggered
+    {
+        add
+        {
+            ThrowIfRemoved();
+            _onTriggered += value;
+        }
+        remove
+        {
+            ThrowIfRemoved();
+            _onTriggered -= value;
+        }
+    }
 
     internal void InvokeTriggered(Collider other)
     {
-        OnTriggered?.Invoke(other);
+        ThrowIfRemoved();
+        _onTriggered?.Invoke(other);
+    }
+
+    public override void OnRemoved()
+    {
+        // Do not keep subscribers alive after the collider's lifecycle ends.
+        _onTriggered = null;
     }
 
     private static void ValidatePositiveVector(DVector3 value, string parameterName)

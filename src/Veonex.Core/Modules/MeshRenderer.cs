@@ -1,12 +1,52 @@
-﻿namespace Veonex.Core;
+namespace Veonex.Core;
 
 public sealed class MeshRenderer : Module
 {
-    public Mesh? Mesh { get; set; }
-	public Material? Material { get; set; }
+    private Mesh? _mesh;
+    private Material? _material;
+    private bool _visible = true;
 
-	public bool Visible { get; set; } = true;
+    public Mesh? Mesh
+    {
+        get
+        {
+            ThrowIfRemoved();
+            return _mesh;
+        }
+        set
+        {
+            ThrowIfRemoved();
+            _mesh = value;
+        }
+    }
 
+    public Material? Material
+    {
+        get
+        {
+            ThrowIfRemoved();
+            return _material;
+        }
+        set
+        {
+            ThrowIfRemoved();
+            _material = value;
+        }
+    }
+
+    public bool Visible
+    {
+        get
+        {
+            ThrowIfRemoved();
+            return _visible;
+        }
+        set
+        {
+            ThrowIfRemoved();
+            _visible = value;
+        }
+    }
 
     public override void OnAdded()
     {

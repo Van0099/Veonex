@@ -738,7 +738,7 @@ public sealed class Physics : IDisposable
 	private void RemoveObject(PhysicsObject obj)
 	{
 		_triggerSystem.RemoveEntity(
-			obj.Entity.Id);
+			obj.EntityId);
 
 		if (obj.IsDynamic)
 		{

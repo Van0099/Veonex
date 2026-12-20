@@ -1,4 +1,3 @@
-
 namespace Veonex.Physics;
 
 /// <summary>

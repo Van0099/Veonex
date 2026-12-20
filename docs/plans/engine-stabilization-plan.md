@@ -1,6 +1,6 @@
 # Veonex Engine Stabilization and Audit Remediation Plan
 
-**Status (2026-12-20):** In Progress — M0 Complete; M1 Complete; M2 Ready
+**Status (2026-12-20):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Ready
 
 ---
 
@@ -158,12 +158,13 @@ The work is divided into milestones. The ordering is intentional: later work dep
 
 - M0 — Complete.
 - M1 — Complete.
-- M2 — Ready to start.
-- M3–M9 — Not started.
+- M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and final runtime verification are complete.
+- M3 — Ready. Prerequisites are satisfied; implementation has not started.
+- M4–M9 — Not started.
 
-M1 is complete. Mathematics correctness, coordinate conventions, Core Camera/Transform behavior, and renderer integration have been covered by regression tests, documentation, and an in-game camera/render smoke test.
+M1 and M2 are complete. Mathematics conventions and Core lifecycle contracts are documented and covered by regression tests. The game has been verified after both milestones without visible rendering artifacts.
 
-M2 is the next milestone. M2 and M1 are independently scoped after M0; M3 should still follow the resource ownership work established by M2 where applicable.
+M3 is the next milestone. It establishes explicit mesh and renderer resource ownership, which is required before reliable streaming resource eviction can be implemented.
 
 ---
 
@@ -328,10 +329,9 @@ The complete automated test run passed:
 
 All M1 acceptance criteria have been satisfied. Mathematics, Core Camera/Transform, documentation, automated regression tests, and the in-game camera/render verification are complete.
 
-M2 is ready to start.
-
-
 ## 9. Milestone M2 — Core lifecycle and structural mutation
+
+**Status:** COMPLETE — 2026-12-20
 
 **Priority:** P0  
 **Primary files:**
@@ -340,6 +340,7 @@ M2 is ready to start.
 - `Veonex.Core/Module.cs`
 - `Veonex.Core/Scene.cs`
 - `Veonex.UI/Core/Element.cs` for comparison of owner/lifecycle semantics
+- `docs/architecture/lifecycle.md`
 
 **Goal:** make `Add`, `Remove`, and scene teardown predictable even when lifecycle callbacks fail.
 
@@ -349,14 +350,34 @@ Current risk: a module is registered before `OnAdded()` completes. If the callba
 
 Tasks:
 
-- [ ] Decide whether a module is visible through `Entity.Get/Has` while `OnAdded()` is executing.
-- [ ] Implement a transaction/rollback strategy that respects that decision.
-- [ ] On failure, restore module storage and structural-version invariants.
-- [ ] Clear the owner reference on failed registration.
-- [ ] Ensure a subsequent add attempt is valid after a failed add.
-- [ ] Preserve the behavior required by existing modules that check for prerequisites in `OnAdded()`.
+- [x] Decide whether a module is visible through `Entity.Get/Has` while `OnAdded()` is executing.
+- [x] Implement a transaction/rollback strategy that respects that decision.
+- [x] On failure, restore module storage and structural-version invariants.
+- [x] Clear the owner reference on failed registration.
+- [x] Ensure a subsequent add attempt is valid after a failed add.
+- [x] Preserve the behavior required by existing modules that check for prerequisites in `OnAdded()`.
 
 Do not simply move `OnAdded()` before registration without checking whether callbacks expect the module to be discoverable from its Entity.
+
+**Resolved contract:**
+
+- A module is attached and registered before `OnAdded()` executes.
+- The module is discoverable through `Entity.Get<T>()` and `Entity.Has<T>()` during its own callback.
+- If `OnAdded()` throws, registration is rolled back and the module owner reference is cleared.
+- The failed module instance enters the terminal `Removed` state.
+- `OnRemoved()` is not invoked when `OnAdded()` fails.
+- A subsequent addition of a new instance of the same module type is allowed.
+- Failed registration does not commit a module structural-version change.
+- The Scene lifecycle guard covers module construction, attachment, registration, and `OnAdded()`.
+
+Completed tasks:
+
+- [x] Decide whether a module is visible through `Entity.Get/Has` while `OnAdded()` is executing.
+- [x] Implement a transaction/rollback strategy that respects that decision.
+- [x] On failure, restore module storage and structural-version invariants.
+- [x] Clear the owner reference on failed registration.
+- [x] Ensure a subsequent add attempt is valid after a failed add.
+- [x] Preserve the behavior required by existing modules that check for prerequisites in `OnAdded()`.
 
 ### 9.2. CORE-02 — Define module detach semantics
 
@@ -371,11 +392,28 @@ Choose and document one consistent contract. The recommended simple contract is:
 
 Tasks:
 
-- [ ] Decide owner visibility during `OnRemoved()`.
-- [ ] Make owner nullability or owner access reflect detached state.
-- [ ] Ensure cleanup occurs even if `OnRemoved()` throws.
-- [ ] Define whether module instances can be reused.
-- [ ] Add tests for normal removal, throwing removal, and repeated removal/add attempts.
+- [x] Decide owner visibility during `OnRemoved()`.
+- [x] Make owner nullability or owner access reflect detached state.
+- [x] Ensure cleanup occurs even if `OnRemoved()` throws.
+- [x] Define whether module instances can be reused.
+- [x] Add tests for normal removal, throwing removal, and repeated removal/add attempts.
+
+**Resolved contract:**
+
+- A module remains associated with its Entity while `OnRemoved()` executes.
+- The module is removed from the Entity collection before `OnRemoved()` is called.
+- `Module.Entity` remains available during the callback.
+- The owner reference is cleared in `finally`, including when `OnRemoved()` throws.
+- A removed module instance cannot be attached again.
+- The current `Entity.Add<T>()` API constructs new module instances; it does not accept an existing instance.
+
+Completed tasks:
+
+- [x] Decide owner visibility during `OnRemoved()`.
+- [x] Make owner access reflect detached state.
+- [x] Ensure cleanup occurs even if `OnRemoved()` throws.
+- [x] Define whether module instances can be reused.
+- [x] Add regression coverage for normal removal, throwing removal, and repeated removal.
 
 ### 9.3. CORE-03 — Make `Scene.Remove()` exception-safe
 
@@ -383,14 +421,34 @@ Current risk: one throwing `OnRemoved()` callback prevents later modules from cl
 
 Tasks:
 
-- [ ] Remove/detach the Entity in a deterministic order.
-- [ ] Attempt every module teardown callback even if one fails.
-- [ ] Collect callback failures and report them using a documented exception policy.
-- [ ] Ensure Entity state is consistent after teardown.
-- [ ] Define behavior when callbacks attempt to mutate the Scene during removal.
-- [ ] Add tests proving later callbacks still run after an earlier callback throws.
+- [x] Remove/detach the Entity in a deterministic order.
+- [x] Attempt every module teardown callback even if one fails.
+- [x] Collect callback failures and report them using a documented exception policy.
+- [x] Ensure Entity state is consistent after teardown.
+- [x] Define behavior when callbacks attempt to mutate the Scene during removal.
+- [x] Add tests proving later callbacks still run after an earlier callback throws.
 
 Cleanup must not silently swallow exceptions. The goal is to complete as much teardown as possible and then report failures.
+
+**Resolved contract:**
+
+- The Entity enters `Removing` before being removed from the Scene collection and name index.
+- All modules are processed in reverse attachment order.
+- Each module is removed from the Entity collection before its `OnRemoved()` callback.
+- Exceptions from individual callbacks are collected without stopping subsequent teardown.
+- The Entity reaches `Removed` even when one or more callbacks throw.
+- A single callback exception is rethrown with its original stack trace.
+- Multiple callback exceptions are reported through `AggregateException`, preserving teardown order.
+- Structural changes to the same Scene are prohibited during teardown callbacks.
+
+Completed tasks:
+
+- [x] Remove/detach the Entity in a deterministic order.
+- [x] Attempt every module teardown callback even if one fails.
+- [x] Collect callback failures and report them using a documented exception policy.
+- [x] Ensure Entity state is consistent after callback exceptions.
+- [x] Define behavior when callbacks attempt to mutate the Scene during removal.
+- [x] Add tests proving later callbacks still run after an earlier callback throws.
 
 ### 9.4. CORE-04 / CORE-05 — Define structural mutation and Entity state
 
@@ -408,48 +466,143 @@ Decisions required:
 
 Tasks:
 
-- [ ] Choose the minimal Entity lifecycle model.
-- [ ] Enforce valid/invalid transitions in code.
-- [ ] Define whether `Scene.Remove` is reversible.
-- [ ] Document mutation restrictions during update and lifecycle callbacks.
-- [ ] Add regression tests for invalid transitions.
+- [x] Choose the minimal Entity lifecycle model.
+- [x] Enforce valid/invalid transitions in code.
+- [x] Define whether `Scene.Remove` is reversible.
+- [x] Document mutation restrictions during update and lifecycle callbacks.
+- [x] Add regression tests for invalid transitions.
 
 A deferred command queue is not an automatic requirement. Keep the current fail-fast behavior if it is the simplest valid contract. Add deferred mutation only when real gameplay or streaming cases require it.
+
+**Resolved Entity lifecycle contract:**
+
+- Entity states are `Active`, `Removing`, and `Removed`.
+- `Scene.Remove()` is terminal; it does not detach an Entity for later reuse.
+- An Entity cannot be transferred to another Scene.
+- During `Removing`, diagnostic properties and remaining registered modules are accessible to teardown callbacks.
+- After `Removed`, guarded Entity access throws `ObjectDisposedException`.
+- `Entity.Scene` is not available after terminal removal.
+
+**Resolved structural mutation contract:**
+
+- Structural changes are prohibited during `Scene.Update()`.
+- Structural changes are prohibited during lifecycle callbacks.
+- The restrictions cover Scene/entity addition and removal, module addition and removal, and Entity renaming.
+- Recursive `Scene.Update()` calls are prohibited.
+- Calling `Scene.Update()` during a lifecycle operation is prohibited.
+- Violations fail immediately with `InvalidOperationException`.
+- There is no deferred structural command queue.
+
+Completed tasks:
+
+- [x] Choose the minimal Entity lifecycle model.
+- [x] Enforce valid/invalid transitions in code.
+- [x] Define whether `Scene.Remove` is reversible.
+- [x] Document mutation restrictions during update and lifecycle callbacks.
+- [x] Add regression tests for invalid transitions.
+
+### 9.4.1. Core/UI lifecycle comparison
+
+The current Core and UI lifecycle implementations do not provide identical semantics.
+
+The differences are documented rather than unified as part of M2.
+
+| Behavior | Core | UI |
+|---|---|---|
+| Module registration before `OnAdded()` | Yes | Yes |
+| Module visible during `OnAdded()` | Yes | Yes |
+| Rollback after `OnAdded()` failure | Yes | Yes |
+| Owner available during `OnRemoved()` | Yes | Yes |
+| Owner cleared after removal | Yes | Yes |
+| Module instance reusable after removal | No | Yes |
+| Nested structural mutation from lifecycle callbacks | Prohibited | Not explicitly prohibited |
+| Structural mutation during update | Prohibited | Allowed |
+| Update traversal during mutation | Cached module array | Snapshot lists with attachment/parent validation |
+
+Core uses explicit lifecycle states and terminal module removal. UI modules use a simpler owner-reference model and can be attached again after removal.
+
+`Element.UpdateTree()` uses snapshots of module and child collections and validates that each item still belongs to the expected Element before updating it.
+
+No UI lifecycle rewrite or forced behavioral unification is included in M2. The UI interaction and layout contract remains a separate concern.
 
 ### 9.5. CORE-06 through CORE-11 — API questions to resolve separately
 
 These findings do not need to be bundled into the P0 lifecycle changes:
 
 - [ ] Decide whether module lookup is exact-type-only or whether a separate assignable lookup API is needed.
-- [ ] Document the current lack of Transform hierarchy and World Transform semantics.
-- [ ] Explain the distinction between Core `Transform` and Mathematics `DTransform`, or consolidate them if that is clearly better.
+- [x] Document the current lack of Transform hierarchy and World Transform semantics.
+- [x] Explain the distinction between Core `Transform` and Mathematics `DTransform`, or consolidate them if that is clearly better.
 - [ ] Choose an immutable or versioned-mutable `MeshData` contract. The audit favors immutable mesh data for the current design.
-- [ ] Resolve the source of truth for camera projection settings.
-- [ ] Document and validate the public `Material` API.
+- [x] Resolve the source of truth for camera projection settings.
+- [x] Document and validate the public `Material` API.
 
 These are separate API decisions. Avoid changing all of them while fixing `Entity.Add` and `Entity.Remove`.
 
 ### 9.6. Acceptance criteria
 
-- [ ] Failed `OnAdded()` leaves no partially registered module.
-- [ ] Module ownership after removal is explicit and tested.
-- [ ] Every module teardown is attempted when an Entity is removed.
-- [ ] Scene/Entity state is deterministic after callback exceptions.
-- [ ] Structural mutation behavior is documented and tested.
-- [ ] Existing Core consumers have been checked for compatibility with the chosen contract.
+- [x] Failed `OnAdded()` leaves no partially registered module.
+- [x] Module ownership after removal is explicit and enforced.
+- [x] Every module teardown is attempted when an Entity is removed.
+- [x] Scene/Entity state is deterministic after callback exceptions.
+- [x] Structural mutation behavior is documented and tested.
+- [x] Existing Core consumers have been checked for compatibility with the chosen contract.
+
+The Core/UI comparison was completed. Their lifecycle differences are documented; no UI behavior changes are required by M2.
+
+**M2 Status: COMPLETE — 2026-12-20.**
+
+All M2 implementation, documentation, regression testing, compatibility review, and runtime verification criteria have been satisfied.
+
+### Final compatibility review
+
+The repository-wide Core lifecycle compatibility review was completed on 2026-12-20.
+
+Reviewed production lifecycle callbacks:
+
+- `Light.OnAdded()` — checks for an existing `Transform`. Compatible with registration-before-`OnAdded()` semantics.
+- `MeshRenderer.OnAdded()` — checks for an existing `Transform`. Compatible with registration-before-`OnAdded()` semantics.
+- `Collider.OnRemoved()` — clears trigger event subscribers. Does not depend on Entity or Scene access during teardown.
+
+No additional production overrides of Core `OnAdded()` or `OnRemoved()` were found.
+
+Reviewed structural mutation call sites:
+
+- `Program.cs` creates initial scene entities and modules before the scene update loop.
+- `Terrain.cs` performs its scene additions and removals before `Scene.Update()`.
+- `WheatField.cs` performs its scene additions and removals before `Scene.Update()`.
+- No gameplay call sites of `Entity.Remove<T>()` were found.
+- Entity renaming is not used by the current repository consumers.
+- Existing lifecycle regression tests cover rejected structural mutation during update and lifecycle callbacks.
+
+No compatibility changes were required.
+
+Final verification:
+
+- `dotnet build` completed successfully.
+- `dotnet test` completed successfully.
+- The game launched and ran successfully.
+- No visible rendering artifacts or lifecycle-related runtime errors were observed.
+
+The recorded regression test result is 295 / 295 passed.
+
+**M2 Status: COMPLETE — 2026-12-20.**
+
+All M2 implementation, documentation, regression testing, compatibility review, and runtime verification criteria have been satisfied.
 
 ---
 
 ## 10. Milestone M3 — Mesh and renderer resource ownership
 
 **Priority:** P0  
+**Status:** READY — 2026-12-20
+
 **Primary files / areas:**
 
 - `Veonex.Core/Meshes/Mesh.cs`
 - `Veonex.Core/Meshes/MeshData.cs`
 - `Veonex.Render/RenderBackend.cs`
 - `Veonex.Render/Scene/SceneCollector.cs`
-- `Veonex.Render/.../MeshBuffer.cs`
+- `Veonex.Render/MeshBuffer.cs`
 - renderer diagnostics/statistics
 
 **Goal:** make resource lifetime explicit so removing an Entity or streamed chunk can eventually release the resources that were created for it.
@@ -908,11 +1061,11 @@ Minimum coverage should include:
 - [x] degenerate and invalid input behavior.
 
 **Core**
-- [ ] `OnAdded()` failure rollback.
-- [ ] module owner state during and after `OnRemoved()`.
-- [ ] exception-safe scene teardown.
-- [ ] invalid Entity/Scene transitions.
-- [ ] update-time structural mutation policy.
+- [x] `OnAdded()` failure rollback.
+- [x] Module owner availability during and after `OnRemoved()`.
+- [x] Exception-safe Scene teardown.
+- [x] Terminal Entity removal and repeated removal behavior.
+- [x] Update-time structural mutation policy.
 
 **Renderer resource lifetime**
 - [ ] shared mesh acquisition/release.
@@ -978,24 +1131,24 @@ The following require actual execution against the selected graphics stack:
 
 ## 17. First implementation sequence
 
-The following sequence is the recommended starting backlog. Each item should be a focused commit or pull request. The order follows the audit's concrete first steps, with test and verification work made explicit.
+The following sequence defines the implementation backlog. Completed items are retained for historical traceability. Each remaining item should be a focused commit or pull request.
 
-| Order | Change | Main files | Exit condition |
-|---:|---|---|---|
-| 1 | Fix `DPlane` coefficient normalization and add tests | `DPlane.cs`, Mathematics tests | Equivalent plane equations remain equivalent after normalization. |
-| 2 | Make `Entity.Add<T>()` transactional | `Entity.cs`, Core tests | A throwing `OnAdded()` leaves no registered module. |
-| 3 | Define and implement module detach semantics | `Entity.cs`, `Module.cs`, Core tests | Owner state is valid during/after `OnRemoved()` and on exceptions. |
-| 4 | Make `Scene.Remove()` exception-safe | `Scene.cs`, Core tests | All teardown callbacks are attempted and final state is deterministic. |
-| 5 | Write lifecycle and frame-update contract docs | `docs/architecture/lifecycle.md`, `docs/architecture/frame-loop.md` | Documentation matches tested behavior. |
-| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. |
-| 7 | Introduce explicit GPU mesh resource ownership | renderer resource cache, `MeshBuffer.cs`, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. |
-| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. |
-| 9 | Make WheatField shutdown await active jobs | `WheatField.cs`, `Terrain.cs`, shutdown path | Dispose cannot race with active generation or disposed dependencies. |
-| 10 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. |
-| 11 | Make grounded detection gravity-relative | narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. |
-| 12 | Centralize content root and package versions | `ModelLoader.cs`, shader paths, project files | Asset lookup and package policy are deterministic. |
-| 13 | Formalize frame phases and streaming commit boundary | application loop, Terrain/WheatField integration | Physics and render observe changes at documented phases. |
-| 14 | Split renderer responsibilities | `RenderBackend.cs` and extracted owners | Responsibilities are separated without changing pass behavior. |
+| Order | Change | Main files | Exit condition | Status |
+|---:|---|---|---|---|
+| 1 | Fix `DPlane` coefficient normalization and add tests | `DPlane.cs`, Mathematics tests | Equivalent plane equations remain equivalent after normalization. | Complete — M1 |
+| 2 | Make `Entity.Add<T>()` transactional | `Entity.cs`, Core tests | A throwing `OnAdded()` leaves no registered module. | Complete — M2 |
+| 3 | Define and implement module detach semantics | `Entity.cs`, `Module.cs`, Core tests | Owner state is valid during/after `OnRemoved()` and on exceptions. | Complete — M2 |
+| 4 | Make `Scene.Remove()` exception-safe | `Scene.cs`, Core tests | All teardown callbacks are attempted and final state is deterministic. | Complete — M2 |
+| 5 | Write the Core lifecycle contract documentation | `docs/architecture/lifecycle.md` | Documentation matches the implemented and tested Entity/Module/Scene behavior. | Complete — M2 |
+| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Next — M3 |
+| 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | Planned |
+| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | Planned |
+| 9 | Make WheatField shutdown await active jobs | `WheatField.cs`, `Terrain.cs`, shutdown path | Dispose cannot race with active generation or disposed dependencies. | Planned |
+| 10 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. | Planned |
+| 11 | Make grounded detection gravity-relative | Narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. | Planned |
+| 12 | Centralize content root and package versions | `ModelLoader.cs`, shader paths, project files | Asset lookup and package policy are deterministic. | Planned |
+| 13 | Formalize frame phases and streaming commit boundary | Application loop, Terrain/WheatField integration | Physics and render observe changes at documented phases. | Planned |
+| 14 | Split renderer responsibilities | `RenderBackend.cs` and extracted owners | Responsibilities are separated without changing pass behavior. | Planned |
 
 Do not skip directly to item 14 because it appears to be the most visible architectural refactor. The renderer cannot be split cleanly until its resource ownership is understood.
 
@@ -1081,11 +1234,11 @@ The following questions must be answered explicitly during implementation. They 
 
 ### Core
 
-- [ ] Is `OnAdded()` called before or after a module becomes discoverable through its Entity?
-- [ ] Is a removed module detached and reusable, or permanently associated with its first Entity?
-- [ ] Does `Scene.Remove()` detach or destroy an Entity?
-- [ ] Can an Entity move between Scenes?
-- [ ] Are structural changes allowed during update, or must they be queued?
+- [x] Is `OnAdded()` called before or after a module becomes discoverable through its Entity? **Resolved:** after registration; the module is visible during the callback.
+- [x] Is a removed module detached and reusable, or permanently associated with its first Entity? **Resolved:** terminal removal; reuse is prohibited.
+- [x] Does `Scene.Remove()` detach or destroy an Entity? **Resolved:** terminal removal; the Entity cannot be reused.
+- [x] Can an Entity move between Scenes? **Resolved:** no.
+- [x] Are structural changes allowed during update, or must they be queued? **Resolved:** fail-fast rejection during update and lifecycle operations; no deferred queue.
 - [ ] Is module lookup exact-type-only by design?
 - [ ] Is `MeshData` immutable, or does it require versioned mutation?
 
@@ -1147,11 +1300,11 @@ The stabilization effort is complete when the following conditions are satisfied
 
 ### Correctness and lifecycle
 
-- [ ] `Entity.Add` is transactional under lifecycle callback failure.
-- [ ] Module ownership after detachment is explicit and enforced.
-- [ ] `Scene.Remove` attempts every teardown callback and reports failures deterministically.
-- [ ] Entity/Scene state transitions are documented and tested.
-- [ ] Update-time structural mutation rules are consistent and documented.
+- [x] `Entity.Add` is transactional under lifecycle callback failure.
+- [x] Module ownership after detachment is explicit and enforced.
+- [x] `Scene.Remove` attempts every teardown callback and reports failures deterministically.
+- [x] Entity/Scene state transitions are documented and tested.
+- [x] Update-time structural mutation rules are consistent and documented.
 - [x] `DPlane` normalization is correct and covered by tests.
 - [x] Coordinate, matrix, camera, and depth conventions are documented and tested.
 
@@ -1198,9 +1351,17 @@ A checkbox should be marked complete only when the corresponding code, test, and
 
 The order of work matters more than the number of systems added.
 
-The first implementation pass should fix the mathematics defect and Core lifecycle because they are small, foundational, and directly testable. The next major effort should establish renderer resource ownership; without it, removing streamed entities does not guarantee that their GPU resources are released. Once that contract exists, Terrain and WheatField can become reliable streaming clients. Physics should then gain independent collider shapes and a gravity-consistent grounding model. Frame phases should formalize how those systems exchange changes. Only after these contracts are stable should `RenderBackend` be split into smaller owners.
+The initial stabilization milestones are complete:
 
-The guiding principle is simple:
+- M0 established the build and test baseline.
+- M1 fixed the mathematics correctness issue and documented the engine's coordinate and matrix conventions.
+- M2 established exception-safe Core lifecycle semantics, structural mutation rules, regression coverage, and lifecycle documentation.
+
+The next major effort is M3: explicit mesh and renderer resource ownership. Without this contract, removing streamed entities does not guarantee that their associated CPU metadata and GPU resources are released.
+
+Once resource ownership is established, M4 can make Terrain and WheatField streaming and shutdown reliable. M5 addresses independent physics collision shapes and gravity-consistent grounding. M6 formalizes the update phases through which these systems exchange changes. M7 then evaluates renderer responsibility boundaries using the ownership model established by M3.
+
+The guiding principle remains:
 
 > Stabilize ownership, lifecycle, and update boundaries before adding more engine features.
 
