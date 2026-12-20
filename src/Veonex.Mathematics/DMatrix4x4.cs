@@ -135,98 +135,284 @@ public readonly struct DMatrix4x4 : IEquatable<DMatrix4x4>
     public static DMatrix4x4 CreateWorld(in DVector3 position, in DQuaternion rotation, in DVector3 scale)
         => CreateScale(scale) * CreateFromQuaternion(rotation) * CreateTranslation(position);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DMatrix4x4 CreateLookAt(
-    in DVector3 cameraPosition,
-    in DVector3 cameraTarget,
-    in DVector3 cameraUpVector)
-    {
-        var forward = (cameraTarget - cameraPosition).Normalized();
 
-        var right = DVector3.Cross(forward, cameraUpVector).Normalized();
-        var up = DVector3.Cross(right, forward);
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DMatrix4x4 CreateLookAt(
+	in DVector3 cameraPosition,
+	in DVector3 cameraTarget,
+	in DVector3 cameraUpVector)
+	{
+		if (!IsFinite(cameraPosition))
+			throw new ArgumentException(
+				"Camera position must contain finite components.",
+				nameof(cameraPosition));
 
-        return new DMatrix4x4(
-            right.X, up.X, forward.X, 0.0,
-            right.Y, up.Y, forward.Y, 0.0,
-            right.Z, up.Z, forward.Z, 0.0,
+		if (!IsFinite(cameraTarget))
+			throw new ArgumentException(
+				"Camera target must contain finite components.",
+				nameof(cameraTarget));
 
-            -DVector3.Dot(right, cameraPosition),
-            -DVector3.Dot(up, cameraPosition),
-            -DVector3.Dot(forward, cameraPosition),
-            1.0);
-    }
+		if (!IsFinite(cameraUpVector))
+			throw new ArgumentException(
+				"Camera up vector must contain finite components.",
+				nameof(cameraUpVector));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DMatrix4x4 CreatePerspectiveFieldOfView(
-        double fieldOfView,
-        double aspectRatio,
-        double nearPlaneDistance,
-        double farPlaneDistance)
-    {
-        if (fieldOfView <= 0.0 || fieldOfView >= Math.PI)
-            throw new ArgumentOutOfRangeException(nameof(fieldOfView));
-        if (aspectRatio <= 0.0)
-            throw new ArgumentOutOfRangeException(nameof(aspectRatio));
-        if (nearPlaneDistance <= 0.0)
-            throw new ArgumentOutOfRangeException(nameof(nearPlaneDistance));
-        if (farPlaneDistance <= nearPlaneDistance)
-            throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		var direction = cameraTarget - cameraPosition;
 
-        var yScale = 1.0 / Math.Tan(fieldOfView * 0.5);
-        var xScale = yScale / aspectRatio;
+		if (!IsFinite(direction))
+			throw new ArgumentException(
+				"Camera direction must contain finite components.",
+				nameof(cameraTarget));
 
-        return new DMatrix4x4(
-            xScale, 0.0, 0.0, 0.0,
-            0.0, yScale, 0.0, 0.0,
-            0.0, 0.0, farPlaneDistance / (farPlaneDistance - nearPlaneDistance), 1.0,
-            0.0, 0.0, (-nearPlaneDistance * farPlaneDistance) / (farPlaneDistance - nearPlaneDistance), 0.0);
-    }
+		return CreateLookTo(
+			cameraPosition,
+			direction,
+			cameraUpVector);
+	}
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DMatrix4x4 CreateOrthographic(double width, double height, double nearPlaneDistance, double farPlaneDistance)
-    {
-        if (width <= 0.0)
-            throw new ArgumentOutOfRangeException(nameof(width));
-        if (height <= 0.0)
-            throw new ArgumentOutOfRangeException(nameof(height));
-        if (farPlaneDistance <= nearPlaneDistance)
-            throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DMatrix4x4 CreateLookTo(
+		in DVector3 cameraPosition,
+		in DVector3 cameraDirection,
+		in DVector3 cameraUpVector)
+	{
+		if (!IsFinite(cameraPosition))
+			throw new ArgumentException(
+				"Camera position must contain finite components.",
+				nameof(cameraPosition));
 
-        return new DMatrix4x4(
-            2.0 / width, 0.0, 0.0, 0.0,
-            0.0, 2.0 / height, 0.0, 0.0,
-            0.0, 0.0, 1.0 / (farPlaneDistance - nearPlaneDistance), 0.0,
-            0.0, 0.0, -nearPlaneDistance / (farPlaneDistance - nearPlaneDistance), 1.0);
-    }
+		if (!IsFinite(cameraDirection))
+			throw new ArgumentException(
+				"Camera direction must contain finite components.",
+				nameof(cameraDirection));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DMatrix4x4 CreateOrthographicOffCenter(
-        double left,
-        double right,
-        double bottom,
-        double top,
-        double nearPlaneDistance,
-        double farPlaneDistance)
-    {
-        if (right <= left)
-            throw new ArgumentOutOfRangeException(nameof(right));
-        if (top <= bottom)
-            throw new ArgumentOutOfRangeException(nameof(top));
-        if (farPlaneDistance <= nearPlaneDistance)
-            throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		if (!IsFinite(cameraUpVector))
+			throw new ArgumentException(
+				"Camera up vector must contain finite components.",
+				nameof(cameraUpVector));
 
-        return new DMatrix4x4(
-            2.0 / (right - left), 0.0, 0.0, 0.0,
-            0.0, 2.0 / (top - bottom), 0.0, 0.0,
-            0.0, 0.0, 1.0 / (farPlaneDistance - nearPlaneDistance), 0.0,
-            (left + right) / (left - right),
-            (top + bottom) / (bottom - top),
-            -nearPlaneDistance / (farPlaneDistance - nearPlaneDistance),
-            1.0);
-    }
+		var forward = cameraDirection.Normalized();
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (forward == DVector3.Zero)
+			throw new ArgumentException(
+				"Camera direction must not be zero.",
+				nameof(cameraDirection));
+
+		var upReference = cameraUpVector.Normalized();
+
+		if (upReference == DVector3.Zero)
+			throw new ArgumentException(
+				"Camera up vector must not be zero.",
+				nameof(cameraUpVector));
+
+		var rightUnnormalized = DVector3.Cross(upReference, forward);
+
+		if (rightUnnormalized.Length <= 1e-12)
+			throw new ArgumentException(
+				"Camera up vector must not be parallel to the viewing direction.",
+				nameof(cameraUpVector));
+
+		var right = rightUnnormalized.Normalized();
+		var up = DVector3.Cross(forward, right).Normalized();
+
+		return new DMatrix4x4(
+			right.X, up.X, forward.X, 0.0,
+			right.Y, up.Y, forward.Y, 0.0,
+			right.Z, up.Z, forward.Z, 0.0,
+
+			-DVector3.Dot(right, cameraPosition),
+			-DVector3.Dot(up, cameraPosition),
+			-DVector3.Dot(forward, cameraPosition),
+			1.0);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DMatrix4x4 CreatePerspectiveFieldOfView(
+		double fieldOfView,
+		double aspectRatio,
+		double nearPlaneDistance,
+		double farPlaneDistance)
+	{
+		if (!double.IsFinite(fieldOfView) ||
+			fieldOfView <= 0.0 ||
+			fieldOfView >= Math.PI)
+		{
+			throw new ArgumentOutOfRangeException(nameof(fieldOfView));
+		}
+
+		if (!double.IsFinite(aspectRatio) || aspectRatio <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(aspectRatio));
+
+		if (!double.IsFinite(nearPlaneDistance) || nearPlaneDistance <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(nearPlaneDistance));
+
+		if (!double.IsFinite(farPlaneDistance) ||
+			farPlaneDistance <= nearPlaneDistance)
+		{
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		}
+
+		var tangent = Math.Tan(fieldOfView * 0.5);
+
+		if (!double.IsFinite(tangent) || tangent <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(fieldOfView));
+
+		var yScale = 1.0 / tangent;
+		var xScale = yScale / aspectRatio;
+
+		if (!double.IsFinite(yScale))
+			throw new ArgumentOutOfRangeException(nameof(fieldOfView));
+
+		if (!double.IsFinite(xScale))
+			throw new ArgumentOutOfRangeException(nameof(aspectRatio));
+
+		var depthDenominator = 1.0 - nearPlaneDistance / farPlaneDistance;
+
+		if (!double.IsFinite(depthDenominator) || depthDenominator <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+
+		var depthScale = 1.0 / depthDenominator;
+		var depthOffset = -nearPlaneDistance / depthDenominator;
+
+		if (!double.IsFinite(depthScale) || !double.IsFinite(depthOffset))
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+
+		return new DMatrix4x4(
+			xScale, 0.0, 0.0, 0.0,
+			0.0, yScale, 0.0, 0.0,
+			0.0, 0.0, depthScale, 1.0,
+			0.0, 0.0, depthOffset, 0.0);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DMatrix4x4 CreateOrthographic(
+		double width,
+		double height,
+		double nearPlaneDistance,
+		double farPlaneDistance)
+	{
+		if (!double.IsFinite(width) || width <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(width));
+
+		if (!double.IsFinite(height) || height <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(height));
+
+		if (!double.IsFinite(nearPlaneDistance))
+			throw new ArgumentOutOfRangeException(nameof(nearPlaneDistance));
+
+		if (!double.IsFinite(farPlaneDistance) ||
+			farPlaneDistance <= nearPlaneDistance)
+		{
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		}
+
+		var xScale = 2.0 / width;
+		var yScale = 2.0 / height;
+
+		if (!double.IsFinite(xScale))
+			throw new ArgumentOutOfRangeException(nameof(width));
+
+		if (!double.IsFinite(yScale))
+			throw new ArgumentOutOfRangeException(nameof(height));
+
+		if (!TryGetRangeFactors(
+			nearPlaneDistance,
+			farPlaneDistance,
+			out var depthScale,
+			out var depthOffset))
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(farPlaneDistance),
+				"Depth range produces non-finite projection coefficients.");
+		}
+
+		return new DMatrix4x4(
+			xScale, 0.0, 0.0, 0.0,
+			0.0, yScale, 0.0, 0.0,
+			0.0, 0.0, depthScale, 0.0,
+			0.0, 0.0, depthOffset, 1.0);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DMatrix4x4 CreateOrthographicOffCenter(
+		double left,
+		double right,
+		double bottom,
+		double top,
+		double nearPlaneDistance,
+		double farPlaneDistance)
+	{
+		if (!double.IsFinite(left))
+			throw new ArgumentOutOfRangeException(nameof(left));
+
+		if (!double.IsFinite(right) || right <= left)
+			throw new ArgumentOutOfRangeException(nameof(right));
+
+		if (!double.IsFinite(bottom))
+			throw new ArgumentOutOfRangeException(nameof(bottom));
+
+		if (!double.IsFinite(top) || top <= bottom)
+			throw new ArgumentOutOfRangeException(nameof(top));
+
+		if (!double.IsFinite(nearPlaneDistance))
+			throw new ArgumentOutOfRangeException(nameof(nearPlaneDistance));
+
+		if (!double.IsFinite(farPlaneDistance) ||
+			farPlaneDistance <= nearPlaneDistance)
+		{
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		}
+
+		if (!TryGetRangeFactors(
+			left,
+			right,
+			out var inverseWidth,
+			out _))
+		{
+			throw new ArgumentOutOfRangeException(nameof(right));
+		}
+
+		if (!TryGetRangeFactors(
+			bottom,
+			top,
+			out var inverseHeight,
+			out _))
+		{
+			throw new ArgumentOutOfRangeException(nameof(top));
+		}
+
+		if (!TryGetCenteredOffset(left, right, out var xOffset))
+			throw new ArgumentOutOfRangeException(nameof(left));
+
+		if (!TryGetCenteredOffset(bottom, top, out var yOffset))
+			throw new ArgumentOutOfRangeException(nameof(bottom));
+
+		if (!TryGetRangeFactors(
+			nearPlaneDistance,
+			farPlaneDistance,
+			out var depthScale,
+			out var depthOffset))
+		{
+			throw new ArgumentOutOfRangeException(nameof(farPlaneDistance));
+		}
+
+		var xScale = 2.0 * inverseWidth;
+		var yScale = 2.0 * inverseHeight;
+
+		if (!double.IsFinite(xScale))
+			throw new ArgumentOutOfRangeException(nameof(right));
+
+		if (!double.IsFinite(yScale))
+			throw new ArgumentOutOfRangeException(nameof(top));
+
+		return new DMatrix4x4(
+			xScale, 0.0, 0.0, 0.0,
+			0.0, yScale, 0.0, 0.0,
+			0.0, 0.0, depthScale, 0.0,
+			xOffset, yOffset, depthOffset, 1.0);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DMatrix4x4 Transpose(in DMatrix4x4 matrix)
         => new(
             matrix.M11, matrix.M21, matrix.M31, matrix.M41,
@@ -234,107 +420,245 @@ public readonly struct DMatrix4x4 : IEquatable<DMatrix4x4>
             matrix.M13, matrix.M23, matrix.M33, matrix.M43,
             matrix.M14, matrix.M24, matrix.M34, matrix.M44);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool Invert(in DMatrix4x4 matrix, out DMatrix4x4 result)
-    {
-        Span<double> a = stackalloc double[32];
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static bool Invert(in DMatrix4x4 matrix, out DMatrix4x4 result)
+	{
+		Span<double> source = stackalloc double[16]
+		{
+		matrix.M11, matrix.M12, matrix.M13, matrix.M14,
+		matrix.M21, matrix.M22, matrix.M23, matrix.M24,
+		matrix.M31, matrix.M32, matrix.M33, matrix.M34,
+		matrix.M41, matrix.M42, matrix.M43, matrix.M44
+	};
 
-        a[0] = matrix.M11; a[1] = matrix.M12; a[2] = matrix.M13; a[3] = matrix.M14; a[4] = 1.0; a[5] = 0.0; a[6] = 0.0; a[7] = 0.0;
-        a[8] = matrix.M21; a[9] = matrix.M22; a[10] = matrix.M23; a[11] = matrix.M24; a[12] = 0.0; a[13] = 1.0; a[14] = 0.0; a[15] = 0.0;
-        a[16] = matrix.M31; a[17] = matrix.M32; a[18] = matrix.M33; a[19] = matrix.M34; a[20] = 0.0; a[21] = 0.0; a[22] = 1.0; a[23] = 0.0;
-        a[24] = matrix.M41; a[25] = matrix.M42; a[26] = matrix.M43; a[27] = matrix.M44; a[28] = 0.0; a[29] = 0.0; a[30] = 0.0; a[31] = 1.0;
+		Span<double> rowScales = stackalloc double[4];
+		Span<double> a = stackalloc double[32];
 
-        for (int col = 0; col < 4; col++)
-        {
-            int pivotRow = col;
-            double pivotAbs = Math.Abs(a[pivotRow * 8 + col]);
+		for (int row = 0; row < 4; row++)
+		{
+			int offset = row * 4;
 
-            for (int row = col + 1; row < 4; row++)
-            {
-                var abs = Math.Abs(a[row * 8 + col]);
-                if (abs > pivotAbs)
-                {
-                    pivotAbs = abs;
-                    pivotRow = row;
-                }
-            }
+			double scale = 0.0;
 
-            if (pivotAbs <= 1e-18)
-            {
-                result = default;
-                return false;
-            }
+			for (int col = 0; col < 4; col++)
+			{
+				double value = source[offset + col];
 
-            if (pivotRow != col)
-            {
-                for (int i = 0; i < 8; i++)
-                    (a[col * 8 + i], a[pivotRow * 8 + i]) = (a[pivotRow * 8 + i], a[col * 8 + i]);
-            }
+				if (!double.IsFinite(value))
+				{
+					result = default;
+					return false;
+				}
 
-            var pivot = a[col * 8 + col];
-            var invPivot = 1.0 / pivot;
+				scale = Math.Max(scale, Math.Abs(value));
+			}
 
-            for (int i = 0; i < 8; i++)
-                a[col * 8 + i] *= invPivot;
+			if (scale == 0.0)
+			{
+				result = default;
+				return false;
+			}
 
-            for (int row = 0; row < 4; row++)
-            {
-                if (row == col)
-                    continue;
+			rowScales[row] = scale;
 
-                var factor = a[row * 8 + col];
-                if (factor == 0.0)
-                    continue;
+			int augmentedOffset = row * 8;
 
-                for (int i = 0; i < 8; i++)
-                    a[row * 8 + i] -= factor * a[col * 8 + i];
-            }
-        }
+			for (int col = 0; col < 4; col++)
+				a[augmentedOffset + col] = source[offset + col] / scale;
 
-        result = new DMatrix4x4(
-            a[4], a[5], a[6], a[7],
-            a[12], a[13], a[14], a[15],
-            a[20], a[21], a[22], a[23],
-            a[28], a[29], a[30], a[31]);
+			for (int col = 0; col < 4; col++)
+				a[augmentedOffset + 4 + col] = row == col ? 1.0 : 0.0;
+		}
 
-        return true;
-    }
+		for (int col = 0; col < 4; col++)
+		{
+			int pivotRow = col;
+			double pivotAbs = Math.Abs(a[pivotRow * 8 + col]);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector3 TransformPoint(in DVector3 point)
-    {
-        var x = point.X * M11 + point.Y * M21 + point.Z * M31 + M41;
-        var y = point.X * M12 + point.Y * M22 + point.Z * M32 + M42;
-        var z = point.X * M13 + point.Y * M23 + point.Z * M33 + M43;
-        var w = point.X * M14 + point.Y * M24 + point.Z * M34 + M44;
+			for (int row = col + 1; row < 4; row++)
+			{
+				double candidate = Math.Abs(a[row * 8 + col]);
 
-        if (w != 0.0 && w != 1.0)
-        {
-            var invW = 1.0 / w;
-            return new DVector3(x * invW, y * invW, z * invW);
-        }
+				if (candidate > pivotAbs)
+				{
+					pivotAbs = candidate;
+					pivotRow = row;
+				}
+			}
 
-        return new DVector3(x, y, z);
-    }
+			if (pivotAbs == 0.0)
+			{
+				result = default;
+				return false;
+			}
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+			if (pivotRow != col)
+			{
+				int first = col * 8;
+				int second = pivotRow * 8;
+
+				for (int i = 0; i < 8; i++)
+					(a[first + i], a[second + i]) =
+						(a[second + i], a[first + i]);
+			}
+
+			int pivotOffset = col * 8;
+			double pivot = a[pivotOffset + col];
+
+			for (int i = 0; i < 8; i++)
+			{
+				a[pivotOffset + i] /= pivot;
+
+				if (!double.IsFinite(a[pivotOffset + i]))
+				{
+					result = default;
+					return false;
+				}
+			}
+
+			for (int row = 0; row < 4; row++)
+			{
+				if (row == col)
+					continue;
+
+				int rowOffset = row * 8;
+				double factor = a[rowOffset + col];
+
+				if (factor == 0.0)
+					continue;
+
+				for (int i = 0; i < 8; i++)
+				{
+					a[rowOffset + i] -= factor * a[pivotOffset + i];
+
+					if (!double.IsFinite(a[rowOffset + i]))
+					{
+						result = default;
+						return false;
+					}
+				}
+
+				a[rowOffset + col] = 0.0;
+			}
+		}
+
+		Span<double> inverse = stackalloc double[16];
+
+		for (int row = 0; row < 4; row++)
+		{
+			for (int col = 0; col < 4; col++)
+			{
+				double value =
+					a[row * 8 + 4 + col] / rowScales[col];
+
+				if (!double.IsFinite(value))
+				{
+					result = default;
+					return false;
+				}
+
+				inverse[row * 4 + col] = value;
+			}
+		}
+
+		result = new DMatrix4x4(
+			inverse[0], inverse[1], inverse[2], inverse[3],
+			inverse[4], inverse[5], inverse[6], inverse[7],
+			inverse[8], inverse[9], inverse[10], inverse[11],
+			inverse[12], inverse[13], inverse[14], inverse[15]);
+
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector3 TransformPoint(in DVector3 point)
+	{
+		if (!TryTransformPoint(point, out var result))
+		{
+			throw new InvalidOperationException(
+				"The matrix cannot transform the point into a finite Cartesian position.");
+		}
+
+		return result;
+	}
+
+	public bool TryTransformPoint(
+		in DVector3 point,
+		out DVector3 result)
+	{
+		result = default;
+
+		if (!IsFinite(point))
+			return false;
+
+		var x = point.X * M11 + point.Y * M21 + point.Z * M31 + M41;
+		var y = point.X * M12 + point.Y * M22 + point.Z * M32 + M42;
+		var z = point.X * M13 + point.Y * M23 + point.Z * M33 + M43;
+		var w = point.X * M14 + point.Y * M24 + point.Z * M34 + M44;
+
+		if (!double.IsFinite(w) || w == 0.0)
+			return false;
+
+		if (w != 1.0)
+		{
+			x /= w;
+			y /= w;
+			z /= w;
+		}
+
+		var transformed = new DVector3(x, y, z);
+
+		if (!IsFinite(transformed))
+			return false;
+
+		result = transformed;
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DVector3 TransformVector(in DVector3 vector)
         => new(
             vector.X * M11 + vector.Y * M21 + vector.Z * M31,
             vector.X * M12 + vector.Y * M22 + vector.Z * M32,
             vector.X * M13 + vector.Y * M23 + vector.Z * M33);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector3 TransformNormal(in DVector3 normal)
-    {
-        if (!Invert(this, out var inverted))
-            return TransformVector(normal);
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector3 TransformNormal(in DVector3 normal)
+	{
+		if (!TryTransformNormal(normal, out var result))
+		{
+			throw new InvalidOperationException(
+				"The matrix cannot produce a finite transformed normal.");
+		}
 
-        var transposed = Transpose(inverted);
-        return transposed.TransformVector(normal);
-    }
+		return result;
+	}
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool TryTransformNormal(
+		in DVector3 normal,
+		out DVector3 result)
+	{
+		if (!IsFinite(normal) || !Invert(this, out var inverted))
+		{
+			result = default;
+			return false;
+		}
+
+		var transposed = Transpose(inverted);
+		var transformed = transposed.TransformVector(normal);
+
+		if (!IsFinite(transformed))
+		{
+			result = default;
+			return false;
+		}
+
+		result = transformed;
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DMatrix4x4 operator *(in DMatrix4x4 left, in DMatrix4x4 right)
     {
         return new DMatrix4x4(
@@ -367,7 +691,71 @@ public readonly struct DMatrix4x4 : IEquatable<DMatrix4x4>
             vector.X * matrix.M13 + vector.Y * matrix.M23 + vector.Z * matrix.M33 + vector.W * matrix.M43,
             vector.X * matrix.M14 + vector.Y * matrix.M24 + vector.Z * matrix.M34 + vector.W * matrix.M44);
 
-    public bool Equals(DMatrix4x4 other)
+	private static bool TryGetRangeFactors(
+	double start,
+	double end,
+	out double inverseRange,
+	out double negativeStartOverRange)
+	{
+		var range = end - start;
+
+		if (double.IsFinite(range))
+		{
+			inverseRange = 1.0 / range;
+			negativeStartOverRange = -start / range;
+		}
+		else
+		{
+			var halfRange = end * 0.5 - start * 0.5;
+
+			inverseRange = 0.5 / halfRange;
+
+			var scale = Math.Max(
+				Math.Abs(start),
+				Math.Abs(end));
+
+			var normalizedStart = start / scale;
+			var normalizedRange = end / scale - normalizedStart;
+
+			negativeStartOverRange =
+				-normalizedStart / normalizedRange;
+		}
+
+		return double.IsFinite(inverseRange) &&
+			   double.IsFinite(negativeStartOverRange);
+	}
+
+	private static bool TryGetCenteredOffset(
+		double minimum,
+		double maximum,
+		out double offset)
+	{
+		var scale = Math.Max(
+			Math.Abs(minimum),
+			Math.Abs(maximum));
+
+		if (scale == 0.0)
+		{
+			offset = 0.0;
+			return false;
+		}
+
+		var normalizedMinimum = minimum / scale;
+		var normalizedMaximum = maximum / scale;
+
+		offset =
+			-(normalizedMinimum + normalizedMaximum) /
+			(normalizedMaximum - normalizedMinimum);
+
+		return double.IsFinite(offset);
+	}
+
+	private static bool IsFinite(in DVector3 value)
+		=> double.IsFinite(value.X) &&
+		   double.IsFinite(value.Y) &&
+		   double.IsFinite(value.Z);
+
+	public bool Equals(DMatrix4x4 other)
         => M11.Equals(other.M11) && M12.Equals(other.M12) && M13.Equals(other.M13) && M14.Equals(other.M14)
         && M21.Equals(other.M21) && M22.Equals(other.M22) && M23.Equals(other.M23) && M24.Equals(other.M24)
         && M31.Equals(other.M31) && M32.Equals(other.M32) && M33.Equals(other.M33) && M34.Equals(other.M34)

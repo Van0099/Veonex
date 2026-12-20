@@ -28,20 +28,36 @@ public readonly struct DVector3 : IEquatable<DVector3>
     public static DVector3 Forward => new(0.0, 0.0, 1.0);
     public static DVector3 Backward => new(0.0, 0.0, -1.0);
 
-    public double Length => Math.Sqrt(LengthSquared);
-    public double LengthSquared => X * X + Y * Y + Z * Z;
+	public double Length => DMath.Hypot(X, Y, Z);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector3 Normalized()
-    {
-        var length = Length;
-        if (length <= 0.0)
-            return Zero;
+	public double LengthSquared => X * X + Y * Y + Z * Z;
 
-        return this / length;
-    }
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector3 Normalized()
+	{
+		var scale = Math.Max(
+			Math.Abs(X),
+			Math.Max(Math.Abs(Y), Math.Abs(Z)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (scale == 0.0)
+			return Zero;
+
+		if (!double.IsFinite(scale))
+			throw new ArgumentException("Vector components must be finite.");
+
+		var x = X / scale;
+		var y = Y / scale;
+		var z = Z / scale;
+
+		var length = Math.Sqrt(x * x + y * y + z * z);
+
+		return new DVector3(
+			x / length,
+			y / length,
+			z / length);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DVector3 WithX(double x) => new(x, Y, Z);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -114,18 +130,26 @@ public readonly struct DVector3 : IEquatable<DVector3>
     public static DVector3 Reject(in DVector3 vector, in DVector3 normal)
         => vector - Project(vector, normal);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double AngleBetween(in DVector3 a, in DVector3 b)
-    {
-        var denom = a.Length * b.Length;
-        if (denom <= 0.0)
-            return 0.0;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double AngleBetween(
+	    in DVector3 a,
+	    in DVector3 b)
+	{
+		var normalizedA = a.Normalized();
+		var normalizedB = b.Normalized();
 
-        var cos = DMath.Clamp(Dot(a, b) / denom, -1.0, 1.0);
-        return Math.Acos(cos);
-    }
+		if (normalizedA == Zero || normalizedB == Zero)
+			return 0.0;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		var cosine = DMath.Clamp(
+			Dot(normalizedA, normalizedB),
+			-1.0,
+			1.0);
+
+		return Math.Acos(cosine);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DVector3 operator +(in DVector3 left, in DVector3 right)
         => new(left.X + right.X, left.Y + right.Y, left.Z + right.Z);
 

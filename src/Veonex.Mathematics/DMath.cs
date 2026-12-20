@@ -16,25 +16,63 @@ public static class DMath
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double ToDegrees(double radians) => radians * Rad2Deg;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Clamp(double value, double min, double max)
-        => value < min ? min : value > max ? max : value;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double Clamp(double value, double min, double max)
+	{
+		if (double.IsNaN(min) || double.IsNaN(max) || min > max)
+			throw new ArgumentException("Clamp minimum must not exceed maximum.");
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		return value < min ? min : value > max ? max : value;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Clamp01(double value) => Clamp(value, 0.0, 1.0);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Lerp(double a, double b, double t) => a + (b - a) * t;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double Lerp(double a, double b, double t)
+	{
+		if (t == 0.0)
+			return a;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double InverseLerp(double a, double b, double value)
-    {
-        if (a == b)
-            return 0.0;
-        return (value - a) / (b - a);
-    }
+		if (t == 1.0)
+			return b;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (t >= 0.0 && t <= 1.0 &&
+			((a < 0.0 && b > 0.0) || (a > 0.0 && b < 0.0)))
+		{
+			return a * (1.0 - t) + b * t;
+		}
+
+		return a + (b - a) * t;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double InverseLerp(double a, double b, double value)
+	{
+		if (a == b)
+			return 0.0;
+
+		if (!double.IsFinite(a) ||
+			!double.IsFinite(b) ||
+			!double.IsFinite(value))
+		{
+			return (value - a) / (b - a);
+		}
+
+		var scale = Math.Max(Math.Abs(a), Math.Abs(b));
+
+		if (scale == 0.0)
+			return 0.0;
+
+		var normalizedA = a / scale;
+		var normalizedB = b / scale;
+		var normalizedValue = value / scale;
+
+		return (normalizedValue - normalizedA) /
+			   (normalizedB - normalizedA);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double SmoothStep(double from, double to, double t)
     {
         t = Clamp01(t);
@@ -51,28 +89,52 @@ public static class DMath
         return current + Sign(delta) * maxDelta;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double Repeat(double t, double length)
-    {
-        if (length == 0.0)
-            return 0.0;
-        return t - Math.Floor(t / length) * length;
-    }
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double Repeat(double t, double length)
+	{
+		if (!double.IsFinite(length) || length < 0.0)
+			throw new ArgumentOutOfRangeException(nameof(length));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double DeltaAngle(double current, double target)
-    {
-        var delta = Repeat((target - current), TwoPi);
-        if (delta > Math.PI)
-            delta -= TwoPi;
-        return delta;
-    }
+		if (length == 0.0)
+			return 0.0;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool Approximately(double a, double b, double epsilon = 1e-12)
-        => Abs(a - b) <= epsilon;
+		if (!double.IsFinite(t))
+			return double.NaN;
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		var result = t % length;
+
+		if (result < 0.0)
+			result += length;
+
+		return result >= length ? 0.0 : result;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double DeltaAngle(double current, double target)
+	{
+		var delta = Repeat(target, TwoPi) - Repeat(current, TwoPi);
+
+		if (delta <= -Math.PI)
+			delta += TwoPi;
+		else if (delta > Math.PI)
+			delta -= TwoPi;
+
+		return delta;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static bool Approximately(
+		double a,
+		double b,
+		double epsilon = 1e-12)
+	{
+		if (!double.IsFinite(epsilon) || epsilon < 0.0)
+			throw new ArgumentOutOfRangeException(nameof(epsilon));
+
+		return Math.Abs(a - b) <= epsilon;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Abs(double value) => Math.Abs(value);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -104,4 +166,69 @@ public static class DMath
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Atan2(double y, double x) => Math.Atan2(y, x);
+
+	internal static double Hypot(double x, double y)
+	{
+		var scale = Math.Max(Math.Abs(x), Math.Abs(y));
+
+		if (double.IsNaN(scale))
+			return double.NaN;
+
+		if (double.IsInfinity(scale))
+			return double.PositiveInfinity;
+
+		if (scale == 0.0)
+			return 0.0;
+
+		x /= scale;
+		y /= scale;
+
+		return scale * Math.Sqrt(x * x + y * y);
+	}
+
+	internal static double Hypot(double x, double y, double z)
+	{
+		var scale = Math.Max(
+			Math.Abs(x),
+			Math.Max(Math.Abs(y), Math.Abs(z)));
+
+		if (double.IsNaN(scale))
+			return double.NaN;
+
+		if (double.IsInfinity(scale))
+			return double.PositiveInfinity;
+
+		if (scale == 0.0)
+			return 0.0;
+
+		x /= scale;
+		y /= scale;
+		z /= scale;
+
+		return scale * Math.Sqrt(x * x + y * y + z * z);
+	}
+
+	internal static double Hypot(double x, double y, double z, double w)
+	{
+		var scale = Math.Max(
+			Math.Max(Math.Abs(x), Math.Abs(y)),
+			Math.Max(Math.Abs(z), Math.Abs(w)));
+
+		if (double.IsNaN(scale))
+			return double.NaN;
+
+		if (double.IsInfinity(scale))
+			return double.PositiveInfinity;
+
+		if (scale == 0.0)
+			return 0.0;
+
+		x /= scale;
+		y /= scale;
+		z /= scale;
+		w /= scale;
+
+		return scale * Math.Sqrt(
+			x * x + y * y + z * z + w * w);
+	}
 }

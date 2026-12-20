@@ -20,43 +20,131 @@ public readonly struct DQuaternion : IEquatable<DQuaternion>
 
     public static DQuaternion Identity => new(0.0, 0.0, 0.0, 1.0);
 
-    public double Length => Math.Sqrt(LengthSquared);
-    public double LengthSquared => X * X + Y * Y + Z * Z + W * W;
+	public double Length => DMath.Hypot(X, Y, Z, W);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DQuaternion Normalized()
-    {
-        var length = Length;
-        if (length <= 0.0)
-            return Identity;
+	public double LengthSquared => X * X + Y * Y + Z * Z + W * W;
 
-        return this / length;
-    }
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DQuaternion Normalized()
+	{
+		var scale = Math.Max(
+			Math.Max(Math.Abs(X), Math.Abs(Y)),
+			Math.Max(Math.Abs(Z), Math.Abs(W)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (scale == 0.0)
+			return Identity;
+
+		if (!double.IsFinite(scale))
+			throw new ArgumentException("Quaternion components must be finite.");
+
+		var x = X / scale;
+		var y = Y / scale;
+		var z = Z / scale;
+		var w = W / scale;
+
+		var length = Math.Sqrt(
+			x * x + y * y + z * z + w * w);
+
+		return new DQuaternion(
+			x / length,
+			y / length,
+			z / length,
+			w / length);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DQuaternion Conjugated() => new(-X, -Y, -Z, W);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DQuaternion Inverted()
-    {
-        var ls = LengthSquared;
-        if (ls <= 0.0)
-            return Identity;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DQuaternion Inverted()
+	{
+		if (!double.IsFinite(X) ||
+			!double.IsFinite(Y) ||
+			!double.IsFinite(Z) ||
+			!double.IsFinite(W))
+		{
+			throw new ArgumentException(
+				"Quaternion components must be finite.");
+		}
 
-        return Conjugated() / ls;
-    }
+		if (!TryInverted(out var result))
+		{
+			throw new InvalidOperationException(
+				"The quaternion is zero or its inverse cannot be represented.");
+		}
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DQuaternion CreateFromAxisAngle(in DVector3 axis, double angleRadians)
-    {
-        var half = angleRadians * 0.5;
-        var s = Math.Sin(half);
-        var c = Math.Cos(half);
-        var n = axis.Normalized();
-        return new DQuaternion(n.X * s, n.Y * s, n.Z * s, c);
-    }
+		return result;
+	}
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool TryInverted(out DQuaternion result)
+	{
+		var scale = Math.Max(
+			Math.Max(Math.Abs(X), Math.Abs(Y)),
+			Math.Max(Math.Abs(Z), Math.Abs(W)));
+
+		if (scale == 0.0 || !double.IsFinite(scale))
+		{
+			result = default;
+			return false;
+		}
+
+		var x = X / scale;
+		var y = Y / scale;
+		var z = Z / scale;
+		var w = W / scale;
+
+		var lengthSquared =
+			x * x + y * y + z * z + w * w;
+
+		var inverseX = -x / lengthSquared / scale;
+		var inverseY = -y / lengthSquared / scale;
+		var inverseZ = -z / lengthSquared / scale;
+		var inverseW = w / lengthSquared / scale;
+
+		if (!double.IsFinite(inverseX) ||
+			!double.IsFinite(inverseY) ||
+			!double.IsFinite(inverseZ) ||
+			!double.IsFinite(inverseW))
+		{
+			result = default;
+			return false;
+		}
+
+		result = new DQuaternion(
+			inverseX,
+			inverseY,
+			inverseZ,
+			inverseW);
+
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DQuaternion CreateFromAxisAngle(
+	in DVector3 axis,
+	double angleRadians)
+	{
+		if (!double.IsFinite(angleRadians))
+			throw new ArgumentOutOfRangeException(nameof(angleRadians));
+
+		var normalizedAxis = axis.Normalized();
+
+		if (normalizedAxis == DVector3.Zero)
+			throw new ArgumentException("Rotation axis must not be zero.", nameof(axis));
+
+		var half = angleRadians * 0.5;
+		var s = Math.Sin(half);
+		var c = Math.Cos(half);
+
+		return new DQuaternion(
+			normalizedAxis.X * s,
+			normalizedAxis.Y * s,
+			normalizedAxis.Z * s,
+			c);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DQuaternion CreateFromYawPitchRoll(double yaw, double pitch, double roll)
     {
         var halfYaw = yaw * 0.5;
@@ -92,45 +180,58 @@ public readonly struct DQuaternion : IEquatable<DQuaternion>
     public static DQuaternion CreateFromEuler(double xRadians, double yRadians, double zRadians)
         => CreateFromYawPitchRoll(yRadians, xRadians, zRadians);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector3 ToEulerDegrees()
-    {
-        var q = Normalized();
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector3 ToEulerDegrees()
+	{
+		DMatrix4x4 matrix = ToMatrix4x4();
 
-        // X (Pitch)
-        var sinX = 2.0 * (q.W * q.X + q.Y * q.Z);
-        var cosX = 1.0 - 2.0 * (q.X * q.X + q.Y * q.Y);
+		double sinPitch = Math.Clamp(
+			-matrix.M32,
+			-1.0,
+			1.0);
 
-        var x = Math.Atan2(sinX, cosX);
+		double pitch;
+		double yaw;
+		double roll;
+
+		double cosPitch = Math.Sqrt(
+			Math.Max(0.0, 1.0 - sinPitch * sinPitch));
+
+		if (cosPitch <= 1e-8)
+		{
+			pitch = Math.CopySign(
+				Math.PI * 0.5,
+				sinPitch);
+
+			yaw = Math.Atan2(
+				Math.CopySign(1.0, sinPitch) * matrix.M21,
+				matrix.M11);
+
+			roll = 0.0;
+		}
+		else
+		{
+			pitch = Math.Asin(sinPitch);
+
+			yaw = Math.Atan2(
+				matrix.M31,
+				matrix.M33);
+
+			roll = Math.Atan2(
+				matrix.M12,
+				matrix.M22);
+		}
+
+		const double RadToDeg = 180.0 / Math.PI;
+
+		return new DVector3(
+			pitch * RadToDeg,
+			yaw * RadToDeg,
+			roll * RadToDeg);
+	}
 
 
-        // Y (Yaw)
-        var sinY = 2.0 * (q.W * q.Y - q.Z * q.X);
-
-        double y;
-
-        if (Math.Abs(sinY) >= 1.0)
-            y = Math.CopySign(Math.PI / 2.0, sinY);
-        else
-            y = Math.Asin(sinY);
-
-
-        // Z (Roll)
-        var sinZ = 2.0 * (q.W * q.Z + q.X * q.Y);
-        var cosZ = 1.0 - 2.0 * (q.Y * q.Y + q.Z * q.Z);
-
-        var z = Math.Atan2(sinZ, cosZ);
-
-
-        const double RadToDeg = 180.0 / Math.PI;
-
-        return new DVector3(
-            x * RadToDeg,
-            y * RadToDeg,
-            z * RadToDeg);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static DQuaternion CreateFromRotationMatrix(in DMatrix4x4 matrix)
     {
         var trace = matrix.M11 + matrix.M22 + matrix.M33;
@@ -173,39 +274,58 @@ public readonly struct DQuaternion : IEquatable<DQuaternion>
             (matrix.M12 - matrix.M21) / t);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DQuaternion Lerp(in DQuaternion a, in DQuaternion b, double t)
-    => new DQuaternion(
-        DMath.Lerp(a.X, b.X, t),
-        DMath.Lerp(a.Y, b.Y, t),
-        DMath.Lerp(a.Z, b.Z, t),
-        DMath.Lerp(a.W, b.W, t)).Normalized();
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DQuaternion Lerp(
+	    in DQuaternion a,
+	    in DQuaternion b,
+	    double t)
+	{
+		var start = a.Normalized();
+		var end = b.Normalized();
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static DQuaternion Slerp(in DQuaternion a, in DQuaternion b, double t)
-    {
-        var cosTheta = Dot(a, b);
-        var end = b;
+		if (Dot(start, end) < 0.0)
+			end = -end;
 
-        if (cosTheta < 0.0)
-        {
-            end = -b;
-            cosTheta = -cosTheta;
-        }
+		return new DQuaternion(
+			DMath.Lerp(start.X, end.X, t),
+			DMath.Lerp(start.Y, end.Y, t),
+			DMath.Lerp(start.Z, end.Z, t),
+			DMath.Lerp(start.W, end.W, t))
+			.Normalized();
+	}
 
-        if (cosTheta > 0.9995)
-            return Lerp(a, end, t);
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static DQuaternion Slerp(
+	    in DQuaternion a,
+	    in DQuaternion b,
+	    double t)
+	{
+		var start = a.Normalized();
+		var end = b.Normalized();
 
-        var theta = Math.Acos(DMath.Clamp(cosTheta, -1.0, 1.0));
-        var sinTheta = Math.Sin(theta);
+		var cosTheta = Dot(start, end);
 
-        var w1 = Math.Sin((1.0 - t) * theta) / sinTheta;
-        var w2 = Math.Sin(t * theta) / sinTheta;
+		if (cosTheta < 0.0)
+		{
+			end = -end;
+			cosTheta = -cosTheta;
+		}
 
-        return (a * w1 + end * w2).Normalized();
-    }
+		cosTheta = DMath.Clamp(cosTheta, -1.0, 1.0);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (cosTheta > 0.9995)
+			return Lerp(start, end, t);
+
+		var theta = Math.Acos(cosTheta);
+		var sinTheta = Math.Sin(theta);
+
+		var w1 = Math.Sin((1.0 - t) * theta) / sinTheta;
+		var w2 = Math.Sin(t * theta) / sinTheta;
+
+		return (start * w1 + end * w2).Normalized();
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Dot(in DQuaternion a, in DQuaternion b)
         => a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W;
 

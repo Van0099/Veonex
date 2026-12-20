@@ -19,20 +19,32 @@ public readonly struct DVector2 : IEquatable<DVector2>
     public static DVector2 UnitX => new(1.0, 0.0);
     public static DVector2 UnitY => new(0.0, 1.0);
 
-    public double Length => Math.Sqrt(LengthSquared);
-    public double LengthSquared => X * X + Y * Y;
+	public double Length => DMath.Hypot(X, Y);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector2 Normalized()
-    {
-        var length = Length;
-        if (length <= 0.0)
-            return Zero;
+	public double LengthSquared => X * X + Y * Y;
 
-        return this / length;
-    }
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector2 Normalized()
+	{
+		var scale = Math.Max(Math.Abs(X), Math.Abs(Y));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (scale == 0.0)
+			return Zero;
+
+		if (!double.IsFinite(scale))
+			throw new ArgumentException("Vector components must be finite.");
+
+		var x = X / scale;
+		var y = Y / scale;
+
+		var length = Math.Sqrt(x * x + y * y);
+
+		return new DVector2(
+			x / length,
+			y / length);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Dot(in DVector2 a, in DVector2 b) => a.X * b.X + a.Y * b.Y;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

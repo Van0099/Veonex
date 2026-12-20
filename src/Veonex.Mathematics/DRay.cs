@@ -1,3 +1,4 @@
+
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -5,68 +6,137 @@ namespace Veonex.Mathematics;
 
 public readonly struct DRay
 {
-    public DVector3 Origin { get; }
-    public DVector3 Direction { get; }
+	public DVector3 Origin { get; }
+	public DVector3 Direction { get; }
 
-    public DRay(DVector3 origin, DVector3 direction)
-    {
-        Origin = origin;
-        Direction = direction.Normalized();
-    }
+	public DRay(DVector3 origin, DVector3 direction)
+	{
+		if (!IsFinite(origin))
+			throw new ArgumentException(
+				"Ray origin must contain finite components.",
+				nameof(origin));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector3 GetPoint(double distance) => Origin + Direction * distance;
+		if (!IsFinite(direction))
+			throw new ArgumentException(
+				"Ray direction must contain finite components.",
+				nameof(direction));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Intersects(DPlane plane, out double distance)
-    {
-        var denom = DVector3.Dot(plane.Normal, Direction);
-        if (Math.Abs(denom) < 1e-12)
-        {
-            distance = 0.0;
-            return false;
-        }
+		var normalizedDirection = direction.Normalized();
 
-        distance = -(DVector3.Dot(plane.Normal, Origin) + plane.D) / denom;
-        return distance >= 0.0;
-    }
+		if (normalizedDirection == DVector3.Zero)
+			throw new ArgumentException(
+				"Ray direction must not be zero.",
+				nameof(direction));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Intersects(DAabb box, out double distance)
-    {
-        distance = 0.0;
+		Origin = origin;
+		Direction = normalizedDirection;
+	}
 
-        double tmin = double.NegativeInfinity;
-        double tmax = double.PositiveInfinity;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector3 GetPoint(double distance)
+		=> Origin + Direction * distance;
 
-        static bool UpdateSlab(double origin, double direction, double min, double max, ref double tmin, ref double tmax)
-        {
-            if (Math.Abs(direction) < 1e-12)
-                return origin >= min && origin <= max;
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool Intersects(DPlane plane, out double distance)
+	{
+		distance = 0.0;
 
-            var inv = 1.0 / direction;
-            var t1 = (min - origin) * inv;
-            var t2 = (max - origin) * inv;
+		var denominator = DVector3.Dot(plane.Normal, Direction);
 
-            if (t1 > t2)
-                (t1, t2) = (t2, t1);
+		if (!double.IsFinite(denominator) ||
+			Math.Abs(denominator) < 1e-12)
+		{
+			return false;
+		}
 
-            tmin = Math.Max(tmin, t1);
-            tmax = Math.Min(tmax, t2);
-            return tmin <= tmax;
-        }
+		var numerator = DVector3.Dot(plane.Normal, Origin) + plane.D;
 
-        if (!UpdateSlab(Origin.X, Direction.X, box.Min.X, box.Max.X, ref tmin, ref tmax))
-            return false;
-        if (!UpdateSlab(Origin.Y, Direction.Y, box.Min.Y, box.Max.Y, ref tmin, ref tmax))
-            return false;
-        if (!UpdateSlab(Origin.Z, Direction.Z, box.Min.Z, box.Max.Z, ref tmin, ref tmax))
-            return false;
+		if (!double.IsFinite(numerator))
+			return false;
 
-        distance = tmin >= 0.0 ? tmin : tmax;
-        return distance >= 0.0;
-    }
+		var candidate = -numerator / denominator;
 
-    public override string ToString()
-        => string.Create(CultureInfo.InvariantCulture, $"(Origin={Origin}, Direction={Direction})");
+		if (!double.IsFinite(candidate) || candidate < 0.0)
+			return false;
+
+		distance = candidate;
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public bool Intersects(DAabb box, out double distance)
+	{
+		distance = 0.0;
+
+		if (!IsFinite(box.Min) || !IsFinite(box.Max))
+			return false;
+
+		double tmin = double.NegativeInfinity;
+		double tmax = double.PositiveInfinity;
+
+		if (!UpdateSlab(
+			Origin.X, Direction.X,
+			box.Min.X, box.Max.X,
+			ref tmin, ref tmax))
+		{
+			return false;
+		}
+
+		if (!UpdateSlab(
+			Origin.Y, Direction.Y,
+			box.Min.Y, box.Max.Y,
+			ref tmin, ref tmax))
+		{
+			return false;
+		}
+
+		if (!UpdateSlab(
+			Origin.Z, Direction.Z,
+			box.Min.Z, box.Max.Z,
+			ref tmin, ref tmax))
+		{
+			return false;
+		}
+
+		var candidate = tmin >= 0.0 ? tmin : tmax;
+
+		if (!double.IsFinite(candidate) || candidate < 0.0)
+			return false;
+
+		distance = candidate;
+		return true;
+	}
+
+	private static bool UpdateSlab(
+		double origin,
+		double direction,
+		double min,
+		double max,
+		ref double tmin,
+		ref double tmax)
+	{
+		if (direction == 0.0)
+			return origin >= min && origin <= max;
+
+		var t1 = (min - origin) / direction;
+		var t2 = (max - origin) / direction;
+
+		if (t1 > t2)
+			(t1, t2) = (t2, t1);
+
+		tmin = Math.Max(tmin, t1);
+		tmax = Math.Min(tmax, t2);
+
+		return tmin <= tmax;
+	}
+
+	private static bool IsFinite(in DVector3 value)
+		=> double.IsFinite(value.X) &&
+		   double.IsFinite(value.Y) &&
+		   double.IsFinite(value.Z);
+
+	public override string ToString()
+		=> string.Create(
+			CultureInfo.InvariantCulture,
+			$"(Origin={Origin}, Direction={Direction})");
 }

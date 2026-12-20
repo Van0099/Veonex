@@ -1,3 +1,23 @@
 {
-  "$schema": "https://xunit.net/schema/v3.1/xunit.runner.schema.json"
+  "$schema": "https://xunit.net/schema/v4.0/xunit.runner.schema.json",
+  "parallelizeAssembly": false,
+  "parallelizeTestCollections": true,
+  "maxParallelThreads": "default",
+  "parallelAlgorithm": "conservative",
+  "methodDisplay": "classAndMethod",
+  "methodDisplayOptions": "none",
+  "diagnosticMessages": false,
+  "internalDiagnosticMessages": false,
+  "failSkips": false,
+  "failWarns": false,
+  "stopOnFail": false,
+  "showLiveOutput": false,
+  "longRunningTestSeconds": 0,
+  "preEnumerateTheories": true,
+  "culture": "default",
+  "assertEquivalentMaxDepth": 50,
+  "printMaxEnumerableLength": 5,
+  "printMaxObjectDepth": 3,
+  "printMaxObjectMemberCount": 5,
+  "printMaxStringLength": 50
 }

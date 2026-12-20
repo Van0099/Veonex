@@ -1,6 +1,6 @@
 # Veonex Engine Stabilization and Audit Remediation Plan
 
-**Status (2026-12-19):** In Progress — M0 Complete; M1 Ready
+**Status (2026-12-20):** In Progress — M0 Complete; M1 Complete; M2 Ready
 
 ---
 
@@ -154,13 +154,16 @@ The work is divided into milestones. The ordering is intentional: later work dep
 | M8 | Assets, platform, UI, and repository consistency | Clear paths, package versions, support matrix, and documented limitations | M0; can overlap after M2 design is stable |
 | M9 | Stabilization verification | Regression, stress, and runtime verification on supported hardware | M1–M8 |
 
-**Current progress (2026-12-19):**
+**Current progress (2026-12-20):**
 
 - M0 — Complete.
-- M1 — Ready to start.
-- M2–M9 — Not started.
+- M1 — Complete.
+- M2 — Ready to start.
+- M3–M9 — Not started.
 
-M1 and M2 can be developed independently after M0. M3 should not begin by adding arbitrary cache eviction; first define resource ownership and safe release. M4 depends on M3 because unloading streamed chunks is not complete while GPU resources remain cached indefinitely. M7 must follow M3 so that renderer extraction does not simply move unclear ownership into more classes.
+M1 is complete. Mathematics correctness, coordinate conventions, Core Camera/Transform behavior, and renderer integration have been covered by regression tests, documentation, and an in-game camera/render smoke test.
+
+M2 is the next milestone. M2 and M1 are independently scoped after M0; M3 should still follow the resource ownership work established by M2 where applicable.
 
 ---
 
@@ -223,9 +226,12 @@ All M0 acceptance criteria have been satisfied. Known limitations and follow-up 
 
 ---
 
+
 ## 8. Milestone M1 — Mathematics correctness and conventions
 
 **Priority:** P0  
+**Status:** COMPLETE — 2026-12-20
+
 **Primary files:**
 
 - `Veonex.Mathematics/DPlane.cs`
@@ -234,64 +240,96 @@ All M0 acceptance criteria have been satisfied. Known limitations and follow-up 
 - `Veonex.Mathematics/DTransform.cs`
 - `Veonex.Core/Modules/Transform.cs`
 - `Veonex.Core/Modules/Camera.cs`
+- `docs/architecture/coordinate-system.md`
+- `Veonex.Mathematics.Tests`
+- `Veonex.Core.Tests`
 
-**Goal:** remove the confirmed plane-normalization defect and establish tests for the mathematical conventions used by the rest of the engine.
+**Goal:** remove the confirmed plane-normalization defect and establish tested, documented mathematical conventions used throughout the engine.
 
 ### 8.1. MATH-01 — Fix `DPlane` normalization
 
-The audit found that the `(normal, d)` constructor normalizes the normal but does not apply the same scale factor to `D`. This changes the represented plane.
+The original `(normal, d)` constructor normalized the normal without applying the same scale factor to `D`, changing the represented plane.
 
-Tasks:
+Completed tasks:
 
-- [ ] Normalize the normal and `D` using the same magnitude.
-- [ ] Define behavior for a zero-length or invalid normal.
-- [ ] Ensure all constructors that accept plane coefficients follow the same convention.
-- [ ] Add tests for signed distance, projection, and equivalent scaled plane equations.
-- [ ] Add tests for invalid input according to the selected API policy.
+- [x] Normalize the normal and `D` using the same magnitude.
+- [x] Define deterministic behavior for zero-length and invalid normals.
+- [x] Ensure all constructors accepting plane coefficients follow the same convention.
+- [x] Add tests for signed distance, projection, and equivalent scaled plane equations.
+- [x] Add tests for invalid input according to the selected API policy.
 
-The fix must preserve the represented plane. It must not merely make the normal unit length while leaving the plane offset unchanged.
+The implementation preserves the represented geometric plane during normalization.
 
 ### 8.2. MATH-02 — Define coordinate and matrix conventions
 
-Document and test:
+Documented and tested:
 
-- handedness;
-- world up direction;
-- forward direction;
-- vector/matrix multiplication convention;
-- row/column interpretation and storage;
-- translation placement;
-- quaternion composition order;
-- camera view/projection convention;
-- clip-space depth range;
-- reverse-Z behavior, if enabled;
-- render-target and shader Y conventions;
-- conversion between double-precision CPU values and float GPU values.
+- [x] Handedness.
+- [x] World up direction.
+- [x] Forward direction.
+- [x] Vector/matrix multiplication convention.
+- [x] Matrix storage and row/column interpretation.
+- [x] Translation placement.
+- [x] Quaternion composition order.
+- [x] Camera view/projection convention.
+- [x] Clip-space depth range.
+- [x] Reverse-Z behavior used by the main renderer pass.
+- [x] Render-target and shader Y conventions.
+- [x] Conversion between double-precision CPU values and float GPU values.
+- [x] Core Camera and Transform behavior documented and covered by tests.
+- [x] Camera/render smoke test performed in the running game.
 
-Do not infer these conventions from a single method name. Validate them with small deterministic tests and one camera/render smoke test.
+The coordinate and matrix conventions are documented in:
+
+`docs/architecture/coordinate-system.md`
+
+The renderer was not modified as part of M1. Its existing Reverse-Z and forward-Z paths were retained.
+
+The source-level view-space Z convention observation is documented separately. The in-game camera/render smoke test completed successfully, with no visible rendering artifacts.
 
 ### 8.3. MATH-03 — Establish regression coverage
 
-Add tests for:
+Completed regression coverage:
 
-- vector operations and normalization;
-- quaternion identity, composition, rotation, and round-trip behavior;
-- matrix identity, multiplication, inversion, and transform composition;
-- `Transform` matrix generation;
-- plane normalization and signed distance;
-- AABB containment/intersection and ray tests where supported.
+- [x] Vector operations and normalization.
+- [x] Quaternion identity, composition, rotation, and round-trip behavior.
+- [x] Matrix identity, multiplication, inversion, and transform composition.
+- [x] Core `Transform` matrix generation.
+- [x] Plane normalization and signed distance.
+- [x] AABB containment/intersection and ray tests.
+- [x] Edge cases including zero vectors, nearly singular matrices, non-finite inputs, and degenerate geometry according to the public API contract.
+- [x] Core Camera view and projection behavior.
+- [x] Transform property updates and quaternion normalization.
 
-Tests should cover edge cases such as zero vectors, nearly singular matrices, non-finite inputs, and degenerate geometry according to the public API contract.
+The complete automated test run passed:
 
-### 8.4. Acceptance criteria
+- **283 / 283 tests passed.**
+- No test failures were reported.
 
-- [ ] `DPlane` represents the same geometric plane after normalization.
-- [ ] The zero-normal policy is deterministic and tested.
-- [ ] The coordinate/matrix document matches the implementation.
-- [ ] Core math operations have automated regression coverage.
-- [ ] Camera and transform tests agree with the documented conventions.
+### 8.4. Verification results
 
----
+- Mathematics and Core regression tests completed successfully: **283/283 passed**.
+- The game was launched for a camera/render smoke test.
+- Camera movement and rendering were checked in the running game.
+- No visible rendering artifacts were observed.
+- Existing renderer behavior, including Reverse-Z, was preserved.
+- Coordinate and matrix conventions were documented in `docs/architecture/coordinate-system.md`.
+
+### 8.5. Acceptance criteria
+
+- [x] `DPlane` represents the same geometric plane after normalization.
+- [x] The zero-normal policy is deterministic and tested.
+- [x] The coordinate/matrix document matches the inspected implementation.
+- [x] Core math operations have automated regression coverage.
+- [x] Camera and transform tests agree with the documented conventions.
+- [x] Camera/render smoke test completed successfully in the running game.
+
+**M1 Status: COMPLETE — 2026-12-20.**
+
+All M1 acceptance criteria have been satisfied. Mathematics, Core Camera/Transform, documentation, automated regression tests, and the in-game camera/render verification are complete.
+
+M2 is ready to start.
+
 
 ## 9. Milestone M2 — Core lifecycle and structural mutation
 
@@ -865,9 +903,9 @@ Tasks:
 Minimum coverage should include:
 
 **Mathematics**
-- [ ] `DPlane` normalization and signed distance.
-- [ ] vector/quaternion/matrix/transform conventions.
-- [ ] degenerate and invalid input behavior.
+- [x] `DPlane` normalization and signed distance.
+- [x] vector/quaternion/matrix/transform conventions.
+- [x] degenerate and invalid input behavior.
 
 **Core**
 - [ ] `OnAdded()` failure rollback.
@@ -1114,8 +1152,8 @@ The stabilization effort is complete when the following conditions are satisfied
 - [ ] `Scene.Remove` attempts every teardown callback and reports failures deterministically.
 - [ ] Entity/Scene state transitions are documented and tested.
 - [ ] Update-time structural mutation rules are consistent and documented.
-- [ ] `DPlane` normalization is correct and covered by tests.
-- [ ] Coordinate, matrix, camera, and depth conventions are documented and tested.
+- [x] `DPlane` normalization is correct and covered by tests.
+- [x] Coordinate, matrix, camera, and depth conventions are documented and tested.
 
 ### Resources and rendering
 

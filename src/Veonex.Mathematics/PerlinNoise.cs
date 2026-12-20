@@ -1,251 +1,486 @@
-﻿using System.Runtime.CompilerServices;
+﻿
+using System.Runtime.CompilerServices;
+using System.Threading;
 
-namespace Veonex.Mathematics
+namespace Veonex.Mathematics;
+
+public static class PerlinNoise
 {
-    public static class PerlinNoise
-    {
-        private static readonly int[] Permutation = new int[512];
-        private static readonly int[] P = new int[512];
-        private static readonly DVector3[] Gradients = new DVector3[256];
-        private static readonly Random Random = new();
+	private sealed class NoiseState
+	{
+		public readonly int[] Permutation;
+		public readonly DVector3[] Gradients;
 
-        static PerlinNoise()
-        {
-            Initialize(42);
-        }
+		public NoiseState(int[] permutation, DVector3[] gradients)
+		{
+			Permutation = permutation;
+			Gradients = gradients;
+		}
+	}
 
-        public static void Initialize(int seed)
-        {
-            var rand = new Random(seed);
+	private static readonly object InitializationLock = new();
 
-            for (int i = 0; i < 256; i++)
-            {
-                Gradients[i] = GenerateRandomGradient(rand);
-            }
+	private static NoiseState _state = CreateState(42);
 
-            var perm = new int[256];
-            for (int i = 0; i < 256; i++)
-                perm[i] = i;
+	public static void Initialize(int seed)
+	{
+		lock (InitializationLock)
+		{
+			var state = CreateState(seed);
+			Volatile.Write(ref _state, state);
+		}
+	}
 
-            for (int i = 255; i > 0; i--)
-            {
-                int j = rand.Next(i + 1);
-                (perm[i], perm[j]) = (perm[j], perm[i]);
-            }
+	private static NoiseState CreateState(int seed)
+	{
+		var random = new Random(seed);
+		var gradients = new DVector3[256];
 
-            for (int i = 0; i < 512; i++)
-            {
-                Permutation[i] = perm[i & 255];
-                P[i] = perm[i & 255];
-            }
-        }
+		for (int i = 0; i < gradients.Length; i++)
+			gradients[i] = GenerateRandomGradient(random);
 
-        private static DVector3 GenerateRandomGradient(Random rand)
-        {
-            double theta = rand.NextDouble() * DMath.TwoPi;
-            double phi = Math.Acos(2.0 * rand.NextDouble() - 1.0);
+		var permutation = new int[512];
+		var values = new int[256];
 
-            return new DVector3(
-                Math.Sin(phi) * Math.Cos(theta),
-                Math.Sin(phi) * Math.Sin(theta),
-                Math.Cos(phi)
-            );
-        }
+		for (int i = 0; i < values.Length; i++)
+			values[i] = i;
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static double Noise2D(double x, double y)
-        {
-            int xi = (int)Math.Floor(x) & 255;
-            int yi = (int)Math.Floor(y) & 255;
+		for (int i = values.Length - 1; i > 0; i--)
+		{
+			int j = random.Next(i + 1);
+			(values[i], values[j]) = (values[j], values[i]);
+		}
 
-            double xf = x - Math.Floor(x);
-            double yf = y - Math.Floor(y);
+		for (int i = 0; i < permutation.Length; i++)
+			permutation[i] = values[i & 255];
 
-            double u = Fade(xf);
-            double v = Fade(yf);
+		return new NoiseState(permutation, gradients);
+	}
 
-            int aaa = P[P[xi] + yi];
-            int aba = P[P[xi] + yi + 1];
-            int aab = P[P[xi + 1] + yi];
-            int abb = P[P[xi + 1] + yi + 1];
+	private static DVector3 GenerateRandomGradient(Random random)
+	{
+		double theta = random.NextDouble() * DMath.TwoPi;
+		double phi = Math.Acos(2.0 * random.NextDouble() - 1.0);
 
-            double x1 = DMath.Lerp(
-                Grad(aaa, xf, yf, 0.0),
-                Grad(aab, xf - 1.0, yf, 0.0),
-                u
-            );
+		return new DVector3(
+			Math.Sin(phi) * Math.Cos(theta),
+			Math.Sin(phi) * Math.Sin(theta),
+			Math.Cos(phi));
+	}
 
-            double x2 = DMath.Lerp(
-                Grad(aba, xf, yf - 1.0, 0.0),
-                Grad(abb, xf - 1.0, yf - 1.0, 0.0),
-                u
-            );
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double Noise2D(double x, double y)
+	{
+		ValidateCoordinates(x, nameof(x));
+		ValidateCoordinates(y, nameof(y));
 
-            return DMath.Lerp(x1, x2, v);
-        }
+		var state = Volatile.Read(ref _state);
+		return Noise2D(state, x, y);
+	}
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static double Noise3D(double x, double y, double z)
-        {
-            int xi = (int)Math.Floor(x) & 255;
-            int yi = (int)Math.Floor(y) & 255;
-            int zi = (int)Math.Floor(z) & 255;
+	private static double Noise2D(NoiseState state, double x, double y)
+	{
+		var p = state.Permutation;
 
-            double xf = x - Math.Floor(x);
-            double yf = y - Math.Floor(y);
-            double zf = z - Math.Floor(z);
+		int xi = GetLatticeIndex(x, out double xf);
+		int yi = GetLatticeIndex(y, out double yf);
 
-            double u = Fade(xf);
-            double v = Fade(yf);
-            double w = Fade(zf);
+		double u = Fade(xf);
+		double v = Fade(yf);
 
-            int aaa = P[P[P[xi] + yi] + zi];
-            int aba = P[P[P[xi] + yi + 1] + zi];
-            int aab = P[P[P[xi + 1] + yi] + zi];
-            int abb = P[P[P[xi + 1] + yi + 1] + zi];
-            int baa = P[P[P[xi] + yi] + zi + 1];
-            int bba = P[P[P[xi] + yi + 1] + zi + 1];
-            int bab = P[P[P[xi + 1] + yi] + zi + 1];
-            int bbb = P[P[P[xi + 1] + yi + 1] + zi + 1];
+		int aa = p[p[xi] + yi];
+		int ab = p[p[xi] + yi + 1];
+		int ba = p[p[xi + 1] + yi];
+		int bb = p[p[xi + 1] + yi + 1];
 
-            double x1 = DMath.Lerp(
-                Grad(aaa, xf, yf, zf),
-                Grad(aab, xf - 1.0, yf, zf),
-                u
-            );
+		double x1 = DMath.Lerp(
+			Grad(state, aa, xf, yf, 0.0),
+			Grad(state, ba, xf - 1.0, yf, 0.0),
+			u);
 
-            double x2 = DMath.Lerp(
-                Grad(aba, xf, yf - 1.0, zf),
-                Grad(abb, xf - 1.0, yf - 1.0, zf),
-                u
-            );
+		double x2 = DMath.Lerp(
+			Grad(state, ab, xf, yf - 1.0, 0.0),
+			Grad(state, bb, xf - 1.0, yf - 1.0, 0.0),
+			u);
 
-            double x3 = DMath.Lerp(
-                Grad(baa, xf, yf, zf - 1.0),
-                Grad(bab, xf - 1.0, yf, zf - 1.0),
-                u
-            );
+		return DMath.Lerp(x1, x2, v);
+	}
 
-            double x4 = DMath.Lerp(
-                Grad(bba, xf, yf - 1.0, zf - 1.0),
-                Grad(bbb, xf - 1.0, yf - 1.0, zf - 1.0),
-                u
-            );
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public static double Noise3D(double x, double y, double z)
+	{
+		ValidateCoordinates(x, nameof(x));
+		ValidateCoordinates(y, nameof(y));
+		ValidateCoordinates(z, nameof(z));
 
-            double y1 = DMath.Lerp(x1, x2, v);
-            double y2 = DMath.Lerp(x3, x4, v);
+		var state = Volatile.Read(ref _state);
+		return Noise3D(state, x, y, z);
+	}
 
-            return DMath.Lerp(y1, y2, w);
-        }
+	private static double Noise3D(
+		NoiseState state,
+		double x,
+		double y,
+		double z)
+	{
+		var p = state.Permutation;
 
-        public static double Fbm2D(double x, double y, int octaves = 6, double lacunarity = 2.0, double gain = 0.5)
-        {
-            double value = 0.0;
-            double amplitude = 1.0;
-            double frequency = 1.0;
-            double maxValue = 0.0;
+		int xi = GetLatticeIndex(x, out double xf);
+		int yi = GetLatticeIndex(y, out double yf);
+		int zi = GetLatticeIndex(z, out double zf);
 
-            for (int i = 0; i < octaves; i++)
-            {
-                value += amplitude * Noise2D(x * frequency, y * frequency);
-                maxValue += amplitude;
-                amplitude *= gain;
-                frequency *= lacunarity;
-            }
+		double u = Fade(xf);
+		double v = Fade(yf);
+		double w = Fade(zf);
 
-            return value / maxValue;
-        }
+		int aaa = p[p[p[xi] + yi] + zi];
+		int aba = p[p[p[xi] + yi + 1] + zi];
+		int aab = p[p[p[xi + 1] + yi] + zi];
+		int abb = p[p[p[xi + 1] + yi + 1] + zi];
 
-        public static double Fbm3D(double x, double y, double z, int octaves = 6, double lacunarity = 2.0, double gain = 0.5)
-        {
-            double value = 0.0;
-            double amplitude = 1.0;
-            double frequency = 1.0;
-            double maxValue = 0.0;
+		int baa = p[p[p[xi] + yi] + zi + 1];
+		int bba = p[p[p[xi] + yi + 1] + zi + 1];
+		int bab = p[p[p[xi + 1] + yi] + zi + 1];
+		int bbb = p[p[p[xi + 1] + yi + 1] + zi + 1];
 
-            for (int i = 0; i < octaves; i++)
-            {
-                value += amplitude * Noise3D(x * frequency, y * frequency, z * frequency);
-                maxValue += amplitude;
-                amplitude *= gain;
-                frequency *= lacunarity;
-            }
+		double x1 = DMath.Lerp(
+			Grad(state, aaa, xf, yf, zf),
+			Grad(state, aab, xf - 1.0, yf, zf),
+			u);
 
-            return value / maxValue;
-        }
+		double x2 = DMath.Lerp(
+			Grad(state, aba, xf, yf - 1.0, zf),
+			Grad(state, abb, xf - 1.0, yf - 1.0, zf),
+			u);
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static double Fade(double t)
-        {
-            return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
-        }
+		double x3 = DMath.Lerp(
+			Grad(state, baa, xf, yf, zf - 1.0),
+			Grad(state, bab, xf - 1.0, yf, zf - 1.0),
+			u);
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private static double Grad(int hash, double x, double y, double z)
-        {
-            var grad = Gradients[hash & 255];
-            return grad.X * x + grad.Y * y + grad.Z * z;
-        }
+		double x4 = DMath.Lerp(
+			Grad(state, bba, xf, yf - 1.0, zf - 1.0),
+			Grad(state, bbb, xf - 1.0, yf - 1.0, zf - 1.0),
+			u);
 
-        public static double[,] GenerateNoiseMap2D(int width, int height, double scale = 1.0, DVector2 offset = default)
-        {
-            var map = new double[width, height];
-            double maxVal = double.MinValue;
-            double minVal = double.MaxValue;
+		double y1 = DMath.Lerp(x1, x2, v);
+		double y2 = DMath.Lerp(x3, x4, v);
 
-            for (int y = 0; y < height; y++)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    double nx = (x + offset.X) * scale;
-                    double ny = (y + offset.Y) * scale;
-                    map[x, y] = Noise2D(nx, ny);
+		return DMath.Lerp(y1, y2, w);
+	}
 
-                    if (map[x, y] > maxVal) maxVal = map[x, y];
-                    if (map[x, y] < minVal) minVal = map[x, y];
-                }
-            }
+	public static double Fbm2D(
+		double x,
+		double y,
+		int octaves = 6,
+		double lacunarity = 2.0,
+		double gain = 0.5)
+	{
+		ValidateCoordinates(x, nameof(x));
+		ValidateCoordinates(y, nameof(y));
+		ValidateFbmSettings(octaves, lacunarity, gain);
 
-            double range = maxVal - minVal;
-            if (range > 0.0)
-            {
-                for (int y = 0; y < height; y++)
-                    for (int x = 0; x < width; x++)
-                        map[x, y] = (map[x, y] - minVal) / range;
-            }
+		var state = Volatile.Read(ref _state);
 
-            return map;
-        }
+		return Fbm2D(state, x, y, octaves, lacunarity, gain);
+	}
 
-        public static double[,] GenerateFbmMap2D(int width, int height, double scale = 1.0, DVector2 offset = default,
-            int octaves = 6, double lacunarity = 2.0, double gain = 0.5)
-        {
-            var map = new double[width, height];
-            double maxVal = double.MinValue;
-            double minVal = double.MaxValue;
+	private static double Fbm2D(
+		NoiseState state,
+		double x,
+		double y,
+		int octaves,
+		double lacunarity,
+		double gain)
+	{
+		double value = 0.0;
+		double amplitude = 1.0;
+		double frequency = 1.0;
+		double maxValue = 0.0;
 
-            for (int y = 0; y < height; y++)
-            {
-                for (int x = 0; x < width; x++)
-                {
-                    double nx = (x + offset.X) * scale;
-                    double ny = (y + offset.Y) * scale;
-                    map[x, y] = Fbm2D(nx, ny, octaves, lacunarity, gain);
+		for (int i = 0; i < octaves; i++)
+		{
+			double sampleX = x * frequency;
+			double sampleY = y * frequency;
 
-                    if (map[x, y] > maxVal) maxVal = map[x, y];
-                    if (map[x, y] < minVal) minVal = map[x, y];
-                }
-            }
+			ValidateSampleCoordinate(sampleX, nameof(x));
+			ValidateSampleCoordinate(sampleY, nameof(y));
 
-            double range = maxVal - minVal;
-            if (range > 0.0)
-            {
-                for (int y = 0; y < height; y++)
-                    for (int x = 0; x < width; x++)
-                        map[x, y] = (map[x, y] - minVal) / range;
-            }
+			value += amplitude * Noise2D(state, sampleX, sampleY);
+			maxValue += amplitude;
 
-            return map;
-        }
-    }
+			if (!double.IsFinite(value) || !double.IsFinite(maxValue))
+				throw new ArgumentOutOfRangeException(nameof(gain));
+
+			if (i + 1 == octaves)
+				break;
+
+			amplitude *= gain;
+
+			if (!double.IsFinite(amplitude))
+				throw new ArgumentOutOfRangeException(nameof(gain));
+
+			if (amplitude == 0.0)
+				break;
+
+			frequency *= lacunarity;
+
+			if (!double.IsFinite(frequency))
+				throw new ArgumentOutOfRangeException(nameof(lacunarity));
+		}
+
+		return value / maxValue;
+	}
+
+	public static double Fbm3D(
+		double x,
+		double y,
+		double z,
+		int octaves = 6,
+		double lacunarity = 2.0,
+		double gain = 0.5)
+	{
+		ValidateCoordinates(x, nameof(x));
+		ValidateCoordinates(y, nameof(y));
+		ValidateCoordinates(z, nameof(z));
+		ValidateFbmSettings(octaves, lacunarity, gain);
+
+		var state = Volatile.Read(ref _state);
+
+		return Fbm3D(state, x, y, z, octaves, lacunarity, gain);
+	}
+
+	private static double Fbm3D(
+		NoiseState state,
+		double x,
+		double y,
+		double z,
+		int octaves,
+		double lacunarity,
+		double gain)
+	{
+		double value = 0.0;
+		double amplitude = 1.0;
+		double frequency = 1.0;
+		double maxValue = 0.0;
+
+		for (int i = 0; i < octaves; i++)
+		{
+			double sampleX = x * frequency;
+			double sampleY = y * frequency;
+			double sampleZ = z * frequency;
+
+			ValidateSampleCoordinate(sampleX, nameof(x));
+			ValidateSampleCoordinate(sampleY, nameof(y));
+			ValidateSampleCoordinate(sampleZ, nameof(z));
+
+			value += amplitude * Noise3D(state, sampleX, sampleY, sampleZ);
+			maxValue += amplitude;
+
+			if (!double.IsFinite(value) || !double.IsFinite(maxValue))
+				throw new ArgumentOutOfRangeException(nameof(gain));
+
+			if (i + 1 == octaves)
+				break;
+
+			amplitude *= gain;
+
+			if (!double.IsFinite(amplitude))
+				throw new ArgumentOutOfRangeException(nameof(gain));
+
+			if (amplitude == 0.0)
+				break;
+
+			frequency *= lacunarity;
+
+			if (!double.IsFinite(frequency))
+				throw new ArgumentOutOfRangeException(nameof(lacunarity));
+		}
+
+		return value / maxValue;
+	}
+
+	public static double[,] GenerateNoiseMap2D(
+		int width,
+		int height,
+		double scale = 1.0,
+		DVector2 offset = default)
+	{
+		ValidateMapSettings(width, height, scale, offset);
+
+		var state = Volatile.Read(ref _state);
+		var map = new double[width, height];
+
+		double minValue = double.PositiveInfinity;
+		double maxValue = double.NegativeInfinity;
+
+		for (int y = 0; y < height; y++)
+		{
+			for (int x = 0; x < width; x++)
+			{
+				double nx = (x + offset.X) * scale;
+				double ny = (y + offset.Y) * scale;
+
+				ValidateSampleCoordinate(nx, nameof(scale));
+				ValidateSampleCoordinate(ny, nameof(scale));
+
+				double sample = Noise2D(state, nx, ny);
+
+				map[x, y] = sample;
+
+				minValue = Math.Min(minValue, sample);
+				maxValue = Math.Max(maxValue, sample);
+			}
+		}
+
+		NormalizeMap(map, width, height, minValue, maxValue);
+
+		return map;
+	}
+
+	public static double[,] GenerateFbmMap2D(
+		int width,
+		int height,
+		double scale = 1.0,
+		DVector2 offset = default,
+		int octaves = 6,
+		double lacunarity = 2.0,
+		double gain = 0.5)
+	{
+		ValidateMapSettings(width, height, scale, offset);
+		ValidateFbmSettings(octaves, lacunarity, gain);
+
+		var state = Volatile.Read(ref _state);
+		var map = new double[width, height];
+
+		double minValue = double.PositiveInfinity;
+		double maxValue = double.NegativeInfinity;
+
+		for (int y = 0; y < height; y++)
+		{
+			for (int x = 0; x < width; x++)
+			{
+				double nx = (x + offset.X) * scale;
+				double ny = (y + offset.Y) * scale;
+
+				ValidateSampleCoordinate(nx, nameof(scale));
+				ValidateSampleCoordinate(ny, nameof(scale));
+
+				double sample = Fbm2D(
+					state,
+					nx,
+					ny,
+					octaves,
+					lacunarity,
+					gain);
+
+				map[x, y] = sample;
+
+				minValue = Math.Min(minValue, sample);
+				maxValue = Math.Max(maxValue, sample);
+			}
+		}
+
+		NormalizeMap(map, width, height, minValue, maxValue);
+
+		return map;
+	}
+
+	private static void NormalizeMap(
+		double[,] map,
+		int width,
+		int height,
+		double minValue,
+		double maxValue)
+	{
+		double range = maxValue - minValue;
+
+		if (range <= 0.0)
+			return;
+
+		for (int y = 0; y < height; y++)
+		{
+			for (int x = 0; x < width; x++)
+				map[x, y] = (map[x, y] - minValue) / range;
+		}
+	}
+
+	private static void ValidateMapSettings(
+		int width,
+		int height,
+		double scale,
+		in DVector2 offset)
+	{
+		if (width <= 0)
+			throw new ArgumentOutOfRangeException(nameof(width));
+
+		if (height <= 0)
+			throw new ArgumentOutOfRangeException(nameof(height));
+
+		if (!double.IsFinite(scale))
+			throw new ArgumentOutOfRangeException(nameof(scale));
+
+		if (!double.IsFinite(offset.X) || !double.IsFinite(offset.Y))
+			throw new ArgumentOutOfRangeException(nameof(offset));
+	}
+
+	private static void ValidateFbmSettings(
+		int octaves,
+		double lacunarity,
+		double gain)
+	{
+		if (octaves <= 0)
+			throw new ArgumentOutOfRangeException(nameof(octaves));
+
+		if (!double.IsFinite(lacunarity) || lacunarity <= 0.0)
+			throw new ArgumentOutOfRangeException(nameof(lacunarity));
+
+		if (!double.IsFinite(gain) || gain < 0.0)
+			throw new ArgumentOutOfRangeException(nameof(gain));
+	}
+
+	private static void ValidateCoordinates(double value, string parameterName)
+	{
+		if (!double.IsFinite(value))
+			throw new ArgumentOutOfRangeException(parameterName);
+	}
+
+	private static void ValidateSampleCoordinate(
+		double value,
+		string parameterName)
+	{
+		if (!double.IsFinite(value))
+			throw new ArgumentOutOfRangeException(
+				parameterName,
+				"Noise sample coordinates must remain finite.");
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static int GetLatticeIndex(double value, out double fraction)
+	{
+		double floor = Math.Floor(value);
+
+		fraction = value - floor;
+
+		return ((int)(floor % 256.0)) & 255;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static double Fade(double t)
+		=> t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static double Grad(
+		NoiseState state,
+		int hash,
+		double x,
+		double y,
+		double z)
+	{
+		var gradient = state.Gradients[hash & 255];
+
+		return gradient.X * x +
+			   gradient.Y * y +
+			   gradient.Z * z;
+	}
 }

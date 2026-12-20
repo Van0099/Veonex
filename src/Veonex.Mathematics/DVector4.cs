@@ -25,20 +25,39 @@ public readonly struct DVector4 : IEquatable<DVector4>
     public static DVector4 UnitZ => new(0.0, 0.0, 1.0, 0.0);
     public static DVector4 UnitW => new(0.0, 0.0, 0.0, 1.0);
 
-    public double Length => Math.Sqrt(LengthSquared);
-    public double LengthSquared => X * X + Y * Y + Z * Z + W * W;
+	public double Length => DMath.Hypot(X, Y, Z, W);
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public DVector4 Normalized()
-    {
-        var length = Length;
-        if (length <= 0.0)
-            return Zero;
+	public double LengthSquared => X * X + Y * Y + Z * Z + W * W;
 
-        return this / length;
-    }
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	public DVector4 Normalized()
+	{
+		var scale = Math.Max(
+			Math.Max(Math.Abs(X), Math.Abs(Y)),
+			Math.Max(Math.Abs(Z), Math.Abs(W)));
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+		if (scale == 0.0)
+			return Zero;
+
+		if (!double.IsFinite(scale))
+			throw new ArgumentException("Vector components must be finite.");
+
+		var x = X / scale;
+		var y = Y / scale;
+		var z = Z / scale;
+		var w = W / scale;
+
+		var length = Math.Sqrt(
+			x * x + y * y + z * z + w * w);
+
+		return new DVector4(
+			x / length,
+			y / length,
+			z / length,
+			w / length);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static double Dot(in DVector4 a, in DVector4 b)
         => a.X * b.X + a.Y * b.Y + a.Z * b.Z + a.W * b.W;
 
