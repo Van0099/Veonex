@@ -919,8 +919,47 @@ public sealed class WheatField : IDisposable
 		// their worker exits, preventing duplicate jobs for the same chunk.
 		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
 		{
-			if (!_desiredChunks.Contains(coordinate))
-				pending.Cancellation.Cancel();
+			// Once a build becomes outdated, let it finish.
+			// Its result will be committed and the chunk will be queued again.
+			if (pending.RequiresRefresh)
+				continue;
+
+			double pendingDx = _lodCenterX - pending.LodCenterX;
+			double pendingDz = _lodCenterZ - pending.LodCenterZ;
+
+			double pendingMovement = Math.Sqrt(
+				pendingDx * pendingDx +
+				pendingDz * pendingDz);
+
+			bool changed =
+				pendingMovement > 0.0 &&
+				ChunkMayCrossLodBoundary(
+					coordinate,
+					pending.LodCenterX,
+					pending.LodCenterZ,
+					_lodCenterX,
+					_lodCenterZ,
+					pendingMovement) &&
+				ChunkHasLodChanges(
+					coordinate,
+					pending.LodCenterX,
+					pending.LodCenterZ,
+					_lodCenterX,
+					_lodCenterZ);
+
+			if (changed)
+			{
+				pending.RequiresRefresh = true;
+				_chunksToRebuild.Add(coordinate);
+			}
+			else
+			{
+				// The generated geometry still has the correct LOD assignments.
+				// Advance the reference center without restarting the build.
+				pending.Revision = _lodRevision;
+				pending.LodCenterX = _lodCenterX;
+				pending.LodCenterZ = _lodCenterZ;
+			}
 		}
 
 		ProcessCompletedBuilds(targetPosition);
@@ -963,7 +1002,14 @@ public sealed class WheatField : IDisposable
 			Task<ChunkBuildResult?> task = Task.Run(
 				() => BuildDetailedChunkData(coordinate, lodCenterX, lodCenterZ, cancellation.Token));
 
-			_buildingChunks.Add(coordinate, new PendingBuild(task, cancellation, revision));
+			_buildingChunks.Add(
+				coordinate,
+				new PendingBuild(
+					task,
+					cancellation,
+					revision,
+					lodCenterX,
+					lodCenterZ));
 		}
 		catch
 		{
@@ -1018,24 +1064,41 @@ public sealed class WheatField : IDisposable
 			if (canceled || result is null)
 				continue;
 
-			if (pending.Revision != _lodRevision || !_desiredChunks.Contains(coordinate))
+			if (!_desiredChunks.Contains(coordinate))
 				continue;
 
-			CommitChunkBuild(result, targetPosition);
+			bool requiresRefresh =
+				pending.RequiresRefresh ||
+				pending.Revision != _lodRevision;
+
+			CommitChunkBuild(result, targetPosition, requiresRefresh);
 			committed++;
 			if (committed >= _settings.MaximumChunkCommitsPerFrame)
 				break;
 		}
 	}
 
-	private void CommitChunkBuild(ChunkBuildResult result, DVector3 targetPosition)
+	private void CommitChunkBuild(
+		ChunkBuildResult result,
+		DVector3 targetPosition,
+		bool requiresRefresh)
 	{
 		ChunkCoordinate coordinate = result.Coordinate;
 		if (result.PlantCount == 0)
 		{
-			RemoveLoadedChunk(coordinate);
-			_chunksToRebuild.Remove(coordinate);
-			_blockedChunks.Remove(coordinate);
+			if (requiresRefresh)
+			{
+				// Keep the previous geometry until the current build is ready.
+				_chunksToRebuild.Add(coordinate);
+				_blockedChunks.Remove(coordinate);
+			}
+			else
+			{
+				RemoveLoadedChunk(coordinate);
+				_chunksToRebuild.Remove(coordinate);
+				_blockedChunks.Remove(coordinate);
+			}
+
 			return;
 		}
 
@@ -1085,7 +1148,11 @@ public sealed class WheatField : IDisposable
 			result.GpuBytes);
 		_loadedChunks.Add(coordinate, loaded);
 		AddLoadedChunkCounters(loaded);
-		_chunksToRebuild.Remove(coordinate);
+		if (requiresRefresh)
+			_chunksToRebuild.Add(coordinate);
+		else
+			_chunksToRebuild.Remove(coordinate);
+
 		_blockedChunks.Remove(coordinate);
 	}
 
@@ -1900,13 +1967,26 @@ public sealed class WheatField : IDisposable
 	{
 		public Task<ChunkBuildResult?> Task { get; }
 		public CancellationTokenSource Cancellation { get; }
+
 		public int Revision { get; set; }
 
-		public PendingBuild(Task<ChunkBuildResult?> task, CancellationTokenSource cancellation, int revision)
+		public double LodCenterX { get; set; }
+		public double LodCenterZ { get; set; }
+
+		public bool RequiresRefresh { get; set; }
+
+		public PendingBuild(
+			Task<ChunkBuildResult?> task,
+			CancellationTokenSource cancellation,
+			int revision,
+			double lodCenterX,
+			double lodCenterZ)
 		{
 			Task = task;
 			Cancellation = cancellation;
 			Revision = revision;
+			LodCenterX = lodCenterX;
+			LodCenterZ = lodCenterZ;
 		}
 	}
 
