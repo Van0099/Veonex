@@ -96,12 +96,12 @@ try
 	Entity lightEntity = scene.Add("DirectionalLight");
 
 	Transform lightTransform = lightEntity.Add<Transform>();
-	lightTransform.Rotation = new DVector3(45.0, 30.0, 0.0);
+	lightTransform.Rotation = new DVector3(25.0, 145.0, 0.0);
 
 	Light light = lightEntity.Add<Light>();
 	light.Type = LightType.Directional;
-	light.Color = new DVector3(1.0, 1.0, 1.0);
-	light.Intensity = 1.0;
+	light.Color = new DVector3(1.0, 0.82, 0.65);
+	light.Intensity = 1.25;
 
 	physics.Gravity = new DVector3(0.0, -9.81, 0.0);
 
@@ -176,6 +176,8 @@ try
 			UnloadDistance = 224.0,
 
 			MaximumChunkBuildsPerFrame = 1,
+			MaximumConcurrentChunkBuilds = 1,
+			MaximumChunkCommitsPerFrame = 1,
 			MaximumLoadedChunkCount = 160,
 			MaximumPlantsPerChunk = 4_096,
 
