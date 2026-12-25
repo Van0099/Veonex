@@ -155,10 +155,36 @@ internal sealed unsafe class UIFontAtlas : IDisposable
 			Texture = texture;
 			ResourceSet = resourceSet;
 		}
-		catch
+		catch (Exception initializationException)
 		{
-			resourceSet?.Dispose();
-			texture.Dispose();
+			List<Exception>? cleanupFailures = null;
+
+			try
+			{
+				resourceSet?.Dispose();
+			}
+			catch (Exception exception)
+			{
+				(cleanupFailures ??= []).Add(exception);
+			}
+
+			try
+			{
+				texture.Dispose();
+			}
+			catch (Exception exception)
+			{
+				(cleanupFailures ??= []).Add(exception);
+			}
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, initializationException);
+				throw new AggregateException(
+					"Font atlas initialization failed and one or more partial resources could not be disposed.",
+					cleanupFailures);
+			}
+
 			throw;
 		}
 	}
@@ -364,8 +390,30 @@ internal sealed unsafe class UIFontAtlas : IDisposable
 			return;
 
 		_disposed = true;
+		List<Exception>? failures = null;
 
-		ResourceSet.Dispose();
-		Texture.Dispose();
+		try
+		{
+			ResourceSet.Dispose();
+		}
+		catch (Exception exception)
+		{
+			(failures ??= []).Add(exception);
+		}
+
+		try
+		{
+			Texture.Dispose();
+		}
+		catch (Exception exception)
+		{
+			(failures ??= []).Add(exception);
+		}
+
+		if (failures is { Count: 1 })
+			throw failures[0];
+
+		if (failures is { Count: > 1 })
+			throw new AggregateException("Font atlas resources failed to dispose.", failures);
 	}
 }

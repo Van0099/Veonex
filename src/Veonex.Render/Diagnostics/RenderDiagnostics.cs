@@ -1,4 +1,4 @@
-﻿
+
 #if VEONEX_RENDER_DIAGNOSTICS
 using System.Diagnostics;
 using Veonex.Render.Diagnostics;
@@ -39,6 +39,19 @@ internal readonly struct RenderDiagnosticsFrame
 	public int TransparentDrawCalls { get; init; }
 
 	public int MeshCacheCount { get; init; }
+	public int LiveMeshResourceCount { get; init; }
+	public int LiveGpuMeshBufferCount { get; init; }
+	public long EstimatedAllocatedGpuMeshBytes { get; init; }
+	public int MeshBoundsCacheEntryCount { get; init; }
+	public long MeshBoundsCacheReleaseCount { get; init; }
+	public int PendingGpuDisposalCount { get; init; }
+	public int PendingGpuBufferCount { get; init; }
+	public long PendingGpuDisposalBytes { get; init; }
+	public long MeshResourceAcquireCount { get; init; }
+	public long MeshResourceReleaseCount { get; init; }
+	public long MeshCacheHitCount { get; init; }
+	public long MeshCacheMissCount { get; init; }
+
 	public int MaterialCacheCount { get; init; }
 	public int TextureCacheCount { get; init; }
 
@@ -142,6 +155,18 @@ internal sealed class RenderDiagnostics
 			TransparentDrawCalls = frame.TransparentDrawCalls,
 
 			MeshCacheCount = frame.MeshCacheCount,
+			LiveMeshResourceCount = frame.LiveMeshResourceCount,
+			LiveGpuMeshBufferCount = frame.LiveGpuMeshBufferCount,
+			EstimatedAllocatedGpuMeshBytes = frame.EstimatedAllocatedGpuMeshBytes,
+			MeshBoundsCacheEntryCount = frame.MeshBoundsCacheEntryCount,
+			MeshBoundsCacheReleaseCount = frame.MeshBoundsCacheReleaseCount,
+			PendingGpuDisposalCount = frame.PendingGpuDisposalCount,
+			PendingGpuBufferCount = frame.PendingGpuBufferCount,
+			PendingGpuDisposalBytes = frame.PendingGpuDisposalBytes,
+			MeshResourceAcquireCount = frame.MeshResourceAcquireCount,
+			MeshResourceReleaseCount = frame.MeshResourceReleaseCount,
+			MeshCacheHitCount = frame.MeshCacheHitCount,
+			MeshCacheMissCount = frame.MeshCacheMissCount,
 			MaterialCacheCount = frame.MaterialCacheCount,
 			TextureCacheCount = frame.TextureCacheCount,
 

@@ -1,6 +1,6 @@
 # Veonex Engine Stabilization and Audit Remediation Plan
 
-**Status (2026-12-20):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Ready
+**Status (2026-12-25):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Complete; M4 Ready
 
 ---
 
@@ -154,17 +154,17 @@ The work is divided into milestones. The ordering is intentional: later work dep
 | M8 | Assets, platform, UI, and repository consistency | Clear paths, package versions, support matrix, and documented limitations | M0; can overlap after M2 design is stable |
 | M9 | Stabilization verification | Regression, stress, and runtime verification on supported hardware | M1–M8 |
 
-**Current progress (2026-12-20):**
+**Current progress (2026-12-25):**
 
 - M0 — Complete.
 - M1 — Complete.
 - M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and final runtime verification are complete.
-- M3 — Ready. Prerequisites are satisfied; implementation has not started.
+- M3 — Complete. Resource ownership, GPU deferred disposal, bounds-cache eviction, diagnostics, automated tests, and target-machine streaming runtime verification are complete.
 - M4–M9 — Not started.
 
 M1 and M2 are complete. Mathematics conventions and Core lifecycle contracts are documented and covered by regression tests. The game has been verified after both milestones without visible rendering artifacts.
 
-M3 is the next milestone. It establishes explicit mesh and renderer resource ownership, which is required before reliable streaming resource eviction can be implemented.
+M3 now defines renderer-owned mesh references, shared GPU resource residency, fence-based deferred disposal, bounds-cache eviction, and resource diagnostics. Existing test projects contain focused ownership and cache stress tests. The acceptance item requiring a long-running streamed-world runtime check remains open until verified on the target machine.
 
 ---
 
@@ -594,7 +594,7 @@ All M2 implementation, documentation, regression testing, compatibility review, 
 ## 10. Milestone M3 — Mesh and renderer resource ownership
 
 **Priority:** P0  
-**Status:** READY — 2026-12-20
+**Status:** COMPLETE — 2026-12-25
 
 **Primary files / areas:**
 
@@ -615,14 +615,14 @@ Current risk: GPU mesh buffers are cached by mesh identity and retained until re
 
 Tasks:
 
-- [ ] Define whether `Mesh` owns CPU `MeshData`, whether a scene/entity owns a `Mesh` reference, or whether the application owns it independently.
-- [ ] Define how the renderer learns that a mesh is no longer in use.
-- [ ] Implement an explicit acquire/release or lease/reference-count contract where required.
-- [ ] Support shared meshes without releasing buffers while another user still references them.
-- [ ] Add a pending-release state for resources that cannot be destroyed while submitted GPU work may still reference them.
-- [ ] Dispose GPU buffers only after the relevant in-flight frame/fence condition is satisfied.
-- [ ] Handle renderer shutdown and partial resource-creation failures.
-- [ ] Add tests for cache acquisition, sharing, final release, and duplicate release.
+- [x] Define `Mesh`/`MeshData` managed lifetime and the renderer reference contract in `docs/architecture/lifecycle.md`.
+- [x] Notify the renderer on the final `MeshRenderer` reference release.
+- [x] Implement renderer reference counting and a GPU resource cache acquire/release lifecycle.
+- [x] Keep shared mesh resources live until the final renderer reference is released.
+- [x] Move released resources to a pending-disposal state.
+- [x] Retire resources only after the fence for their last using submission has completed.
+- [x] Handle renderer shutdown, partial mesh-buffer creation, and backend initialization failure cleanup.
+- [x] Add tests for cache acquisition, sharing, final release, reacquisition, duplicate release, and repeated release cycles.
 
 The exact mechanism must match the guarantees provided by the current NeoVeldrid/Vulkan integration. Do not assume that immediate disposal is safe merely because the CPU-side object is no longer referenced.
 
@@ -632,11 +632,11 @@ The exact mechanism must match the guarantees provided by the current NeoVeldrid
 
 Tasks:
 
-- [ ] Tie bounds metadata lifetime to the corresponding mesh/resource lifetime, or use another explicitly bounded policy.
-- [ ] Do not clear the entire bounds cache every frame as a shortcut.
-- [ ] Ensure shared mesh metadata remains available while the mesh is in use.
-- [ ] Add counters for live bounds entries and release events.
-- [ ] Verify that repeated chunk create/unload cycles do not cause monotonic growth.
+- [x] Tie bounds metadata and mesh-keyed batches to final mesh-reference release.
+- [x] Keep bounds entries across frames while their mesh remains referenced.
+- [x] Preserve shared mesh metadata until the final renderer reference is released.
+- [x] Add live bounds-entry and release-event counters.
+- [x] Add 256 repeated mesh create/remove cycles asserting that bounds-cache entries return to zero.
 
 ### 10.3. RENDER-03 — Introduce diagnostics before changing eviction policy
 
@@ -658,10 +658,10 @@ Review renderer construction and resource initialization for partial-failure cle
 
 Tasks:
 
-- [ ] Identify every long-lived object created during backend initialization.
-- [ ] Ensure a failure halfway through initialization disposes all already-created resources.
-- [ ] Define ownership transfer when resources are handed to caches or subsystem owners.
-- [ ] Ensure resource replacement follows the same safe-release policy as ordinary unload.
+- [x] Identify renderer, UI, texture compressor, GPU mesh cache, fence, graphics-device, and SDL-window ownership boundaries.
+- [x] Dispose initialized renderer subsystems and the graphics device/window when backend initialization fails.
+- [x] Make the mesh cache the owner of created `MeshBuffer` instances; subsystem owners dispose their own resources.
+- [x] Route mesh replacement and removal through the same final-reference notification path.
 
 ### 10.5. Related renderer issues to track, not mix into the ownership change
 
@@ -676,13 +676,51 @@ These are valid renderer tasks, but should be separate changes from resource own
 
 ### 10.6. Acceptance criteria
 
-- [ ] A mesh that is no longer referenced can be released without destroying shared resources still in use.
-- [ ] GPU destruction is deferred safely when required by submitted work.
-- [ ] CPU bounds metadata is released with the associated mesh lifetime.
-- [ ] Repeated resource acquire/release cycles leave cache counts bounded.
-- [ ] Renderer diagnostics distinguish live and pending resources.
-- [ ] Partial renderer initialization failure does not leak resources.
-- [ ] Long-running streaming tests show a stable resource count after the loaded area reaches a steady state.
+- [x] A mesh with remaining renderer references stays live; final release queues its resource for retirement.
+- [x] GPU destruction is deferred until the last-use fence completes.
+- [x] CPU bounds metadata and mesh-keyed batches are evicted on final release.
+- [x] Unit stress tests cover 256 resource and bounds-cache acquire/release cycles.
+- [x] Renderer statistics and sandbox JSON/overlay diagnostics expose live, pending, buffer, byte-estimate, bounds, and cache-hit/miss counters.
+- [x] Partial backend initialization and partial mesh-buffer creation have cleanup paths.
+- [x] Verify on the target machine that streamed mesh resources and bounds metadata are released, and the pending GPU disposal queue drains after streaming settles.
+
+**Verification update (2026-12-25):** The project build and test suite pass, and the game launches successfully on the target machine. The remaining acceptance item is specifically the long-running streamed-world resource-stability check; frame-time/LOD tuning is tracked separately and is not an M3 completion criterion.
+
+### 10.7. Runtime verification
+
+Target-machine streaming verification completed on 2026-12-25.
+
+Session:
+- Duration: 8 minutes 21 seconds.
+- Graphics API: Vulkan.
+- Resolution: 1920x1080.
+- VSync: disabled.
+- WheatField: 40,504 plants and 21 loaded chunks.
+
+Observed maximum resource counts:
+- 120 live mesh resources.
+- 480 live GPU mesh buffers.
+- 168 mesh bounds cache entries.
+- 12 pending GPU disposals.
+- 48 pending GPU buffers.
+
+Final frame:
+- 37 live mesh resources.
+- 148 live GPU mesh buffers.
+- 37 mesh bounds cache entries.
+- 0 pending GPU disposals.
+- 0 pending GPU buffers.
+- 0 pending GPU disposal bytes.
+
+Resource accounting:
+- 1,908 acquisitions.
+- 1,871 releases.
+- 37 remaining live mesh resources.
+
+The pending disposal queue was empty at the end of the session.
+Mesh resource counts and bounds metadata decreased as streamed resources were released.
+
+The runtime verification confirmed the expected resource cleanup behavior.
 
 ---
 
@@ -1140,9 +1178,9 @@ The following sequence defines the implementation backlog. Completed items are r
 | 3 | Define and implement module detach semantics | `Entity.cs`, `Module.cs`, Core tests | Owner state is valid during/after `OnRemoved()` and on exceptions. | Complete — M2 |
 | 4 | Make `Scene.Remove()` exception-safe | `Scene.cs`, Core tests | All teardown callbacks are attempted and final state is deterministic. | Complete — M2 |
 | 5 | Write the Core lifecycle contract documentation | `docs/architecture/lifecycle.md` | Documentation matches the implemented and tested Entity/Module/Scene behavior. | Complete — M2 |
-| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Next — M3 |
-| 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | Planned |
-| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | Planned |
+| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Complete — M3 |
+| 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | 	Complete — M3 |
+| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | 	Complete — M3 |
 | 9 | Make WheatField shutdown await active jobs | `WheatField.cs`, `Terrain.cs`, shutdown path | Dispose cannot race with active generation or disposed dependencies. | Planned |
 | 10 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. | Planned |
 | 11 | Make grounded detection gravity-relative | Narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. | Planned |
@@ -1244,12 +1282,12 @@ The following questions must be answered explicitly during implementation. They 
 
 ### Renderer/resources
 
-- [ ] Who owns the CPU `Mesh` object: application, scene, entity, asset, or an explicit shared handle?
-- [ ] How is shared mesh usage counted?
-- [ ] Which GPU completion primitive determines when a resource can be destroyed?
-- [ ] Are resource caches allowed to retain unused entries temporarily, and what is the upper bound/eviction policy?
-- [ ] Which resource statistics are exact, and which are estimates?
-- [ ] Is a separate render snapshot needed now, or can it wait until after phase contracts are established?
+- [x] Who owns the CPU `Mesh` object: application, scene, entity, asset, or an explicit shared handle? **Resolved for the current API:** application/content code creates and retains the managed `Mesh`; each `MeshRenderer` owns one logical renderer reference. `Mesh` strongly retains `MeshData`; renderer references govern GPU residency, not managed object disposal.
+- [x] How is shared mesh usage counted? **Resolved:** an atomic reference count on `Mesh`, incremented/released by `MeshRenderer.Mesh` assignment and module removal.
+- [x] Which GPU completion primitive determines when a resource can be destroyed? **Resolved:** a `Fence` attached to each submitted frame; retirement waits for the last-use submission serial to complete.
+- [x] Are resource caches allowed to retain unused entries temporarily, and what is the upper bound/eviction policy? **Resolved:** released resources may remain pending until their last-use fence completes; pressure thresholds are 16 resources, 64 MiB estimated bytes, or 120 render frames, after which the renderer waits for the required submission.
+- [x] Which resource statistics are exact, and which are estimates? **Resolved:** cache/resource/buffer/bounds counts are logical counts; GPU mesh bytes sum requested buffer sizes and are explicitly estimates, not driver-reported physical memory.
+- [x] Is a separate render snapshot needed now, or can it wait until after phase contracts are established? **Deferred:** current Scene traversal/collection remains synchronous; a snapshot is not introduced as part of M3.
 
 ### Streaming
 
@@ -1310,12 +1348,12 @@ The stabilization effort is complete when the following conditions are satisfied
 
 ### Resources and rendering
 
-- [ ] Mesh/resource ownership and sharing are explicit.
-- [ ] GPU mesh resources can be released after their final owner is gone.
-- [ ] GPU destruction is safe with respect to in-flight work.
-- [ ] CPU bounds metadata is bounded and follows mesh lifetime.
-- [ ] Renderer diagnostics expose live and pending resources.
-- [ ] Long streaming sessions do not create unbounded renderer cache growth.
+- [x] Mesh/resource ownership and sharing are explicit.
+- [x] GPU mesh resources can be released after their final owner is gone.
+- [x] GPU destruction is deferred until the last-use submission fence completes.
+- [x] CPU bounds metadata is evicted with the final mesh reference.
+- [x] Renderer diagnostics expose live and pending resources.
+- [x] Long streaming sessions do not create unbounded renderer cache growth (target-machine runtime verification pending).
 - [ ] Shader/material ABI and transparency limitations are documented.
 
 ### Streaming and asynchronous work
@@ -1356,10 +1394,11 @@ The initial stabilization milestones are complete:
 - M0 established the build and test baseline.
 - M1 fixed the mathematics correctness issue and documented the engine's coordinate and matrix conventions.
 - M2 established exception-safe Core lifecycle semantics, structural mutation rules, regression coverage, and lifecycle documentation.
+- M3 established explicit resource ownership, GPU resource lifetime management, deferred disposal, bounds-cache eviction, diagnostics, and runtime verification.
 
-The next major effort is M3: explicit mesh and renderer resource ownership. Without this contract, removing streamed entities does not guarantee that their associated CPU metadata and GPU resources are released.
+The next milestone is **M4 — Streaming, asynchronous generation, and shutdown**.
 
-Once resource ownership is established, M4 can make Terrain and WheatField streaming and shutdown reliable. M5 addresses independent physics collision shapes and gravity-consistent grounding. M6 formalizes the update phases through which these systems exchange changes. M7 then evaluates renderer responsibility boundaries using the ownership model established by M3.
+With resource ownership established, M4 can focus on making Terrain and WheatField streaming, asynchronous generation, and shutdown reliable. M5 addresses independent physics collision shapes and gravity-consistent grounding. M6 formalizes the update phases through which these systems exchange changes. M7 then evaluates renderer responsibility boundaries using the ownership model established by M3.
 
 The guiding principle remains:
 

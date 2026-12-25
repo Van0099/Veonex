@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
@@ -19,6 +19,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Veonex.Core\Veonex.Core.csproj" />
+    <ProjectReference Include="..\..\src\Veonex.Render\Veonex.Render.csproj" />
   </ItemGroup>
 
   <ItemGroup>

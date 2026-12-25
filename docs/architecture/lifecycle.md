@@ -387,11 +387,39 @@ For example, `MeshRenderer` stores references to `Mesh` and `Material`. Removing
 
 Mesh and GPU resource lifetime is a separate resource-ownership concern addressed by the renderer/resource ownership workstream.
 
-## 11. UI lifecycle comparison
+## 11. Mesh and renderer resource ownership
+
+`MeshRenderer` owns one logical reference to the `Mesh` assigned to its `Mesh` property. This reference is independent of ordinary managed references held by application code.
+
+- Assigning a different mesh acquires the new mesh before releasing the previous mesh.
+- Assigning the same mesh again is a no-op.
+- Assigning `null`, removing `MeshRenderer`, or removing its Entity releases the renderer's reference.
+- Multiple renderers may reference the same mesh. The mesh's final-release notification is raised only when the last renderer reference is released.
+- A `Mesh` strongly references its `MeshData`. `MeshData` retains the arrays supplied to its constructor; it does not copy them or implement explicit disposal. The application may also retain the `Mesh` independently of any renderer.
+
+The renderer owns the GPU `MeshBuffer` independently from the managed `MeshData`:
+
+1. The GPU mesh cache creates one resource for a mesh on first use and shares it across renderers.
+2. The final renderer release moves the GPU resource from the live cache to a pending-disposal cache. A later acquire can restore the same resource before it is destroyed.
+3. Every submitted frame that used a mesh is associated with a monotonically increasing submission serial and a GPU fence.
+4. A pending resource is disposed only after the fence for its last using submission has completed. Pending-resource pressure (16 resources, 64 MiB estimated bytes, or 120 frames) may cause the renderer to wait for the required fence to reclaim resources.
+5. Renderer shutdown waits for GPU idle before disposing the remaining mesh resources and frame fences.
+
+The renderer keeps at most three frame submissions in flight. Fence completion, rather than `SwapBuffers()`, is the condition used for mesh-buffer destruction.
+
+`SceneCollector` subscribes to the mesh's final-release notification while it has bounds metadata for that mesh. It removes the bounds entry and mesh-keyed opaque, transparent, and shadow batches when the final reference is released. Release callbacks only enqueue work; cache mutation happens on the renderer thread, including frames where the window's render target is temporarily unavailable.
+
+GPU byte diagnostics sum the requested sizes of mesh vertex/index buffers. They are estimates of buffer allocation size, not measurements of physical GPU memory committed by the driver. Pending-disposal metrics report resources whose last using submission has not yet completed. Resource, buffer, and bounds-entry counters are logical cache counts.
+
+The current cache is keyed by mesh identity. `MeshData` exposes its backing arrays, and mutating those arrays after renderer residency does not invalidate or rebuild the cached GPU buffers or bounds. Treat mesh geometry as immutable while it is in use; versioned geometry updates are a separate unresolved API decision.
+
+This contract covers mesh buffers and mesh bounds metadata. It does not establish ownership or eviction policy for material, texture, shader, or descriptor caches.
+
+## 12. UI lifecycle comparison
 
 `Veonex.UI.Element` and `Veonex.UI.UIModule` use a related owner/module pattern, but they do not implement the same lifecycle contract as Core. The differences below describe the currently inspected UI code and should not be mistaken for Core guarantees.
 
-### 11.1. UI module attachment and removal
+### 12.1. UI module attachment and removal
 
 `Element.Add(module)` performs the following operations:
 
@@ -405,7 +433,7 @@ If `OnAdded()` throws, the module is removed from the dictionary, `module.Elemen
 
 `Element.Remove<T>()` removes the module from the dictionary before invoking `OnRemoved()`. The `Element` reference remains available during the callback and is set to `null` in `finally`, including when the callback throws.
 
-### 11.2. UI module reuse
+### 12.2. UI module reuse
 
 Unlike Core `Module`, `UIModule` has no explicit `Unattached/Attached/Removing/Removed` state and no terminal `ThrowIfRemoved()` guard.
 
@@ -413,7 +441,7 @@ After a successful removal, the module's `Element` property is set to `null`, so
 
 The `Element` property is declared non-nullable in the source but is assigned `null!` when detached. UI module implementations must therefore treat it as unavailable outside an attachment callback/lifetime.
 
-### 11.3. UI structural mutation and updates
+### 12.3. UI structural mutation and updates
 
 The UI code does not have the Scene lifecycle guard used by Core. UI lifecycle callbacks can perform nested Element/module mutations.
 
@@ -423,13 +451,13 @@ As a result, additions made after a snapshot are not processed by that snapshot,
 
 The supplied UI implementation does not establish a general thread-safety or reentrant-update guarantee.
 
-### 11.4. Element hierarchy
+### 12.4. Element hierarchy
 
 An Element can have at most one parent. `AddChild()` rejects self-parenting, an already-parented child, and hierarchy cycles. `RemoveChild()` and `ClearChildren()` clear the affected children's `Parent` references. A detached child can subsequently be attached elsewhere.
 
 Element hierarchy mutation is separate from Core Scene/Entity ownership. Removing a child from its parent is not equivalent to permanently removing an Entity from a Scene.
 
-## 12. Current limitations
+## 13. Current limitations
 
 The inspected Core lifecycle implementation does not provide:
 
@@ -438,7 +466,7 @@ The inspected Core lifecycle implementation does not provide:
 - deferred structural mutation;
 - automatic `OnRemoved()` cleanup after a failed `OnAdded()`;
 - general thread-safe Scene mutation;
-- automatic disposal of resources referenced by modules;
+- automatic disposal of arbitrary resources referenced by modules; `MeshRenderer` has the specific mesh-reference contract documented in section 11;
 - a parent/child Entity hierarchy.
 
 The inspected UI lifecycle does not provide:
@@ -449,7 +477,7 @@ The inspected UI lifecycle does not provide:
 
 These statements describe current implementation limits, not commitments about future functionality.
 
-## 13. Summary
+## 14. Summary
 
 The Core lifecycle is based on three rules:
 

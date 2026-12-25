@@ -1,4 +1,5 @@
-﻿using System.Numerics;
+using System.Collections.Concurrent;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using Veonex.Core;
 using Veonex.Mathematics;
@@ -250,7 +251,9 @@ internal sealed class SceneCollector
 	private readonly Dictionary<BatchKey, SceneTransparentBatch> _transparentBatches = [];
 	private readonly List<SceneTransparentBatch> _sortedTransparentBatches = [];
 	private readonly Dictionary<Guid, SceneShadowDrawBatch> _shadowBatches = [];
-	private readonly Dictionary<Guid, MeshBounds> _meshBoundsCache = [];
+	private readonly Dictionary<Guid, MeshBoundsEntry> _meshBoundsCache = [];
+	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
+	private long _meshBoundsReleaseCount;
 
 	public IEnumerable<SceneDrawBatch> OpaqueBatches => _opaqueBatches.Values;
 	public IReadOnlyList<SceneTransparentBatch> SortedTransparentBatches => _sortedTransparentBatches;
@@ -260,6 +263,9 @@ internal sealed class SceneCollector
 	public int OpaqueInstanceCount { get; private set; }
 	public int TransparentInstanceCount { get; private set; }
 	public int OpaqueBatchCount { get; private set; }
+
+	internal int MeshBoundsCacheEntryCount => _meshBoundsCache.Count;
+	internal long MeshBoundsCacheReleaseCount => _meshBoundsReleaseCount;
 
 	public SceneCollector(Func<string?, bool> textureHasAlpha)
 	{
@@ -316,6 +322,7 @@ internal sealed class SceneCollector
 		Vector3 cameraForward,
 		Matrix4x4 viewProjection)
 	{
+		ProcessPendingMeshReleases();
 		ResetVisibleBatches();
 
 		Span<FrustumPlane> frustumPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
@@ -393,6 +400,7 @@ internal sealed class SceneCollector
 		double cameraZ,
 		Matrix4x4 shadowViewProjection)
 	{
+		ProcessPendingMeshReleases();
 		ResetShadowCasters();
 
 		Span<FrustumPlane> shadowPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
@@ -443,11 +451,15 @@ internal sealed class SceneCollector
 
 	public void Clear()
 	{
+		foreach (MeshBoundsEntry entry in _meshBoundsCache.Values)
+			entry.Mesh.LastReferenceReleased -= OnMeshLastReferenceReleased;
+
 		_opaqueBatches.Clear();
 		_transparentBatches.Clear();
 		_sortedTransparentBatches.Clear();
 		_shadowBatches.Clear();
 		_meshBoundsCache.Clear();
+		_releasedMeshes.Clear();
 
 		VisibleInstanceCount = 0;
 		OpaqueInstanceCount = 0;
@@ -545,42 +557,91 @@ internal sealed class SceneCollector
 
 	private MeshBounds GetOrCreateMeshBounds(Mesh mesh)
 	{
-		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBounds existing))
-			return existing;
+		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBoundsEntry? existing))
+			return existing.Bounds;
 
 		MeshData data = mesh.Data;
+		MeshBounds bounds;
+
 		if (data.VertexCount == 0)
 		{
-			MeshBounds empty = new(Vector3.Zero, 0f);
-			_meshBoundsCache.Add(mesh.Id, empty);
-			return empty;
+			bounds = new MeshBounds(Vector3.Zero, 0f);
 		}
-
-		Vector3 firstPosition = ToVector3(data.Positions[0]);
-		Vector3 min = firstPosition;
-		Vector3 max = firstPosition;
-
-		for (int i = 1; i < data.VertexCount; i++)
+		else
 		{
-			Vector3 position = ToVector3(data.Positions[i]);
-			min = Vector3.Min(min, position);
-			max = Vector3.Max(max, position);
+			Vector3 firstPosition = ToVector3(data.Positions[0]);
+			Vector3 min = firstPosition;
+			Vector3 max = firstPosition;
+
+			for (int i = 1; i < data.VertexCount; i++)
+			{
+				Vector3 position = ToVector3(data.Positions[i]);
+				min = Vector3.Min(min, position);
+				max = Vector3.Max(max, position);
+			}
+
+			Vector3 center = (min + max) * 0.5f;
+			float radiusSquared = 0f;
+
+			for (int i = 0; i < data.VertexCount; i++)
+			{
+				Vector3 position = ToVector3(data.Positions[i]);
+				radiusSquared = MathF.Max(
+					radiusSquared,
+					Vector3.DistanceSquared(center, position));
+			}
+
+			bounds = new MeshBounds(center, MathF.Sqrt(radiusSquared));
 		}
 
-		Vector3 center = (min + max) * 0.5f;
-		float radiusSquared = 0f;
+		mesh.LastReferenceReleased += OnMeshLastReferenceReleased;
+		_meshBoundsCache.Add(mesh.Id, new MeshBoundsEntry(mesh, bounds));
 
-		for (int i = 0; i < data.VertexCount; i++)
-		{
-			Vector3 position = ToVector3(data.Positions[i]);
-			radiusSquared = MathF.Max(
-				radiusSquared,
-				Vector3.DistanceSquared(center, position));
-		}
+		// Cover a final release that races the subscription above.
+		if (mesh.ReferenceCount == 0)
+			_releasedMeshes.Enqueue(mesh);
 
-		MeshBounds bounds = new(center, MathF.Sqrt(radiusSquared));
-		_meshBoundsCache.Add(mesh.Id, bounds);
 		return bounds;
+	}
+
+	internal void ReleaseMesh(Guid meshId)
+	{
+		if (_meshBoundsCache.Remove(meshId, out MeshBoundsEntry? entry))
+		{
+			entry.Mesh.LastReferenceReleased -= OnMeshLastReferenceReleased;
+			_meshBoundsReleaseCount++;
+		}
+
+		foreach (BatchKey key in _opaqueBatches.Keys
+			.Where(key => key.MeshId == meshId)
+			.ToArray())
+		{
+			_opaqueBatches.Remove(key);
+		}
+
+		foreach (BatchKey key in _transparentBatches.Keys
+			.Where(key => key.MeshId == meshId)
+			.ToArray())
+		{
+			_transparentBatches.Remove(key);
+		}
+
+		_sortedTransparentBatches.RemoveAll(batch => batch.Mesh.Id == meshId);
+		_shadowBatches.Remove(meshId);
+	}
+
+	private void OnMeshLastReferenceReleased(Mesh mesh) =>
+		_releasedMeshes.Enqueue(mesh);
+
+	internal void ProcessPendingMeshReleases()
+	{
+		while (_releasedMeshes.TryDequeue(out Mesh? mesh))
+		{
+			if (mesh is null || mesh.ReferenceCount != 0)
+				continue;
+
+			ReleaseMesh(mesh.Id);
+		}
 	}
 
 	private static Vector3 ToVector3(DVector3 value) =>
@@ -732,6 +793,18 @@ internal sealed class SceneCollector
 	}
 
 	private readonly record struct BatchKey(Guid MeshId, Guid MaterialId);
+
+	private sealed class MeshBoundsEntry
+	{
+		public Mesh Mesh { get; }
+		public MeshBounds Bounds { get; }
+
+		public MeshBoundsEntry(Mesh mesh, MeshBounds bounds)
+		{
+			Mesh = mesh;
+			Bounds = bounds;
+		}
+	}
 
 	private readonly struct MeshBounds
 	{

@@ -134,9 +134,20 @@ internal static class TextureProcessor
 
             return texture;
         }
-        catch
+        catch (Exception uploadException)
         {
-            texture.Dispose();
+            try
+            {
+                texture.Dispose();
+            }
+            catch (Exception disposalException)
+            {
+                throw new AggregateException(
+                    $"Texture upload failed for '{sourceName}', and the partially created texture could not be disposed.",
+                    uploadException,
+                    disposalException);
+            }
+
             throw;
         }
     }

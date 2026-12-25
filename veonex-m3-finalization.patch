@@ -1,0 +1,63 @@
+--- a/src/Veonex.Render/Scene/SceneCollector.cs
++++ b/src/Veonex.Render/Scene/SceneCollector.cs
+@@ -635,10 +635,12 @@
+ 
+ 	internal void ProcessPendingMeshReleases()
+ 	{
+-		while (_releasedMeshes.TryDequeue(out Mesh mesh))
+-		{
+-			if (mesh.ReferenceCount == 0)
+-				ReleaseMesh(mesh.Id);
++		while (_releasedMeshes.TryDequeue(out Mesh? mesh))
++		{
++			if (mesh is null || mesh.ReferenceCount != 0)
++				continue;
++
++			ReleaseMesh(mesh.Id);
+ 		}
+ 	}
+ 
+--- a/src/Veonex.Render/Resources/MeshResourceCache.cs
++++ b/src/Veonex.Render/Resources/MeshResourceCache.cs
+@@ -180,9 +180,9 @@
+ 	{
+ 		ObjectDisposedException.ThrowIf(_disposed, this);
+ 
+-		while (_releasedMeshes.TryDequeue(out Mesh mesh))
+-		{
+-			if (mesh.ReferenceCount != 0)
++		while (_releasedMeshes.TryDequeue(out Mesh? mesh))
++		{
++			if (mesh is null || mesh.ReferenceCount != 0)
+ 				continue;
+ 
+ 			if (!_liveResources.Remove(mesh.Id, out Entry? entry))
+--- a/docs/plans/engine-stabilization-plan.md
++++ b/docs/plans/engine-stabilization-plan.md
+@@ -159,7 +159,7 @@
+ - M0 — Complete.
+ - M1 — Complete.
+ - M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and final runtime verification are complete.
+-- M3 — Implemented; build, runtime, and end-to-end streaming verification are pending.
++- M3 — Implementation, build, tests, and runtime smoke test verified; long-running streamed-world resource-stability verification remains pending.
+ - M4–M9 — Not started.
+ 
+ M1 and M2 are complete. Mathematics conventions and Core lifecycle contracts are documented and covered by regression tests. The game has been verified after both milestones without visible rendering artifacts.
+@@ -594,7 +594,7 @@
+ ## 10. Milestone M3 — Mesh and renderer resource ownership
+ 
+ **Priority:** P0  
+-**Status:** IMPLEMENTED — 2026-12-25 (build/runtime verification pending)
++**Status:** IMPLEMENTED — 2026-12-25 (build, tests, and runtime smoke test verified; long-running streaming verification pending)
+ 
+ **Primary files / areas:**
+ 
+@@ -683,6 +683,8 @@
+ - [x] Renderer statistics and sandbox JSON/overlay diagnostics expose live, pending, buffer, byte-estimate, bounds, and cache-hit/miss counters.
+ - [x] Partial backend initialization and partial mesh-buffer creation have cleanup paths.
+ - [ ] Verify on the target machine that a long-running streamed world reaches a stable resource count after the loaded area reaches a steady state.
++
++**Verification update (2026-12-25):** The project build and test suite pass, and the game launches successfully on the target machine. The remaining acceptance item is specifically the long-running streamed-world resource-stability check; frame-time/LOD tuning is tracked separately and is not an M3 completion criterion.
+ 
+ ---
+ 

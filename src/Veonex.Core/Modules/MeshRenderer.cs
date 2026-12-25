@@ -16,7 +16,15 @@ public sealed class MeshRenderer : Module
         set
         {
             ThrowIfRemoved();
+
+            if (ReferenceEquals(_mesh, value))
+                return;
+
+            value?.AcquireReference();
+
+            Mesh? previous = _mesh;
             _mesh = value;
+            previous?.ReleaseReference();
         }
     }
 
@@ -55,5 +63,13 @@ public sealed class MeshRenderer : Module
             throw new InvalidOperationException(
                 "MeshRenderer requires Transform module.");
         }
+    }
+
+    public override void OnRemoved()
+    {
+        Mesh? mesh = _mesh;
+        _mesh = null;
+        _material = null;
+        mesh?.ReleaseReference();
     }
 }

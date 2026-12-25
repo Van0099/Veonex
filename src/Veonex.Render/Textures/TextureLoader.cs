@@ -1,4 +1,4 @@
-using NeoVeldrid;
+﻿using NeoVeldrid;
 using Veonex.Assets;
 using Veonex.Render.TextureCompression;
 
@@ -32,9 +32,27 @@ public static class TextureLoader
             out hasAlpha,
             out _);
 
-        graphicsDevice.WaitForIdle();
+        try
+        {
+            graphicsDevice.WaitForIdle();
+            return texture;
+        }
+        catch (Exception waitException)
+        {
+            try
+            {
+                texture.Dispose();
+            }
+            catch (Exception disposalException)
+            {
+                throw new AggregateException(
+                    $"Waiting for texture upload completion failed for '{path}', and the texture could not be disposed.",
+                    waitException,
+                    disposalException);
+            }
 
-        return texture;
+            throw;
+        }
     }
 
     public static Texture Load(

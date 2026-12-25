@@ -175,9 +175,9 @@ try
 			LoadDistance = 192.0,
 			UnloadDistance = 224.0,
 
-			MaximumChunkBuildsPerFrame = 1,
+			MaximumChunkBuildsPerFrame = 2,
 			MaximumConcurrentChunkBuilds = 1,
-			MaximumChunkCommitsPerFrame = 1,
+			MaximumChunkCommitsPerFrame = 2,
 			MaximumLoadedChunkCount = 160,
 			MaximumPlantsPerChunk = 4_096,
 

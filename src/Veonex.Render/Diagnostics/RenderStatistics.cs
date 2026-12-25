@@ -45,6 +45,20 @@ public struct RenderStatistics
 	public int TransparentDrawCalls { get; internal set; }
 
 	public int MeshCacheCount { get; internal set; }
+	public int LiveMeshResourceCount { get; internal set; }
+	public int LiveGpuMeshBufferCount { get; internal set; }
+	/// <summary>Sum of requested GPU buffer sizes; this is an allocation estimate.</summary>
+	public long EstimatedAllocatedGpuMeshBytes { get; internal set; }
+	public int MeshBoundsCacheEntryCount { get; internal set; }
+	public long MeshBoundsCacheReleaseCount { get; internal set; }
+	public int PendingGpuDisposalCount { get; internal set; }
+	public int PendingGpuBufferCount { get; internal set; }
+	/// <summary>Estimated bytes belonging to resources waiting for safe disposal.</summary>
+	public long PendingGpuDisposalBytes { get; internal set; }
+	public long MeshResourceAcquireCount { get; internal set; }
+	public long MeshResourceReleaseCount { get; internal set; }
+	public long MeshCacheHitCount { get; internal set; }
+	public long MeshCacheMissCount { get; internal set; }
 	public int MaterialCacheCount { get; internal set; }
 	public int TextureCacheCount { get; internal set; }
 

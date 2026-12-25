@@ -1,4 +1,4 @@
-
+﻿
 using NeoVeldrid;
 using SDL;
 using System.Numerics;
@@ -26,6 +26,8 @@ public sealed class WindowParameters
 
 public sealed unsafe class RenderBackend : IDisposable
 {
+	private readonly record struct SubmittedFrameFence(ulong Serial, Fence Fence);
+
 	private readonly WindowParameters _parameters;
 	private readonly SDL_Window* _window;
 
@@ -87,8 +89,17 @@ public sealed unsafe class RenderBackend : IDisposable
 	private readonly DeviceBuffer _lightingBuffer;
 	private readonly ResourceSet _lightingResourceSet;
 
-	private readonly Dictionary<Guid, MeshBuffer> _meshCache = [];
+	private readonly MeshResourceCache<MeshBuffer> _meshCache;
 	private readonly Dictionary<Guid, MaterialResources> _materialCache = [];
+
+	private readonly Queue<SubmittedFrameFence> _inFlightFrameFences = [];
+	private readonly Dictionary<Guid, Mesh> _meshesUsedThisFrame = [];
+
+	private ulong _submittedFrameSerial;
+	private ulong _completedFrameSerial;
+	private ulong _renderFrameSerial;
+
+	private const int MaximumFramesInFlight = 3;
 
 	private readonly Dictionary<string, Texture> _textureCache =
 		new(ShaderPathComparer);
@@ -280,8 +291,10 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		public void Dispose()
 		{
-			ResourceSet.Dispose();
-			Buffer.Dispose();
+			List<Exception>? failures = null;
+			TryDisposeResource(ResourceSet, ref failures);
+			TryDisposeResource(Buffer, ref failures);
+			ThrowCleanupFailures("Material resources failed to dispose.", failures);
 		}
 	}
 
@@ -312,12 +325,43 @@ public sealed unsafe class RenderBackend : IDisposable
 
 		public void Dispose()
 		{
-			TransparentPipeline.Dispose();
-			OpaquePipeline.Dispose();
+			List<Exception>? failures = null;
+			TryDisposeResource(TransparentPipeline, ref failures);
+			TryDisposeResource(OpaquePipeline, ref failures);
 
 			foreach (Shader shader in Shaders)
-				shader.Dispose();
+				TryDisposeResource(shader, ref failures);
+
+			ThrowCleanupFailures("Shader program resources failed to dispose.", failures);
 		}
+	}
+
+	private static void TryDisposeResource(
+		IDisposable? resource,
+		ref List<Exception>? failures)
+	{
+		if (resource is null)
+			return;
+
+		try
+		{
+			resource.Dispose();
+		}
+		catch (Exception exception)
+		{
+			(failures ??= []).Add(exception);
+		}
+	}
+
+	private static void ThrowCleanupFailures(
+		string message,
+		List<Exception>? failures)
+	{
+		if (failures is { Count: 1 })
+			throw failures[0];
+
+		if (failures is { Count: > 1 })
+			throw new AggregateException(message, failures);
 	}
 
 	private static readonly StringComparer ShaderPathComparer =
@@ -441,364 +485,507 @@ public sealed unsafe class RenderBackend : IDisposable
 		if (parameters.Height <= 0)
 			throw new ArgumentOutOfRangeException(nameof(parameters.Height));
 
-		_parameters = parameters;
-
-		_sceneCollector = new SceneCollector(TextureHasAlpha);
-
-		_window = CreateWindow();
-
-		(_renderWidth, _renderHeight) = GetWindowPixelSize();
-
-		_fullscreen = _parameters.Fullscreen;
-
-		_graphicsDevice = CreateGraphicsDevice();
-
-		_linearSampler = Factory.CreateSampler(
-			new SamplerDescription(
-				SamplerAddressMode.Wrap,
-				SamplerAddressMode.Wrap,
-				SamplerAddressMode.Wrap,
-				SamplerFilter.MinLinear_MagLinear_MipLinear,
-				null,
-				1,
-				0,
-				uint.MaxValue,
-				0,
-				SamplerBorderColor.TransparentBlack));
-
-		bool supportsAnisotropy =
-			_graphicsDevice.Features.SamplerAnisotropy;
-
-		_textureSampler = Factory.CreateSampler(
-			new SamplerDescription(
-				SamplerAddressMode.Wrap,
-				SamplerAddressMode.Wrap,
-				SamplerAddressMode.Wrap,
-				supportsAnisotropy
-					? SamplerFilter.Anisotropic
-					: SamplerFilter.MinLinear_MagLinear_MipLinear,
-				null,
-				supportsAnisotropy ? 16u : 1u,
-				0,
-				uint.MaxValue,
-				0,
-				SamplerBorderColor.TransparentBlack));
-
-		Logger.Info(
-			"Textures",
-			supportsAnisotropy
-				? "Anisotropic filtering enabled (up to 16x)."
-				: "Anisotropic filtering unavailable; using trilinear filtering.");
-
-		_shadowSampler = Factory.CreateSampler(
-			new SamplerDescription(
-				SamplerAddressMode.Clamp,
-				SamplerAddressMode.Clamp,
-				SamplerAddressMode.Clamp,
-				SamplerFilter.MinPoint_MagPoint_MipPoint,
-				null,
-				1,
-				0,
-				0,
-				0,
-				SamplerBorderColor.TransparentBlack));
-
-		_whiteTexture = Factory.CreateTexture(
-			TextureDescription.Texture2D(
-				1,
-				1,
-				1,
-				1,
-				PixelFormat.R8_G8_B8_A8_UNorm,
-				TextureUsage.Sampled));
-
-		byte[] whitePixel = [255, 255, 255, 255];
-
-		_graphicsDevice.UpdateTexture(
-			_whiteTexture,
-			whitePixel,
-			0,
-			0,
-			0,
-			1,
-			1,
-			1,
-			0,
-			0);
-
-		(Texture? texture, Framebuffer? framebuffer, bool supported) =
-			CreateShadowTarget();
-
-		_shadowTexture = texture;
-		_shadowFramebuffer = framebuffer;
-
-		_shadowTextureView = Factory.CreateTextureView(
-			_shadowTexture ?? _whiteTexture);
-
-		_shadowMapSupported = supported;
-
-		_commandList = Factory.CreateCommandList();
-		_textureUploadCommandList = Factory.CreateCommandList();
-
-		_gpuTextureCompressor = null;
-
-		bool supportsCompute =
-			_graphicsDevice.Features.ComputeShader;
-
-		bool supportsStructured =
-			_graphicsDevice.Features.StructuredBuffer;
-
-		bool supportsBc7 =
-			_graphicsDevice.GetPixelFormatSupport(
-				PixelFormat.BC7_UNorm,
-				TextureType.Texture2D,
-				TextureUsage.Sampled);
-
-		Logger.Info(
-			"Textures",
-			$"GPU BC7 capabilities: Compute={supportsCompute}, " +
-			$"StructuredBuffer={supportsStructured}, BC7={supportsBc7}");
-
-		if (supportsCompute && supportsStructured && supportsBc7)
+		try
 		{
-			try
+			_parameters = parameters;
+
+			_sceneCollector = new SceneCollector(TextureHasAlpha);
+			_meshCache = new MeshResourceCache<MeshBuffer>(
+				CreateMeshBuffer,
+				buffer => buffer.EstimatedAllocatedBytes,
+				buffer => buffer.BufferCount);
+
+			_window = CreateWindow();
+
+			(_renderWidth, _renderHeight) = GetWindowPixelSize();
+
+			_fullscreen = _parameters.Fullscreen;
+
+			_graphicsDevice = CreateGraphicsDevice();
+
+			_linearSampler = Factory.CreateSampler(
+				new SamplerDescription(
+					SamplerAddressMode.Wrap,
+					SamplerAddressMode.Wrap,
+					SamplerAddressMode.Wrap,
+					SamplerFilter.MinLinear_MagLinear_MipLinear,
+					null,
+					1,
+					0,
+					uint.MaxValue,
+					0,
+					SamplerBorderColor.TransparentBlack));
+
+			bool supportsAnisotropy =
+				_graphicsDevice.Features.SamplerAnisotropy;
+
+			_textureSampler = Factory.CreateSampler(
+				new SamplerDescription(
+					SamplerAddressMode.Wrap,
+					SamplerAddressMode.Wrap,
+					SamplerAddressMode.Wrap,
+					supportsAnisotropy
+						? SamplerFilter.Anisotropic
+						: SamplerFilter.MinLinear_MagLinear_MipLinear,
+					null,
+					supportsAnisotropy ? 16u : 1u,
+					0,
+					uint.MaxValue,
+					0,
+					SamplerBorderColor.TransparentBlack));
+
+			Logger.Info(
+				"Textures",
+				supportsAnisotropy
+					? "Anisotropic filtering enabled (up to 16x)."
+					: "Anisotropic filtering unavailable; using trilinear filtering.");
+
+			_shadowSampler = Factory.CreateSampler(
+				new SamplerDescription(
+					SamplerAddressMode.Clamp,
+					SamplerAddressMode.Clamp,
+					SamplerAddressMode.Clamp,
+					SamplerFilter.MinPoint_MagPoint_MipPoint,
+					null,
+					1,
+					0,
+					0,
+					0,
+					SamplerBorderColor.TransparentBlack));
+
+			_whiteTexture = Factory.CreateTexture(
+				TextureDescription.Texture2D(
+					1,
+					1,
+					1,
+					1,
+					PixelFormat.R8_G8_B8_A8_UNorm,
+					TextureUsage.Sampled));
+
+			byte[] whitePixel = [255, 255, 255, 255];
+
+			_graphicsDevice.UpdateTexture(
+				_whiteTexture,
+				whitePixel,
+				0,
+				0,
+				0,
+				1,
+				1,
+				1,
+				0,
+				0);
+
+			(Texture? texture, Framebuffer? framebuffer, bool supported) =
+				CreateShadowTarget();
+
+			_shadowTexture = texture;
+			_shadowFramebuffer = framebuffer;
+
+			_shadowTextureView = Factory.CreateTextureView(
+				_shadowTexture ?? _whiteTexture);
+
+			_shadowMapSupported = supported;
+
+			_commandList = Factory.CreateCommandList();
+			_textureUploadCommandList = Factory.CreateCommandList();
+
+			_gpuTextureCompressor = null;
+
+			bool supportsCompute =
+				_graphicsDevice.Features.ComputeShader;
+
+			bool supportsStructured =
+				_graphicsDevice.Features.StructuredBuffer;
+
+			bool supportsBc7 =
+				_graphicsDevice.GetPixelFormatSupport(
+					PixelFormat.BC7_UNorm,
+					TextureType.Texture2D,
+					TextureUsage.Sampled);
+
+			Logger.Info(
+				"Textures",
+				$"GPU BC7 capabilities: Compute={supportsCompute}, " +
+				$"StructuredBuffer={supportsStructured}, BC7={supportsBc7}");
+
+			if (supportsCompute && supportsStructured && supportsBc7)
 			{
-				string bc7shaderPath = Path.Combine(
-					AppContext.BaseDirectory,
-					"Shaders",
-					"BC7Encode.comp");
+				try
+				{
+					string bc7shaderPath = Path.Combine(
+						AppContext.BaseDirectory,
+						"Shaders",
+						"BC7Encode.comp");
 
-				_gpuTextureCompressor = new GpuTextureCompressor(
-					Factory,
-					_graphicsDevice,
-					bc7shaderPath);
+					_gpuTextureCompressor = new GpuTextureCompressor(
+						Factory,
+						_graphicsDevice,
+						bc7shaderPath);
 
-				Logger.Info(
-					"Textures",
-					"GPU BC7 Mode 6 compression initialized.");
+					Logger.Info(
+						"Textures",
+						"GPU BC7 Mode 6 compression initialized.");
+				}
+				catch (Exception ex)
+				{
+					Logger.Warning(
+						"Textures",
+						$"GPU BC7 initialization failed: {ex.Message}",
+						ex);
+				}
 			}
-			catch (Exception ex)
+			else
 			{
 				Logger.Warning(
 					"Textures",
-					$"GPU BC7 initialization failed: {ex.Message}",
-					ex);
+					"GPU BC7 is unavailable. Check device capabilities.");
+			}
+
+			_cameraLayout = Factory.CreateResourceLayout(
+				new ResourceLayoutDescription(
+					new ResourceLayoutElementDescription(
+						"ViewProjection",
+						ResourceKind.UniformBuffer,
+						ShaderStages.Vertex)));
+
+			_cameraBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<CameraBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_cameraResourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_cameraLayout,
+					_cameraBuffer));
+
+			_occlusionCameraBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<CameraBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_occlusionCameraResourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_cameraLayout,
+					_occlusionCameraBuffer));
+
+			_shadowCameraBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<CameraBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_shadowCameraResourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_cameraLayout,
+					_shadowCameraBuffer));
+
+			_shadowMatrixBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<CameraBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_materialLayout = Factory.CreateResourceLayout(
+				new ResourceLayoutDescription(
+					new ResourceLayoutElementDescription(
+						"MaterialColor",
+						ResourceKind.UniformBuffer,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"AlbedoTexture",
+						ResourceKind.TextureReadOnly,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"AlbedoSampler",
+						ResourceKind.Sampler,
+						ShaderStages.Fragment)));
+
+			_lightingLayout = Factory.CreateResourceLayout(
+				new ResourceLayoutDescription(
+					new ResourceLayoutElementDescription(
+						"LightingBuffer",
+						ResourceKind.UniformBuffer,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"ShadowMap",
+						ResourceKind.TextureReadOnly,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"ShadowSampler",
+						ResourceKind.Sampler,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"ShadowMatrixBuffer",
+						ResourceKind.UniformBuffer,
+						ShaderStages.Vertex)));
+
+			_lightingBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<LightingBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_lightingResourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_lightingLayout,
+					_lightingBuffer,
+					_shadowTextureView,
+					_shadowSampler,
+					_shadowMatrixBuffer));
+
+			_skyLayout = Factory.CreateResourceLayout(
+				new ResourceLayoutDescription(
+					new ResourceLayoutElementDescription(
+						"SkyBuffer",
+						ResourceKind.UniformBuffer,
+						ShaderStages.Fragment)));
+
+			_skyBuffer = Factory.CreateBuffer(
+				new BufferDescription(
+					(uint)Marshal.SizeOf<SkyBuffer>(),
+					BufferUsage.UniformBuffer));
+
+			_skyResourceSet = Factory.CreateResourceSet(
+				new ResourceSetDescription(
+					_skyLayout,
+					_skyBuffer));
+
+			_defaultShaderPath = ResolveShaderPath("Basic");
+
+			_ = GetOrCreateShaderProgram(_defaultShaderPath);
+
+			string skyShaderPath = Path.Combine(
+				AppContext.BaseDirectory,
+				"Shaders",
+				"Sky.ves");
+
+			_skyShaders = ShaderLoader.Load(
+				Factory,
+				skyShaderPath);
+
+			_skyPipeline = CreateSkyPipeline();
+
+			Logger.Info(
+				"Renderer",
+				"Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
+
+			_uiRenderer = new UIRenderer(
+				Factory,
+				_graphicsDevice,
+				_graphicsDevice.SwapchainFramebuffer.OutputDescription);
+
+			if (_shadowMapSupported)
+			{
+				try
+				{
+					string shadowShaderPath = Path.Combine(
+						AppContext.BaseDirectory,
+						"Shaders",
+						"ShadowDepth.ves");
+
+					_shadowShaders = ShaderLoader.Load(
+						Factory,
+						shadowShaderPath);
+
+					_shadowPipeline = CreateShadowPipeline();
+
+					Logger.Info(
+						"Shadows",
+						$"Directional shadow mapping enabled ({ShadowMapSize}x{ShadowMapSize}).");
+				}
+				catch (Exception ex)
+				{
+					_shadowMapSupported = false;
+
+					_shadowPipeline?.Dispose();
+					_shadowPipeline = null;
+
+					if (_shadowShaders != null)
+					{
+						foreach (Shader shader in _shadowShaders)
+							shader.Dispose();
+
+						_shadowShaders = null;
+					}
+
+					Logger.Warning(
+						"Shadows",
+						$"Shadows disabled: {ex.Message}",
+						ex);
+				}
+			}
+
+			_occlusionCullingSupported =
+				_graphicsDevice.Features.ComputeShader &&
+				_graphicsDevice.Features.StructuredBuffer &&
+				_graphicsDevice.Features.DrawIndirect &&
+				_graphicsDevice.Features.SubsetTextureView &&
+				_graphicsDevice.IsDepthRangeZeroToOne &&
+				_graphicsDevice.GetPixelFormatSupport(
+					PixelFormat.R32_Float,
+					TextureType.Texture2D,
+					TextureUsage.Sampled | TextureUsage.Storage) &&
+				_graphicsDevice.GetPixelFormatSupport(
+					PixelFormat.D32_Float_S8_UInt,
+					TextureType.Texture2D,
+					TextureUsage.DepthStencil | TextureUsage.Sampled);
+
+			if (_occlusionCullingSupported)
+			{
+				try
+				{
+					InitializeOcclusionCulling();
+
+					Logger.Info(
+						"Occlusion",
+						"GPU Hi-Z occlusion culling enabled (64+ opaque instances).");
+				}
+				catch (Exception ex)
+				{
+					DisposeOcclusionResources();
+
+					_occlusionCullingSupported = false;
+
+					Logger.Warning(
+						"Occlusion",
+						$"Hi-Z occlusion culling disabled: {ex.Message}",
+						ex);
+				}
 			}
 		}
-		else
+		catch
+		{
+			DisposeAfterInitializationFailure();
+			throw;
+		}
+	}
+
+
+	private void DisposeAfterInitializationFailure()
+	{
+		List<Exception>? cleanupFailures = null;
+
+		void Try(Action action)
+		{
+			try
+			{
+				action();
+			}
+			catch (Exception exception)
+			{
+				(cleanupFailures ??= []).Add(exception);
+			}
+		}
+
+		void TryDispose(IDisposable? resource)
+		{
+			if (resource is not null)
+				Try(resource.Dispose);
+		}
+
+		void TryDisposeEach<TResource>(IEnumerable<TResource>? resources)
+			where TResource : class, IDisposable
+		{
+			if (resources is null)
+				return;
+
+			foreach (TResource resource in resources)
+				TryDispose(resource);
+		}
+
+		// A failed constructor must release every child resource before the device.
+		// Waiting first also makes any partially submitted work safe to tear down.
+		Try(() => _graphicsDevice?.WaitForIdle());
+
+		while (_inFlightFrameFences.Count > 0)
+			TryDispose(_inFlightFrameFences.Dequeue().Fence);
+
+		TryDispose(_commandList);
+		TryDispose(_textureUploadCommandList);
+		TryDispose(_lightingResourceSet);
+
+		TryDisposeEach(_shaderCache.Values);
+		_shaderCache.Clear();
+		_resolvedShaderPaths.Clear();
+
+		TryDispose(_skyPipeline);
+		TryDispose(_shadowPipeline);
+		TryDisposeEach(_shadowShaders);
+		TryDispose(_shadowFramebuffer);
+		TryDispose(_shadowTextureView);
+		TryDispose(_shadowTexture);
+		TryDispose(_shadowInstanceBuffer);
+		_shadowInstanceBuffer = null;
+
+		Try(() => _sceneCollector?.Clear());
+
+		TryDispose(_occlusionCullResourceSet);
+		TryDispose(_hiZCopyResourceSet);
+		TryDisposeEach(_hiZDownsampleResourceSets);
+		TryDispose(_occlusionFramebuffer);
+		TryDisposeEach(_hiZMipViews);
+		TryDispose(_occlusionDepthView);
+		TryDispose(_hiZFullView);
+		TryDispose(_occlusionDepthTexture);
+		TryDispose(_hiZTexture);
+		TryDispose(_occlusionDepthPipeline);
+		TryDispose(_hiZCopyPipeline);
+		TryDispose(_hiZDownsamplePipeline);
+		TryDispose(_occlusionCullPipeline);
+		TryDisposeEach(_occlusionDepthShaders);
+		TryDispose(_hiZCopyShader);
+		TryDispose(_hiZDownsampleShader);
+		TryDispose(_occlusionCullShader);
+		TryDispose(_occlusionCullParametersBuffer);
+		TryDispose(_occlusionMetadataBuffer);
+		TryDispose(_occlusionVisibleInstanceBuffer);
+		TryDispose(_occlusionIndirectBuffer);
+		TryDispose(_occlusionBuildLayout);
+		TryDispose(_occlusionCullLayout);
+
+		TryDisposeEach(_skyShaders);
+
+		TryDisposeEach(_materialCache.Values);
+		_materialCache.Clear();
+		TryDisposeEach(_textureCache.Values);
+		_textureCache.Clear();
+		_textureAlphaCache.Clear();
+
+		TryDispose(_meshCache);
+		_meshesUsedThisFrame.Clear();
+		TryDispose(_instanceBuffer);
+		_instanceBuffer = null;
+		TryDispose(_cameraResourceSet);
+		TryDispose(_cameraBuffer);
+		TryDispose(_occlusionCameraResourceSet);
+		TryDispose(_occlusionCameraBuffer);
+		TryDispose(_shadowCameraResourceSet);
+		TryDispose(_shadowCameraBuffer);
+		TryDispose(_shadowMatrixBuffer);
+		TryDispose(_cameraLayout);
+		TryDispose(_materialLayout);
+		TryDispose(_lightingBuffer);
+		TryDispose(_lightingLayout);
+		TryDispose(_whiteTexture);
+		TryDispose(_textureSampler);
+		TryDispose(_linearSampler);
+		TryDispose(_shadowSampler);
+		TryDispose(_skyResourceSet);
+		TryDispose(_skyBuffer);
+		TryDispose(_skyLayout);
+		TryDispose(_uiRenderer);
+		TryDispose(_gpuTextureCompressor);
+
+		// GraphicsDevice.Dispose requires all child resources to be disposed first.
+		TryDispose(_graphicsDevice);
+
+		if (_window != null)
+			Try(() => SDL3.SDL_DestroyWindow(_window));
+
+		if (cleanupFailures is { Count: > 0 })
 		{
 			Logger.Warning(
-				"Textures",
-				"GPU BC7 is unavailable. Check device capabilities.");
-		}
-
-		_cameraLayout = Factory.CreateResourceLayout(
-			new ResourceLayoutDescription(
-				new ResourceLayoutElementDescription(
-					"ViewProjection",
-					ResourceKind.UniformBuffer,
-					ShaderStages.Vertex)));
-
-		_cameraBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<CameraBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_cameraResourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_cameraLayout,
-				_cameraBuffer));
-
-		_occlusionCameraBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<CameraBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_occlusionCameraResourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_cameraLayout,
-				_occlusionCameraBuffer));
-
-		_shadowCameraBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<CameraBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_shadowCameraResourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_cameraLayout,
-				_shadowCameraBuffer));
-
-		_shadowMatrixBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<CameraBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_materialLayout = Factory.CreateResourceLayout(
-			new ResourceLayoutDescription(
-				new ResourceLayoutElementDescription(
-					"MaterialColor",
-					ResourceKind.UniformBuffer,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"AlbedoTexture",
-					ResourceKind.TextureReadOnly,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"AlbedoSampler",
-					ResourceKind.Sampler,
-					ShaderStages.Fragment)));
-
-		_lightingLayout = Factory.CreateResourceLayout(
-			new ResourceLayoutDescription(
-				new ResourceLayoutElementDescription(
-					"LightingBuffer",
-					ResourceKind.UniformBuffer,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"ShadowMap",
-					ResourceKind.TextureReadOnly,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"ShadowSampler",
-					ResourceKind.Sampler,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"ShadowMatrixBuffer",
-					ResourceKind.UniformBuffer,
-					ShaderStages.Vertex)));
-
-		_lightingBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<LightingBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_lightingResourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_lightingLayout,
-				_lightingBuffer,
-				_shadowTextureView,
-				_shadowSampler,
-				_shadowMatrixBuffer));
-
-		_skyLayout = Factory.CreateResourceLayout(
-			new ResourceLayoutDescription(
-				new ResourceLayoutElementDescription(
-					"SkyBuffer",
-					ResourceKind.UniformBuffer,
-					ShaderStages.Fragment)));
-
-		_skyBuffer = Factory.CreateBuffer(
-			new BufferDescription(
-				(uint)Marshal.SizeOf<SkyBuffer>(),
-				BufferUsage.UniformBuffer));
-
-		_skyResourceSet = Factory.CreateResourceSet(
-			new ResourceSetDescription(
-				_skyLayout,
-				_skyBuffer));
-
-		_defaultShaderPath = ResolveShaderPath("Basic");
-
-		_ = GetOrCreateShaderProgram(_defaultShaderPath);
-
-		string skyShaderPath = Path.Combine(
-			AppContext.BaseDirectory,
-			"Shaders",
-			"Sky.ves");
-
-		_skyShaders = ShaderLoader.Load(
-			Factory,
-			skyShaderPath);
-
-		_skyPipeline = CreateSkyPipeline();
-
-		Logger.Info(
-			"Renderer",
-			"Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
-
-		_uiRenderer = new UIRenderer(
-			Factory,
-			_graphicsDevice,
-			_graphicsDevice.SwapchainFramebuffer.OutputDescription);
-
-		if (_shadowMapSupported)
-		{
-			try
-			{
-				string shadowShaderPath = Path.Combine(
-					AppContext.BaseDirectory,
-					"Shaders",
-					"ShadowDepth.ves");
-
-				_shadowShaders = ShaderLoader.Load(
-					Factory,
-					shadowShaderPath);
-
-				_shadowPipeline = CreateShadowPipeline();
-
-				Logger.Info(
-					"Shadows",
-					$"Directional shadow mapping enabled ({ShadowMapSize}x{ShadowMapSize}).");
-			}
-			catch (Exception ex)
-			{
-				_shadowMapSupported = false;
-
-				_shadowPipeline?.Dispose();
-				_shadowPipeline = null;
-
-				if (_shadowShaders != null)
-				{
-					foreach (Shader shader in _shadowShaders)
-						shader.Dispose();
-
-					_shadowShaders = null;
-				}
-
-				Logger.Warning(
-					"Shadows",
-					$"Shadows disabled: {ex.Message}",
-					ex);
-			}
-		}
-
-		_occlusionCullingSupported =
-			_graphicsDevice.Features.ComputeShader &&
-			_graphicsDevice.Features.StructuredBuffer &&
-			_graphicsDevice.Features.DrawIndirect &&
-			_graphicsDevice.Features.SubsetTextureView &&
-			_graphicsDevice.IsDepthRangeZeroToOne &&
-			_graphicsDevice.GetPixelFormatSupport(
-				PixelFormat.R32_Float,
-				TextureType.Texture2D,
-				TextureUsage.Sampled | TextureUsage.Storage) &&
-			_graphicsDevice.GetPixelFormatSupport(
-				PixelFormat.D32_Float_S8_UInt,
-				TextureType.Texture2D,
-				TextureUsage.DepthStencil | TextureUsage.Sampled);
-
-		if (_occlusionCullingSupported)
-		{
-			try
-			{
-				InitializeOcclusionCulling();
-
-				Logger.Info(
-					"Occlusion",
-					"GPU Hi-Z occlusion culling enabled (64+ opaque instances).");
-			}
-			catch (Exception ex)
-			{
-				DisposeOcclusionResources();
-
-				_occlusionCullingSupported = false;
-
-				Logger.Warning(
-					"Occlusion",
-					$"Hi-Z occlusion culling disabled: {ex.Message}",
-					ex);
-			}
+				"Renderer",
+				$"Renderer initialization cleanup encountered {cleanupFailures.Count} error(s).",
+				new AggregateException(cleanupFailures));
 		}
 	}
 
@@ -1491,13 +1678,20 @@ public sealed unsafe class RenderBackend : IDisposable
 		}
 		catch (Exception ex)
 		{
-			framebuffer?.Dispose();
-			texture?.Dispose();
+			List<Exception>? cleanupFailures = null;
+			TryDisposeResource(framebuffer, ref cleanupFailures);
+			TryDisposeResource(texture, ref cleanupFailures);
+
+			Exception warningException = cleanupFailures is { Count: > 0 }
+				? new AggregateException(
+					"Shadow target creation failed and partial resource cleanup also reported errors.",
+					new[] { ex }.Concat(cleanupFailures))
+				: ex;
 
 			Logger.Warning(
 				"Shadows",
 				$"Shadow target unavailable: {ex.Message}",
-				ex);
+				warningException);
 
 			return (null, null, false);
 		}
@@ -1717,13 +1911,22 @@ public sealed unsafe class RenderBackend : IDisposable
 
 			return resources;
 		}
-		catch
+		catch (Exception creationException)
 		{
-			transparentPipeline?.Dispose();
-			opaquePipeline?.Dispose();
+			List<Exception>? cleanupFailures = null;
+			TryDisposeResource(transparentPipeline, ref cleanupFailures);
+			TryDisposeResource(opaquePipeline, ref cleanupFailures);
 
 			foreach (Shader shaderObject in shaders)
-				shaderObject.Dispose();
+				TryDisposeResource(shaderObject, ref cleanupFailures);
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, creationException);
+				throw new AggregateException(
+					$"Shader program creation failed for '{path}' and one or more partial resources could not be disposed.",
+					cleanupFailures);
+			}
 
 			throw;
 		}
@@ -1913,10 +2116,19 @@ public sealed unsafe class RenderBackend : IDisposable
 		double time,
 		UIDocument? uiDocument = null)
 	{
+		ObjectDisposedException.ThrowIf(_disposed, this);
+
+		_renderFrameSerial++;
+		PollCompletedFrameFences();
+		_meshCache.ProcessPendingReleases(_renderFrameSerial);
+		_sceneCollector.ProcessPendingMeshReleases();
+		RetirePendingMeshResources();
+
 		if (_renderWidth <= 0 || _renderHeight <= 0)
 			return;
 
 		_diagnostics.BeginFrame();
+		_meshesUsedThisFrame.Clear();
 
 		FrameContext frame;
 
@@ -2024,7 +2236,7 @@ public sealed unsafe class RenderBackend : IDisposable
 		using (_diagnostics.Measure(
 			RenderDiagnosticStage.SubmitCommands))
 		{
-			_graphicsDevice.SubmitCommands(_commandList);
+			SubmitFrameCommands();
 		}
 
 		using (_diagnostics.Measure(
@@ -2032,6 +2244,10 @@ public sealed unsafe class RenderBackend : IDisposable
 		{
 			_graphicsDevice.SwapBuffers();
 		}
+
+		PollCompletedFrameFences();
+		_meshCache.ProcessPendingReleases(_renderFrameSerial);
+		RetirePendingMeshResources();
 
 		_diagnostics.CompleteFrame(
 			new RenderDiagnosticsFrame
@@ -2051,7 +2267,19 @@ public sealed unsafe class RenderBackend : IDisposable
 				OpaqueDrawCalls = frame.OpaqueDrawCalls,
 				TransparentDrawCalls = frame.TransparentDrawCalls,
 
-				MeshCacheCount = _meshCache.Count,
+				MeshCacheCount = _meshCache.LiveMeshResourceCount,
+				LiveMeshResourceCount = _meshCache.LiveMeshResourceCount,
+				LiveGpuMeshBufferCount = _meshCache.LiveGpuMeshBufferCount,
+				EstimatedAllocatedGpuMeshBytes = _meshCache.EstimatedAllocatedGpuMeshBytes,
+				MeshBoundsCacheEntryCount = _sceneCollector.MeshBoundsCacheEntryCount,
+				MeshBoundsCacheReleaseCount = _sceneCollector.MeshBoundsCacheReleaseCount,
+				PendingGpuDisposalCount = _meshCache.PendingGpuDisposalCount,
+				PendingGpuBufferCount = _meshCache.PendingGpuBufferCount,
+				PendingGpuDisposalBytes = _meshCache.PendingGpuDisposalBytes,
+				MeshResourceAcquireCount = _meshCache.ResourceAcquireCount,
+				MeshResourceReleaseCount = _meshCache.ResourceReleaseCount,
+				MeshCacheHitCount = _meshCache.CacheHitCount,
+				MeshCacheMissCount = _meshCache.CacheMissCount,
 				MaterialCacheCount = _materialCache.Count,
 				TextureCacheCount = _textureCache.Count,
 
@@ -2064,6 +2292,96 @@ public sealed unsafe class RenderBackend : IDisposable
 			});
 
 		LogDrawCalls(frame);
+	}
+
+
+	private void SubmitFrameCommands()
+	{
+		PollCompletedFrameFences();
+
+		while (_inFlightFrameFences.Count >= MaximumFramesInFlight)
+			WaitForOldestFrameFence();
+
+		Fence fence = Factory.CreateFence(false);
+		ulong serial = checked(_submittedFrameSerial + 1);
+
+		try
+		{
+			_graphicsDevice.SubmitCommands(_commandList, fence);
+		}
+		catch
+		{
+			fence.Dispose();
+			throw;
+		}
+
+		_submittedFrameSerial = serial;
+		_inFlightFrameFences.Enqueue(new SubmittedFrameFence(serial, fence));
+
+		foreach (Mesh mesh in _meshesUsedThisFrame.Values)
+			_meshCache.MarkUsed(mesh, serial);
+
+		_meshesUsedThisFrame.Clear();
+	}
+
+	private void PollCompletedFrameFences()
+	{
+		while (_inFlightFrameFences.Count > 0)
+		{
+			SubmittedFrameFence submitted = _inFlightFrameFences.Peek();
+			if (!_graphicsDevice.WaitForFence(submitted.Fence, TimeSpan.Zero))
+				break;
+
+			CompleteOldestFrameFence();
+		}
+	}
+
+	private void WaitForOldestFrameFence()
+	{
+		if (_inFlightFrameFences.Count == 0)
+			return;
+
+		SubmittedFrameFence submitted = _inFlightFrameFences.Peek();
+		_graphicsDevice.WaitForFence(submitted.Fence);
+		CompleteOldestFrameFence();
+	}
+
+	private void CompleteOldestFrameFence()
+	{
+		SubmittedFrameFence submitted = _inFlightFrameFences.Dequeue();
+		submitted.Fence.Dispose();
+		_completedFrameSerial = Math.Max(
+			_completedFrameSerial,
+			submitted.Serial);
+	}
+
+	private void WaitForSubmission(ulong requiredSerial)
+	{
+		while (_completedFrameSerial < requiredSerial &&
+			_inFlightFrameFences.Count > 0)
+		{
+			WaitForOldestFrameFence();
+		}
+
+		if (_completedFrameSerial < requiredSerial)
+		{
+			// Defensive fallback: every submitted frame normally has a fence in
+			// the queue until it is completed. WaitForIdle keeps the release safe
+			// if that invariant is ever broken by a backend failure.
+			_graphicsDevice.WaitForIdle();
+			_completedFrameSerial = _submittedFrameSerial;
+		}
+	}
+
+	private void RetirePendingMeshResources()
+	{
+		_meshCache.RetireCompleted(_completedFrameSerial);
+
+		if (!_meshCache.ShouldWaitForPendingResources(_renderFrameSerial))
+			return;
+
+		WaitForSubmission(_meshCache.RequiredSubmissionSerial);
+		_meshCache.RetireCompleted(_completedFrameSerial);
 	}
 
 	private FrameContext PrepareFrameContext(
@@ -3442,10 +3760,19 @@ public sealed unsafe class RenderBackend : IDisposable
 
 			return resources;
 		}
-		catch
+		catch (Exception creationException)
 		{
-			resourceSet?.Dispose();
-			buffer?.Dispose();
+			List<Exception>? cleanupFailures = null;
+			TryDisposeResource(resourceSet, ref cleanupFailures);
+			TryDisposeResource(buffer, ref cleanupFailures);
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, creationException);
+				throw new AggregateException(
+					$"Material resource creation failed for material {material.Id} and one or more partial resources could not be disposed.",
+					cleanupFailures);
+			}
 
 			throw;
 		}
@@ -3453,21 +3780,9 @@ public sealed unsafe class RenderBackend : IDisposable
 
 	private MeshBuffer GetOrCreateMeshBuffer(Mesh mesh)
 	{
-		if (_meshCache.TryGetValue(
-			mesh.Id,
-			out MeshBuffer? existing))
-		{
-			return existing;
-		}
-
-		MeshBuffer created =
-			CreateMeshBuffer(mesh);
-
-		_meshCache.Add(
-			mesh.Id,
-			created);
-
-		return created;
+		MeshBuffer buffer = _meshCache.Acquire(mesh);
+		_meshesUsedThisFrame[mesh.Id] = mesh;
+		return buffer;
 	}
 
 	private MeshBuffer CreateMeshBuffer(Mesh mesh)
@@ -3587,12 +3902,17 @@ public sealed unsafe class RenderBackend : IDisposable
 				0,
 				data.Indices);
 
+			long estimatedAllocatedBytes = checked(
+				(long)data.VertexCount * sizeof(float) * 8L +
+				(long)data.IndexCount * sizeof(uint));
+
 			MeshBuffer result = new(
 				positionBuffer,
 				indexBuffer,
 				(uint)data.IndexCount,
 				normalBuffer,
-				uvBuffer);
+				uvBuffer,
+				estimatedAllocatedBytes);
 
 			positionBuffer = null;
 			normalBuffer = null;
@@ -3601,16 +3921,43 @@ public sealed unsafe class RenderBackend : IDisposable
 
 			return result;
 		}
-		catch
+		catch (Exception creationException)
 		{
-			positionBuffer?.Dispose();
-			normalBuffer?.Dispose();
-			uvBuffer?.Dispose();
-			indexBuffer?.Dispose();
+			List<Exception>? cleanupFailures = null;
+			TryDisposePartialBuffer(positionBuffer, ref cleanupFailures);
+			TryDisposePartialBuffer(normalBuffer, ref cleanupFailures);
+			TryDisposePartialBuffer(uvBuffer, ref cleanupFailures);
+			TryDisposePartialBuffer(indexBuffer, ref cleanupFailures);
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, creationException);
+				throw new AggregateException(
+					$"Mesh buffer creation failed for mesh {mesh.Id}, and one or more partial buffers could not be disposed.",
+					cleanupFailures);
+			}
 
 			throw;
 		}
 	}
+
+	private static void TryDisposePartialBuffer(
+		DeviceBuffer? buffer,
+		ref List<Exception>? failures)
+	{
+		if (buffer is null)
+			return;
+
+		try
+		{
+			buffer.Dispose();
+		}
+		catch (Exception exception)
+		{
+			(failures ??= []).Add(exception);
+		}
+	}
+
 	private static Matrix4x4 CreateViewMatrix(Camera camera)
 	{
 		Transform transform =
@@ -3763,122 +4110,134 @@ public sealed unsafe class RenderBackend : IDisposable
 			return;
 
 		_disposed = true;
+		List<Exception>? failures = null;
 
-		try
+		void Try(Action action)
 		{
-			_graphicsDevice.WaitForIdle();
+			try
+			{
+				action();
+			}
+			catch (Exception exception)
+			{
+				(failures ??= []).Add(exception);
+			}
 		}
-		catch (Exception ex)
+
+		void TryDispose(IDisposable? resource)
+			=> TryDisposeResource(resource, ref failures);
+
+		void TryDisposeEach<TResource>(IEnumerable<TResource>? resources)
+			where TResource : class, IDisposable
 		{
-			Logger.Warning(
-				"Renderer",
-				$"Waiting for GPU idle during disposal failed: {ex.Message}",
-				ex);
+			if (resources is null)
+				return;
+
+			foreach (TResource resource in resources)
+				TryDispose(resource);
 		}
 
-		_commandList.Dispose();
-		_textureUploadCommandList.Dispose();
+		Try(() => _graphicsDevice.WaitForIdle());
 
-		_lightingResourceSet.Dispose();
+		while (_inFlightFrameFences.Count > 0)
+		{
+			SubmittedFrameFence submitted = _inFlightFrameFences.Dequeue();
+			TryDispose(submitted.Fence);
+			_completedFrameSerial = Math.Max(
+				_completedFrameSerial,
+				submitted.Serial);
+		}
 
-		foreach (ShaderProgramResources program in _shaderCache.Values)
-			program.Dispose();
+		TryDispose(_commandList);
+		TryDispose(_textureUploadCommandList);
+		TryDispose(_lightingResourceSet);
 
+		TryDisposeEach(_shaderCache.Values);
 		_shaderCache.Clear();
 		_resolvedShaderPaths.Clear();
 
-		_skyPipeline.Dispose();
-
-		_shadowPipeline?.Dispose();
-
-		if (_shadowShaders != null)
-		{
-			foreach (Shader shader in _shadowShaders)
-				shader.Dispose();
-		}
-
-		_shadowFramebuffer?.Dispose();
-
-		_shadowTextureView.Dispose();
-		_shadowTexture?.Dispose();
-
-		_shadowInstanceBuffer?.Dispose();
+		TryDispose(_skyPipeline);
+		TryDispose(_shadowPipeline);
+		TryDisposeEach(_shadowShaders);
+		TryDispose(_shadowFramebuffer);
+		TryDispose(_shadowTextureView);
+		TryDispose(_shadowTexture);
+		TryDispose(_shadowInstanceBuffer);
 		_shadowInstanceBuffer = null;
+		_shadowInstanceUploadData = Array.Empty<RenderInstanceData>();
 
-		_shadowInstanceUploadData =
-			Array.Empty<RenderInstanceData>();
+		Try(() => _sceneCollector.Clear());
 
-		_sceneCollector.Clear();
+		TryDispose(_occlusionCullResourceSet);
+		TryDispose(_hiZCopyResourceSet);
+		TryDisposeEach(_hiZDownsampleResourceSets);
+		TryDispose(_occlusionFramebuffer);
+		TryDisposeEach(_hiZMipViews);
+		TryDispose(_occlusionDepthView);
+		TryDispose(_hiZFullView);
+		TryDispose(_occlusionDepthTexture);
+		TryDispose(_hiZTexture);
+		TryDispose(_occlusionDepthPipeline);
+		TryDispose(_hiZCopyPipeline);
+		TryDispose(_hiZDownsamplePipeline);
+		TryDispose(_occlusionCullPipeline);
+		TryDisposeEach(_occlusionDepthShaders);
+		TryDispose(_hiZCopyShader);
+		TryDispose(_hiZDownsampleShader);
+		TryDispose(_occlusionCullShader);
+		TryDispose(_occlusionCullParametersBuffer);
+		TryDispose(_occlusionMetadataBuffer);
+		TryDispose(_occlusionVisibleInstanceBuffer);
+		TryDispose(_occlusionIndirectBuffer);
+		TryDispose(_occlusionBuildLayout);
+		TryDispose(_occlusionCullLayout);
+		_occlusionBufferCapacity = 0;
 
-		DisposeOcclusionResources();
-
-		foreach (Shader shader in _skyShaders)
-			shader.Dispose();
-
-		foreach (MaterialResources resources in _materialCache.Values)
-			resources.Dispose();
-
+		TryDisposeEach(_skyShaders);
+		TryDisposeEach(_materialCache.Values);
 		_materialCache.Clear();
-
-		foreach (Texture texture in _textureCache.Values)
-			texture.Dispose();
-
+		TryDisposeEach(_textureCache.Values);
 		_textureCache.Clear();
 		_textureAlphaCache.Clear();
 
-		foreach (MeshBuffer meshBuffer in _meshCache.Values)
-			meshBuffer.Dispose();
-
-		_meshCache.Clear();
-
-		_instanceBuffer?.Dispose();
+		TryDispose(_meshCache);
+		TryDispose(_instanceBuffer);
 		_instanceBuffer = null;
-
 		_instanceBufferCapacity = 0;
+		_instanceUploadData = Array.Empty<RenderInstanceData>();
+		_occlusionUploadData = Array.Empty<RenderOcclusionInstanceData>();
+		_occlusionIndirectUploadData = Array.Empty<IndirectDrawIndexedArguments>();
 
-		_instanceUploadData =
-			Array.Empty<RenderInstanceData>();
+		TryDispose(_cameraResourceSet);
+		TryDispose(_cameraBuffer);
+		TryDispose(_occlusionCameraResourceSet);
+		TryDispose(_occlusionCameraBuffer);
+		TryDispose(_shadowCameraResourceSet);
+		TryDispose(_shadowCameraBuffer);
+		TryDispose(_shadowMatrixBuffer);
+		TryDispose(_cameraLayout);
+		TryDispose(_materialLayout);
+		TryDispose(_lightingBuffer);
+		TryDispose(_lightingLayout);
+		TryDispose(_whiteTexture);
+		TryDispose(_textureSampler);
+		TryDispose(_linearSampler);
+		TryDispose(_shadowSampler);
+		TryDispose(_skyResourceSet);
+		TryDispose(_skyBuffer);
+		TryDispose(_skyLayout);
+		TryDispose(_uiRenderer);
+		TryDispose(_gpuTextureCompressor);
 
-		_occlusionUploadData =
-			Array.Empty<RenderOcclusionInstanceData>();
-
-		_occlusionIndirectUploadData =
-			Array.Empty<IndirectDrawIndexedArguments>();
-
-		_cameraResourceSet.Dispose();
-		_cameraBuffer.Dispose();
-
-		_occlusionCameraResourceSet.Dispose();
-		_occlusionCameraBuffer.Dispose();
-
-		_shadowCameraResourceSet.Dispose();
-		_shadowCameraBuffer.Dispose();
-
-		_shadowMatrixBuffer.Dispose();
-
-		_cameraLayout.Dispose();
-		_materialLayout.Dispose();
-
-		_lightingBuffer.Dispose();
-		_lightingLayout.Dispose();
-
-		_whiteTexture.Dispose();
-
-		_textureSampler.Dispose();
-		_linearSampler.Dispose();
-		_shadowSampler.Dispose();
-
-		_skyResourceSet.Dispose();
-		_skyBuffer.Dispose();
-		_skyLayout.Dispose();
-
-		_uiRenderer.Dispose();
-
-		_gpuTextureCompressor?.Dispose();
-
-		_graphicsDevice.Dispose();
+		// GraphicsDevice is the final owner boundary: all child resources must be
+		// disposed even when one of the earlier cleanup operations failed.
+		TryDispose(_graphicsDevice);
 
 		if (_window != null)
-			SDL3.SDL_DestroyWindow(_window);
+			Try(() => SDL3.SDL_DestroyWindow(_window));
+
+		ThrowCleanupFailures(
+			"One or more renderer resources failed to dispose.",
+			failures);
 	}
 }

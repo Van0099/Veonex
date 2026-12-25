@@ -82,11 +82,21 @@ internal sealed class GpuTextureCompressor : IDisposable
                     1,
                     1));
         }
-        catch
+        catch (Exception initializationException)
         {
-            pipeline?.Dispose();
-            layout?.Dispose();
-            shader.Dispose();
+            List<Exception>? cleanupFailures = null;
+            TryDispose(pipeline, ref cleanupFailures);
+            TryDispose(layout, ref cleanupFailures);
+            TryDispose(shader, ref cleanupFailures);
+
+            if (cleanupFailures is { Count: > 0 })
+            {
+                cleanupFailures.Insert(0, initializationException);
+                throw new AggregateException(
+                    "GPU texture compressor initialization failed and one or more partial resources could not be disposed.",
+                    cleanupFailures);
+            }
+
             throw;
         }
 
@@ -276,9 +286,37 @@ internal sealed class GpuTextureCompressor : IDisposable
             return;
 
         _disposed = true;
+        List<Exception>? failures = null;
 
-        _pipeline.Dispose();
-        _shader.Dispose();
-        _resourceLayout.Dispose();
+        TryDispose(_pipeline, ref failures);
+        TryDispose(_shader, ref failures);
+        TryDispose(_resourceLayout, ref failures);
+
+        if (failures is { Count: 1 })
+            throw failures[0];
+
+        if (failures is { Count: > 1 })
+        {
+            throw new AggregateException(
+                "GPU texture compressor resources failed to dispose.",
+                failures);
+        }
+    }
+
+    private static void TryDispose(
+        IDisposable? resource,
+        ref List<Exception>? failures)
+    {
+        if (resource is null)
+            return;
+
+        try
+        {
+            resource.Dispose();
+        }
+        catch (Exception exception)
+        {
+            (failures ??= []).Add(exception);
+        }
     }
 }

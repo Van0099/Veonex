@@ -76,8 +76,10 @@ public sealed class UIRenderer : IDisposable
 
 		public void Dispose()
 		{
-			ResourceSet.Dispose();
-			Texture.Dispose();
+			List<Exception>? failures = null;
+			UIRenderer.TryDispose(ResourceSet, ref failures);
+			UIRenderer.TryDispose(Texture, ref failures);
+			UIRenderer.ThrowCleanupFailures("UI texture resources failed to dispose.", failures);
 		}
 	}
 
@@ -101,46 +103,57 @@ public sealed class UIRenderer : IDisposable
 		GraphicsDevice graphicsDevice,
 		OutputDescription outputDescription)
 	{
+		ArgumentNullException.ThrowIfNull(factory);
+		ArgumentNullException.ThrowIfNull(graphicsDevice);
+
 		_factory = factory;
 		_graphicsDevice = graphicsDevice;
 
-		_sampler = factory.CreateSampler(
-			new SamplerDescription(
-				SamplerAddressMode.Clamp,
-				SamplerAddressMode.Clamp,
-				SamplerAddressMode.Clamp,
-				SamplerFilter.MinLinear_MagLinear_MipLinear,
-				null,
-				1,
-				0,
-				0,
-				0,
-				SamplerBorderColor.TransparentBlack));
-
-		_textureLayout = factory.CreateResourceLayout(
-			new ResourceLayoutDescription(
-				new ResourceLayoutElementDescription(
-					"GlyphTexture",
-					ResourceKind.TextureReadOnly,
-					ShaderStages.Fragment),
-				new ResourceLayoutElementDescription(
-					"GlyphSampler",
-					ResourceKind.Sampler,
-					ShaderStages.Fragment)));
-
-		_whiteTexture = factory.CreateTexture(
-			TextureDescription.Texture2D(
-				1,
-				1,
-				1,
-				1,
-				PixelFormat.R8_G8_B8_A8_UNorm,
-				TextureUsage.Sampled));
+		Sampler? sampler = null;
+		ResourceLayout? textureLayout = null;
+		Texture? whiteTexture = null;
+		ResourceSet? whiteResourceSet = null;
+		Shader[]? shaders = null;
+		Pipeline? pipeline = null;
+		DeviceBuffer? vertexBuffer = null;
 
 		try
 		{
+			sampler = factory.CreateSampler(
+				new SamplerDescription(
+					SamplerAddressMode.Clamp,
+					SamplerAddressMode.Clamp,
+					SamplerAddressMode.Clamp,
+					SamplerFilter.MinLinear_MagLinear_MipLinear,
+					null,
+					1,
+					0,
+					0,
+					0,
+					SamplerBorderColor.TransparentBlack));
+
+			textureLayout = factory.CreateResourceLayout(
+				new ResourceLayoutDescription(
+					new ResourceLayoutElementDescription(
+						"GlyphTexture",
+						ResourceKind.TextureReadOnly,
+						ShaderStages.Fragment),
+					new ResourceLayoutElementDescription(
+						"GlyphSampler",
+						ResourceKind.Sampler,
+						ShaderStages.Fragment)));
+
+			whiteTexture = factory.CreateTexture(
+				TextureDescription.Texture2D(
+					1,
+					1,
+					1,
+					1,
+					PixelFormat.R8_G8_B8_A8_UNorm,
+					TextureUsage.Sampled));
+
 			graphicsDevice.UpdateTexture(
-				_whiteTexture,
+				whiteTexture!,
 				new byte[] { 255, 255, 255, 255 },
 				0,
 				0,
@@ -151,67 +164,97 @@ public sealed class UIRenderer : IDisposable
 				0,
 				0);
 
-			_whiteResourceSet = factory.CreateResourceSet(
+			whiteResourceSet = factory.CreateResourceSet(
 				new ResourceSetDescription(
-					_textureLayout,
-					_whiteTexture,
-					_sampler));
+					textureLayout!,
+					whiteTexture!,
+					sampler!));
+
+			string shaderPath = Path.Combine(
+				AppContext.BaseDirectory,
+				"Shaders",
+				"UI.ves");
+
+			shaders = ShaderLoader.Load(factory, shaderPath);
+
+			VertexLayoutDescription vertexLayout = new(
+				new VertexElementDescription(
+					"Position",
+					VertexElementSemantic.Position,
+					VertexElementFormat.Float2),
+				new VertexElementDescription(
+					"UV",
+					VertexElementSemantic.TextureCoordinate,
+					VertexElementFormat.Float3),
+				new VertexElementDescription(
+					"Color",
+					VertexElementSemantic.Color,
+					VertexElementFormat.Float4));
+
+			ShaderSetDescription shaderSet = new(
+				[vertexLayout],
+				shaders!);
+
+			RasterizerStateDescription rasterizer = new(
+				FaceCullMode.None,
+				PolygonFillMode.Solid,
+				FrontFace.Clockwise,
+				depthClipEnabled: false,
+				scissorTestEnabled: false);
+
+			DepthStencilStateDescription depthState = new(
+				depthTestEnabled: false,
+				depthWriteEnabled: false,
+				comparisonKind: ComparisonKind.Always);
+
+			GraphicsPipelineDescription description = new(
+				BlendStateDescription.SingleAlphaBlend,
+				depthState,
+				rasterizer,
+				PrimitiveTopology.TriangleList,
+				shaderSet,
+				[textureLayout!],
+				outputDescription);
+
+			pipeline = factory.CreateGraphicsPipeline(description);
+			vertexBuffer = CreateVertexBuffer(_vertexCapacity);
 		}
-		catch
+		catch (Exception initializationException)
 		{
-			_whiteTexture.Dispose();
+			List<Exception>? cleanupFailures = null;
+
+			TryDispose(vertexBuffer, ref cleanupFailures);
+			TryDispose(pipeline, ref cleanupFailures);
+
+			if (shaders is not null)
+			{
+				foreach (Shader shader in shaders)
+					TryDispose(shader, ref cleanupFailures);
+			}
+
+			TryDispose(whiteResourceSet, ref cleanupFailures);
+			TryDispose(whiteTexture, ref cleanupFailures);
+			TryDispose(textureLayout, ref cleanupFailures);
+			TryDispose(sampler, ref cleanupFailures);
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, initializationException);
+				throw new AggregateException(
+					"UI renderer initialization failed and one or more partial resources could not be disposed.",
+					cleanupFailures);
+			}
+
 			throw;
 		}
 
-		string shaderPath = Path.Combine(
-			AppContext.BaseDirectory,
-			"Shaders",
-			"UI.ves");
-
-		_shaders = ShaderLoader.Load(factory, shaderPath);
-
-		VertexLayoutDescription vertexLayout = new(
-			new VertexElementDescription(
-				"Position",
-				VertexElementSemantic.Position,
-				VertexElementFormat.Float2),
-			new VertexElementDescription(
-				"UV",
-				VertexElementSemantic.TextureCoordinate,
-				VertexElementFormat.Float3),
-			new VertexElementDescription(
-				"Color",
-				VertexElementSemantic.Color,
-				VertexElementFormat.Float4));
-
-		ShaderSetDescription shaderSet = new(
-			[vertexLayout],
-			_shaders);
-
-		RasterizerStateDescription rasterizer = new(
-			FaceCullMode.None,
-			PolygonFillMode.Solid,
-			FrontFace.Clockwise,
-			depthClipEnabled: false,
-			scissorTestEnabled: false);
-
-		DepthStencilStateDescription depthState = new(
-			depthTestEnabled: false,
-			depthWriteEnabled: false,
-			comparisonKind: ComparisonKind.Always);
-
-		GraphicsPipelineDescription description = new(
-			BlendStateDescription.SingleAlphaBlend,
-			depthState,
-			rasterizer,
-			PrimitiveTopology.TriangleList,
-			shaderSet,
-			[_textureLayout],
-			outputDescription);
-
-		_pipeline = factory.CreateGraphicsPipeline(description);
-
-		_vertexBuffer = CreateVertexBuffer(_vertexCapacity);
+		_sampler = sampler!;
+		_textureLayout = textureLayout!;
+		_whiteTexture = whiteTexture!;
+		_whiteResourceSet = whiteResourceSet!;
+		_shaders = shaders!;
+		_pipeline = pipeline!;
+		_vertexBuffer = vertexBuffer!;
 	}
 
 	public bool Prepare(
@@ -438,10 +481,20 @@ public sealed class UIRenderer : IDisposable
 
 			return cached;
 		}
-		catch
+		catch (Exception creationException)
 		{
-			resourceSet?.Dispose();
-			texture.Dispose();
+			List<Exception>? cleanupFailures = null;
+			TryDispose(resourceSet, ref cleanupFailures);
+			TryDispose(texture, ref cleanupFailures);
+
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, creationException);
+				throw new AggregateException(
+					$"UI background texture creation failed for '{fullPath}', and one or more partial resources could not be disposed.",
+					cleanupFailures);
+			}
+
 			throw;
 		}
 	}
@@ -702,9 +755,26 @@ public sealed class UIRenderer : IDisposable
 			_textureLayout,
 			_sampler);
 
-		_fontAtlases.Add(cacheKey, atlas);
+		try
+		{
+			_fontAtlases.Add(cacheKey, atlas);
+			return atlas;
+		}
+		catch (Exception registrationException)
+		{
+			List<Exception>? cleanupFailures = null;
+			TryDispose(atlas, ref cleanupFailures);
 
-		return atlas;
+			if (cleanupFailures is { Count: > 0 })
+			{
+				cleanupFailures.Insert(0, registrationException);
+				throw new AggregateException(
+					"Font atlas cache registration failed and the created atlas could not be fully disposed.",
+					cleanupFailures);
+			}
+
+			throw;
+		}
 	}
 
 	private DrawBatch BeginBatch(ResourceSet resources)
@@ -791,7 +861,26 @@ public sealed class UIRenderer : IDisposable
 
 		DeviceBuffer newBuffer = CreateVertexBuffer(capacity);
 
-		_vertexBuffer.Dispose();
+		try
+		{
+			_vertexBuffer.Dispose();
+		}
+		catch (Exception disposalException)
+		{
+			try
+			{
+				newBuffer.Dispose();
+			}
+			catch (Exception cleanupException)
+			{
+				throw new AggregateException(
+					"Replacing the UI vertex buffer failed and the replacement buffer could not be disposed.",
+					disposalException,
+					cleanupException);
+			}
+
+			throw;
+		}
 
 		_vertexBuffer = newBuffer;
 		_vertexCapacity = capacity;
@@ -811,30 +900,56 @@ public sealed class UIRenderer : IDisposable
 			return;
 
 		_disposed = true;
+		List<Exception>? failures = null;
 
 		foreach (UIFontAtlas atlas in _fontAtlases.Values)
-			atlas.Dispose();
-
+			TryDispose(atlas, ref failures);
 		_fontAtlases.Clear();
 
 		foreach (CachedTexture texture in _backgroundTextures.Values)
-			texture.Dispose();
-
+			TryDispose(texture, ref failures);
 		_backgroundTextures.Clear();
 
-		_whiteResourceSet.Dispose();
-		_whiteTexture.Dispose();
-
-		_pipeline.Dispose();
-		_vertexBuffer.Dispose();
-
-		_sampler.Dispose();
-		_textureLayout.Dispose();
+		TryDispose(_whiteResourceSet, ref failures);
+		TryDispose(_whiteTexture, ref failures);
+		TryDispose(_pipeline, ref failures);
+		TryDispose(_vertexBuffer, ref failures);
+		TryDispose(_sampler, ref failures);
+		TryDispose(_textureLayout, ref failures);
 
 		foreach (Shader shader in _shaders)
-			shader.Dispose();
+			TryDispose(shader, ref failures);
 
 		_batches.Clear();
 		_vertices = Array.Empty<UIVertex>();
+		ThrowCleanupFailures("One or more UI renderer resources failed to dispose.", failures);
+	}
+
+	private static void TryDispose(
+		IDisposable? resource,
+		ref List<Exception>? failures)
+	{
+		if (resource is null)
+			return;
+
+		try
+		{
+			resource.Dispose();
+		}
+		catch (Exception exception)
+		{
+			(failures ??= []).Add(exception);
+		}
+	}
+
+	private static void ThrowCleanupFailures(
+		string message,
+		List<Exception>? failures)
+	{
+		if (failures is { Count: 1 })
+			throw failures[0];
+
+		if (failures is { Count: > 1 })
+			throw new AggregateException(message, failures);
 	}
 }

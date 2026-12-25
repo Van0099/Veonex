@@ -128,6 +128,13 @@ internal sealed class Diagnostics
 		private int _maximumVisibleInstanceCount;
 		private int _maximumDrawCallCount;
 		private int _maximumMeshCacheCount;
+		private int _maximumLiveMeshResourceCount;
+		private int _maximumLiveGpuMeshBufferCount;
+		private long _maximumEstimatedGpuMeshBytes;
+		private int _maximumMeshBoundsCacheEntryCount;
+		private int _maximumPendingGpuDisposalCount;
+		private int _maximumPendingGpuBufferCount;
+		private long _maximumPendingGpuDisposalBytes;
 		private int _maximumMaterialCacheCount;
 		private int _maximumTextureCacheCount;
 
@@ -217,6 +224,27 @@ internal sealed class Diagnostics
 			_maximumMeshCacheCount = Math.Max(
 				_maximumMeshCacheCount,
 				statistics.MeshCacheCount);
+			_maximumLiveMeshResourceCount = Math.Max(
+				_maximumLiveMeshResourceCount,
+				statistics.LiveMeshResourceCount);
+			_maximumLiveGpuMeshBufferCount = Math.Max(
+				_maximumLiveGpuMeshBufferCount,
+				statistics.LiveGpuMeshBufferCount);
+			_maximumEstimatedGpuMeshBytes = Math.Max(
+				_maximumEstimatedGpuMeshBytes,
+				statistics.EstimatedAllocatedGpuMeshBytes);
+			_maximumMeshBoundsCacheEntryCount = Math.Max(
+				_maximumMeshBoundsCacheEntryCount,
+				statistics.MeshBoundsCacheEntryCount);
+			_maximumPendingGpuDisposalCount = Math.Max(
+				_maximumPendingGpuDisposalCount,
+				statistics.PendingGpuDisposalCount);
+			_maximumPendingGpuBufferCount = Math.Max(
+				_maximumPendingGpuBufferCount,
+				statistics.PendingGpuBufferCount);
+			_maximumPendingGpuDisposalBytes = Math.Max(
+				_maximumPendingGpuDisposalBytes,
+				statistics.PendingGpuDisposalBytes);
 			_maximumMaterialCacheCount = Math.Max(
 				_maximumMaterialCacheCount,
 				statistics.MaterialCacheCount);
@@ -237,7 +265,15 @@ internal sealed class Diagnostics
 				$"Batches: {statistics.OpaqueBatchCount + statistics.TransparentBatchCount} | " +
 				$"Instances: {statistics.VisibleInstanceCount} | " +
 				$"Shadows: {(statistics.ShadowsUsed ? "On" : "Off")} | " +
-				$"Hi-Z: {(statistics.OcclusionCullingUsed ? "On" : "Off")}";
+				$"Hi-Z: {(statistics.OcclusionCullingUsed ? "On" : "Off")}\n" +
+				$"Mesh GPU: live {statistics.LiveMeshResourceCount}, {statistics.LiveGpuMeshBufferCount} buffers, " +
+				$"~{statistics.EstimatedAllocatedGpuMeshBytes / (1024.0 * 1024.0):F1} MiB | " +
+				$"pending {statistics.PendingGpuDisposalCount}, " +
+				$"~{statistics.PendingGpuDisposalBytes / (1024.0 * 1024.0):F1} MiB\n" +
+				$"Mesh lifetime: acquire {statistics.MeshResourceAcquireCount}, " +
+				$"release {statistics.MeshResourceReleaseCount} | " +
+				$"bounds {statistics.MeshBoundsCacheEntryCount} (released {statistics.MeshBoundsCacheReleaseCount}) | " +
+				$"cache hit/miss {statistics.MeshCacheHitCount}/{statistics.MeshCacheMissCount}";
 		}
 
 		public void Save()
@@ -258,7 +294,7 @@ internal sealed class Diagnostics
 
 			var report = new
 			{
-				schemaVersion = 1,
+				schemaVersion = 2,
 				session = new
 				{
 					startedAt = _startedAt,
@@ -325,6 +361,13 @@ internal sealed class Diagnostics
 					visibleInstances = _maximumVisibleInstanceCount,
 					drawCalls = _maximumDrawCallCount,
 					meshCacheEntries = _maximumMeshCacheCount,
+					liveMeshResources = _maximumLiveMeshResourceCount,
+					liveGpuMeshBuffers = _maximumLiveGpuMeshBufferCount,
+					estimatedAllocatedGpuMeshBytes = _maximumEstimatedGpuMeshBytes,
+					meshBoundsCacheEntries = _maximumMeshBoundsCacheEntryCount,
+					pendingGpuDisposals = _maximumPendingGpuDisposalCount,
+					pendingGpuBuffers = _maximumPendingGpuBufferCount,
+					pendingGpuDisposalBytes = _maximumPendingGpuDisposalBytes,
 					materialCacheEntries = _maximumMaterialCacheCount,
 					textureCacheEntries = _maximumTextureCacheCount
 				},
@@ -354,6 +397,18 @@ internal sealed class Diagnostics
 					_lastFrame.OpaqueDrawCalls,
 					_lastFrame.TransparentDrawCalls,
 					_lastFrame.MeshCacheCount,
+					_lastFrame.LiveMeshResourceCount,
+					_lastFrame.LiveGpuMeshBufferCount,
+					_lastFrame.EstimatedAllocatedGpuMeshBytes,
+					_lastFrame.MeshBoundsCacheEntryCount,
+					_lastFrame.MeshBoundsCacheReleaseCount,
+					_lastFrame.PendingGpuDisposalCount,
+					_lastFrame.PendingGpuBufferCount,
+					_lastFrame.PendingGpuDisposalBytes,
+					_lastFrame.MeshResourceAcquireCount,
+					_lastFrame.MeshResourceReleaseCount,
+					_lastFrame.MeshCacheHitCount,
+					_lastFrame.MeshCacheMissCount,
 					_lastFrame.MaterialCacheCount,
 					_lastFrame.TextureCacheCount,
 					_lastFrame.InstanceBufferCapacity,
@@ -365,6 +420,8 @@ internal sealed class Diagnostics
 				{
 					"All timings are CPU-side measurements.",
 					"SubmitCommands and SwapBuffers measure CPU call duration, not GPU execution time.",
+					"Estimated GPU mesh bytes are the sum of requested buffer sizes, not physical driver memory usage.",
+					"Pending GPU disposal metrics include resources awaiting completion of their last using submission.",
 					"FramePreparation includes SceneCollection, TransparentSort and InstancePacking; these breakdown values must not be added to FramePreparation.",
 					"Renderer FPS is calculated from recorded RenderFrame calls over the diagnostics session duration."
 				}

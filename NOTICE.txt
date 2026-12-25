@@ -1,4 +1,4 @@
-Veonex Engine
+Veonex
 Copyright 2026 Van009
 
 Veonex is licensed under the Apache License, Version 2.0.

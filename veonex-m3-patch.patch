@@ -1,0 +1,4032 @@
+diff --git a/docs/architecture/lifecycle.md b/docs/architecture/lifecycle.md
+index df8e019..93a16b4 100644
+--- a/docs/architecture/lifecycle.md
++++ b/docs/architecture/lifecycle.md
+@@ -387,11 +387,39 @@ For example, `MeshRenderer` stores references to `Mesh` and `Material`. Removing
+ 
+ Mesh and GPU resource lifetime is a separate resource-ownership concern addressed by the renderer/resource ownership workstream.
+ 
+-## 11. UI lifecycle comparison
++## 11. Mesh and renderer resource ownership
++
++`MeshRenderer` owns one logical reference to the `Mesh` assigned to its `Mesh` property. This reference is independent of ordinary managed references held by application code.
++
++- Assigning a different mesh acquires the new mesh before releasing the previous mesh.
++- Assigning the same mesh again is a no-op.
++- Assigning `null`, removing `MeshRenderer`, or removing its Entity releases the renderer's reference.
++- Multiple renderers may reference the same mesh. The mesh's final-release notification is raised only when the last renderer reference is released.
++- A `Mesh` strongly references its `MeshData`. `MeshData` retains the arrays supplied to its constructor; it does not copy them or implement explicit disposal. The application may also retain the `Mesh` independently of any renderer.
++
++The renderer owns the GPU `MeshBuffer` independently from the managed `MeshData`:
++
++1. The GPU mesh cache creates one resource for a mesh on first use and shares it across renderers.
++2. The final renderer release moves the GPU resource from the live cache to a pending-disposal cache. A later acquire can restore the same resource before it is destroyed.
++3. Every submitted frame that used a mesh is associated with a monotonically increasing submission serial and a GPU fence.
++4. A pending resource is disposed only after the fence for its last using submission has completed. Pending-resource pressure (16 resources, 64 MiB estimated bytes, or 120 frames) may cause the renderer to wait for the required fence to reclaim resources.
++5. Renderer shutdown waits for GPU idle before disposing the remaining mesh resources and frame fences.
++
++The renderer keeps at most three frame submissions in flight. Fence completion, rather than `SwapBuffers()`, is the condition used for mesh-buffer destruction.
++
++`SceneCollector` subscribes to the mesh's final-release notification while it has bounds metadata for that mesh. It removes the bounds entry and mesh-keyed opaque, transparent, and shadow batches when the final reference is released. Release callbacks only enqueue work; cache mutation happens on the renderer thread, including frames where the window's render target is temporarily unavailable.
++
++GPU byte diagnostics sum the requested sizes of mesh vertex/index buffers. They are estimates of buffer allocation size, not measurements of physical GPU memory committed by the driver. Pending-disposal metrics report resources whose last using submission has not yet completed. Resource, buffer, and bounds-entry counters are logical cache counts.
++
++The current cache is keyed by mesh identity. `MeshData` exposes its backing arrays, and mutating those arrays after renderer residency does not invalidate or rebuild the cached GPU buffers or bounds. Treat mesh geometry as immutable while it is in use; versioned geometry updates are a separate unresolved API decision.
++
++This contract covers mesh buffers and mesh bounds metadata. It does not establish ownership or eviction policy for material, texture, shader, or descriptor caches.
++
++## 12. UI lifecycle comparison
+ 
+ `Veonex.UI.Element` and `Veonex.UI.UIModule` use a related owner/module pattern, but they do not implement the same lifecycle contract as Core. The differences below describe the currently inspected UI code and should not be mistaken for Core guarantees.
+ 
+-### 11.1. UI module attachment and removal
++### 12.1. UI module attachment and removal
+ 
+ `Element.Add(module)` performs the following operations:
+ 
+@@ -405,7 +433,7 @@ If `OnAdded()` throws, the module is removed from the dictionary, `module.Elemen
+ 
+ `Element.Remove<T>()` removes the module from the dictionary before invoking `OnRemoved()`. The `Element` reference remains available during the callback and is set to `null` in `finally`, including when the callback throws.
+ 
+-### 11.2. UI module reuse
++### 12.2. UI module reuse
+ 
+ Unlike Core `Module`, `UIModule` has no explicit `Unattached/Attached/Removing/Removed` state and no terminal `ThrowIfRemoved()` guard.
+ 
+@@ -413,7 +441,7 @@ After a successful removal, the module's `Element` property is set to `null`, so
+ 
+ The `Element` property is declared non-nullable in the source but is assigned `null!` when detached. UI module implementations must therefore treat it as unavailable outside an attachment callback/lifetime.
+ 
+-### 11.3. UI structural mutation and updates
++### 12.3. UI structural mutation and updates
+ 
+ The UI code does not have the Scene lifecycle guard used by Core. UI lifecycle callbacks can perform nested Element/module mutations.
+ 
+@@ -423,13 +451,13 @@ As a result, additions made after a snapshot are not processed by that snapshot,
+ 
+ The supplied UI implementation does not establish a general thread-safety or reentrant-update guarantee.
+ 
+-### 11.4. Element hierarchy
++### 12.4. Element hierarchy
+ 
+ An Element can have at most one parent. `AddChild()` rejects self-parenting, an already-parented child, and hierarchy cycles. `RemoveChild()` and `ClearChildren()` clear the affected children's `Parent` references. A detached child can subsequently be attached elsewhere.
+ 
+ Element hierarchy mutation is separate from Core Scene/Entity ownership. Removing a child from its parent is not equivalent to permanently removing an Entity from a Scene.
+ 
+-## 12. Current limitations
++## 13. Current limitations
+ 
+ The inspected Core lifecycle implementation does not provide:
+ 
+@@ -438,7 +466,7 @@ The inspected Core lifecycle implementation does not provide:
+ - deferred structural mutation;
+ - automatic `OnRemoved()` cleanup after a failed `OnAdded()`;
+ - general thread-safe Scene mutation;
+-- automatic disposal of resources referenced by modules;
++- automatic disposal of arbitrary resources referenced by modules; `MeshRenderer` has the specific mesh-reference contract documented in section 11;
+ - a parent/child Entity hierarchy.
+ 
+ The inspected UI lifecycle does not provide:
+@@ -449,7 +477,7 @@ The inspected UI lifecycle does not provide:
+ 
+ These statements describe current implementation limits, not commitments about future functionality.
+ 
+-## 13. Summary
++## 14. Summary
+ 
+ The Core lifecycle is based on three rules:
+ 
+diff --git a/docs/plans/engine-stabilization-plan.md b/docs/plans/engine-stabilization-plan.md
+index 3b161a4..e9cdf01 100644
+--- a/docs/plans/engine-stabilization-plan.md
++++ b/docs/plans/engine-stabilization-plan.md
+@@ -1,6 +1,6 @@
+ # Veonex Engine Stabilization and Audit Remediation Plan
+ 
+-**Status (2026-12-20):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Ready
++**Status (2026-12-25):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Implemented (verification pending)
+ 
+ ---
+ 
+@@ -154,17 +154,17 @@ The work is divided into milestones. The ordering is intentional: later work dep
+ | M8 | Assets, platform, UI, and repository consistency | Clear paths, package versions, support matrix, and documented limitations | M0; can overlap after M2 design is stable |
+ | M9 | Stabilization verification | Regression, stress, and runtime verification on supported hardware | M1–M8 |
+ 
+-**Current progress (2026-12-20):**
++**Current progress (2026-12-25):**
+ 
+ - M0 — Complete.
+ - M1 — Complete.
+ - M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and final runtime verification are complete.
+-- M3 — Ready. Prerequisites are satisfied; implementation has not started.
++- M3 — Implemented; build, runtime, and end-to-end streaming verification are pending.
+ - M4–M9 — Not started.
+ 
+ M1 and M2 are complete. Mathematics conventions and Core lifecycle contracts are documented and covered by regression tests. The game has been verified after both milestones without visible rendering artifacts.
+ 
+-M3 is the next milestone. It establishes explicit mesh and renderer resource ownership, which is required before reliable streaming resource eviction can be implemented.
++M3 now defines renderer-owned mesh references, shared GPU resource residency, fence-based deferred disposal, bounds-cache eviction, and resource diagnostics. Existing test projects contain focused ownership and cache stress tests. The acceptance item requiring a long-running streamed-world runtime check remains open until verified on the target machine.
+ 
+ ---
+ 
+@@ -594,7 +594,7 @@ All M2 implementation, documentation, regression testing, compatibility review,
+ ## 10. Milestone M3 — Mesh and renderer resource ownership
+ 
+ **Priority:** P0  
+-**Status:** READY — 2026-12-20
++**Status:** IMPLEMENTED — 2026-12-25 (build/runtime verification pending)
+ 
+ **Primary files / areas:**
+ 
+@@ -615,14 +615,14 @@ Current risk: GPU mesh buffers are cached by mesh identity and retained until re
+ 
+ Tasks:
+ 
+-- [ ] Define whether `Mesh` owns CPU `MeshData`, whether a scene/entity owns a `Mesh` reference, or whether the application owns it independently.
+-- [ ] Define how the renderer learns that a mesh is no longer in use.
+-- [ ] Implement an explicit acquire/release or lease/reference-count contract where required.
+-- [ ] Support shared meshes without releasing buffers while another user still references them.
+-- [ ] Add a pending-release state for resources that cannot be destroyed while submitted GPU work may still reference them.
+-- [ ] Dispose GPU buffers only after the relevant in-flight frame/fence condition is satisfied.
+-- [ ] Handle renderer shutdown and partial resource-creation failures.
+-- [ ] Add tests for cache acquisition, sharing, final release, and duplicate release.
++- [x] Define `Mesh`/`MeshData` managed lifetime and the renderer reference contract in `docs/architecture/lifecycle.md`.
++- [x] Notify the renderer on the final `MeshRenderer` reference release.
++- [x] Implement renderer reference counting and a GPU resource cache acquire/release lifecycle.
++- [x] Keep shared mesh resources live until the final renderer reference is released.
++- [x] Move released resources to a pending-disposal state.
++- [x] Retire resources only after the fence for their last using submission has completed.
++- [x] Handle renderer shutdown, partial mesh-buffer creation, and backend initialization failure cleanup.
++- [x] Add tests for cache acquisition, sharing, final release, reacquisition, duplicate release, and repeated release cycles.
+ 
+ The exact mechanism must match the guarantees provided by the current NeoVeldrid/Vulkan integration. Do not assume that immediate disposal is safe merely because the CPU-side object is no longer referenced.
+ 
+@@ -632,11 +632,11 @@ The exact mechanism must match the guarantees provided by the current NeoVeldrid
+ 
+ Tasks:
+ 
+-- [ ] Tie bounds metadata lifetime to the corresponding mesh/resource lifetime, or use another explicitly bounded policy.
+-- [ ] Do not clear the entire bounds cache every frame as a shortcut.
+-- [ ] Ensure shared mesh metadata remains available while the mesh is in use.
+-- [ ] Add counters for live bounds entries and release events.
+-- [ ] Verify that repeated chunk create/unload cycles do not cause monotonic growth.
++- [x] Tie bounds metadata and mesh-keyed batches to final mesh-reference release.
++- [x] Keep bounds entries across frames while their mesh remains referenced.
++- [x] Preserve shared mesh metadata until the final renderer reference is released.
++- [x] Add live bounds-entry and release-event counters.
++- [x] Add 256 repeated mesh create/remove cycles asserting that bounds-cache entries return to zero.
+ 
+ ### 10.3. RENDER-03 — Introduce diagnostics before changing eviction policy
+ 
+@@ -658,10 +658,10 @@ Review renderer construction and resource initialization for partial-failure cle
+ 
+ Tasks:
+ 
+-- [ ] Identify every long-lived object created during backend initialization.
+-- [ ] Ensure a failure halfway through initialization disposes all already-created resources.
+-- [ ] Define ownership transfer when resources are handed to caches or subsystem owners.
+-- [ ] Ensure resource replacement follows the same safe-release policy as ordinary unload.
++- [x] Identify renderer, UI, texture compressor, GPU mesh cache, fence, graphics-device, and SDL-window ownership boundaries.
++- [x] Dispose initialized renderer subsystems and the graphics device/window when backend initialization fails.
++- [x] Make the mesh cache the owner of created `MeshBuffer` instances; subsystem owners dispose their own resources.
++- [x] Route mesh replacement and removal through the same final-reference notification path.
+ 
+ ### 10.5. Related renderer issues to track, not mix into the ownership change
+ 
+@@ -676,13 +676,13 @@ These are valid renderer tasks, but should be separate changes from resource own
+ 
+ ### 10.6. Acceptance criteria
+ 
+-- [ ] A mesh that is no longer referenced can be released without destroying shared resources still in use.
+-- [ ] GPU destruction is deferred safely when required by submitted work.
+-- [ ] CPU bounds metadata is released with the associated mesh lifetime.
+-- [ ] Repeated resource acquire/release cycles leave cache counts bounded.
+-- [ ] Renderer diagnostics distinguish live and pending resources.
+-- [ ] Partial renderer initialization failure does not leak resources.
+-- [ ] Long-running streaming tests show a stable resource count after the loaded area reaches a steady state.
++- [x] A mesh with remaining renderer references stays live; final release queues its resource for retirement.
++- [x] GPU destruction is deferred until the last-use fence completes.
++- [x] CPU bounds metadata and mesh-keyed batches are evicted on final release.
++- [x] Unit stress tests cover 256 resource and bounds-cache acquire/release cycles.
++- [x] Renderer statistics and sandbox JSON/overlay diagnostics expose live, pending, buffer, byte-estimate, bounds, and cache-hit/miss counters.
++- [x] Partial backend initialization and partial mesh-buffer creation have cleanup paths.
++- [ ] Verify on the target machine that a long-running streamed world reaches a stable resource count after the loaded area reaches a steady state.
+ 
+ ---
+ 
+@@ -1140,9 +1140,9 @@ The following sequence defines the implementation backlog. Completed items are r
+ | 3 | Define and implement module detach semantics | `Entity.cs`, `Module.cs`, Core tests | Owner state is valid during/after `OnRemoved()` and on exceptions. | Complete — M2 |
+ | 4 | Make `Scene.Remove()` exception-safe | `Scene.cs`, Core tests | All teardown callbacks are attempted and final state is deterministic. | Complete — M2 |
+ | 5 | Write the Core lifecycle contract documentation | `docs/architecture/lifecycle.md` | Documentation matches the implemented and tested Entity/Module/Scene behavior. | Complete — M2 |
+-| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Next — M3 |
+-| 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | Planned |
+-| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | Planned |
++| 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Complete — M3 |
++| 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | Implemented — M3 verification pending |
++| 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | Implemented — M3 verification pending |
+ | 9 | Make WheatField shutdown await active jobs | `WheatField.cs`, `Terrain.cs`, shutdown path | Dispose cannot race with active generation or disposed dependencies. | Planned |
+ | 10 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. | Planned |
+ | 11 | Make grounded detection gravity-relative | Narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. | Planned |
+@@ -1244,12 +1244,12 @@ The following questions must be answered explicitly during implementation. They
+ 
+ ### Renderer/resources
+ 
+-- [ ] Who owns the CPU `Mesh` object: application, scene, entity, asset, or an explicit shared handle?
+-- [ ] How is shared mesh usage counted?
+-- [ ] Which GPU completion primitive determines when a resource can be destroyed?
+-- [ ] Are resource caches allowed to retain unused entries temporarily, and what is the upper bound/eviction policy?
+-- [ ] Which resource statistics are exact, and which are estimates?
+-- [ ] Is a separate render snapshot needed now, or can it wait until after phase contracts are established?
++- [x] Who owns the CPU `Mesh` object: application, scene, entity, asset, or an explicit shared handle? **Resolved for the current API:** application/content code creates and retains the managed `Mesh`; each `MeshRenderer` owns one logical renderer reference. `Mesh` strongly retains `MeshData`; renderer references govern GPU residency, not managed object disposal.
++- [x] How is shared mesh usage counted? **Resolved:** an atomic reference count on `Mesh`, incremented/released by `MeshRenderer.Mesh` assignment and module removal.
++- [x] Which GPU completion primitive determines when a resource can be destroyed? **Resolved:** a `Fence` attached to each submitted frame; retirement waits for the last-use submission serial to complete.
++- [x] Are resource caches allowed to retain unused entries temporarily, and what is the upper bound/eviction policy? **Resolved:** released resources may remain pending until their last-use fence completes; pressure thresholds are 16 resources, 64 MiB estimated bytes, or 120 render frames, after which the renderer waits for the required submission.
++- [x] Which resource statistics are exact, and which are estimates? **Resolved:** cache/resource/buffer/bounds counts are logical counts; GPU mesh bytes sum requested buffer sizes and are explicitly estimates, not driver-reported physical memory.
++- [x] Is a separate render snapshot needed now, or can it wait until after phase contracts are established? **Deferred:** current Scene traversal/collection remains synchronous; a snapshot is not introduced as part of M3.
+ 
+ ### Streaming
+ 
+@@ -1310,12 +1310,12 @@ The stabilization effort is complete when the following conditions are satisfied
+ 
+ ### Resources and rendering
+ 
+-- [ ] Mesh/resource ownership and sharing are explicit.
+-- [ ] GPU mesh resources can be released after their final owner is gone.
+-- [ ] GPU destruction is safe with respect to in-flight work.
+-- [ ] CPU bounds metadata is bounded and follows mesh lifetime.
+-- [ ] Renderer diagnostics expose live and pending resources.
+-- [ ] Long streaming sessions do not create unbounded renderer cache growth.
++- [x] Mesh/resource ownership and sharing are explicit.
++- [x] GPU mesh resources can be released after their final owner is gone.
++- [x] GPU destruction is deferred until the last-use submission fence completes.
++- [x] CPU bounds metadata is evicted with the final mesh reference.
++- [x] Renderer diagnostics expose live and pending resources.
++- [ ] Long streaming sessions do not create unbounded renderer cache growth (target-machine runtime verification pending).
+ - [ ] Shader/material ABI and transparency limitations are documented.
+ 
+ ### Streaming and asynchronous work
+diff --git a/game/Veonex.Game/Diagnostics.cs b/game/Veonex.Game/Diagnostics.cs
+index a7083a3..de72702 100644
+--- a/game/Veonex.Game/Diagnostics.cs
++++ b/game/Veonex.Game/Diagnostics.cs
+@@ -128,6 +128,13 @@ internal sealed class Diagnostics
+ 		private int _maximumVisibleInstanceCount;
+ 		private int _maximumDrawCallCount;
+ 		private int _maximumMeshCacheCount;
++		private int _maximumLiveMeshResourceCount;
++		private int _maximumLiveGpuMeshBufferCount;
++		private long _maximumEstimatedGpuMeshBytes;
++		private int _maximumMeshBoundsCacheEntryCount;
++		private int _maximumPendingGpuDisposalCount;
++		private int _maximumPendingGpuBufferCount;
++		private long _maximumPendingGpuDisposalBytes;
+ 		private int _maximumMaterialCacheCount;
+ 		private int _maximumTextureCacheCount;
+ 
+@@ -217,6 +224,27 @@ internal sealed class Diagnostics
+ 			_maximumMeshCacheCount = Math.Max(
+ 				_maximumMeshCacheCount,
+ 				statistics.MeshCacheCount);
++			_maximumLiveMeshResourceCount = Math.Max(
++				_maximumLiveMeshResourceCount,
++				statistics.LiveMeshResourceCount);
++			_maximumLiveGpuMeshBufferCount = Math.Max(
++				_maximumLiveGpuMeshBufferCount,
++				statistics.LiveGpuMeshBufferCount);
++			_maximumEstimatedGpuMeshBytes = Math.Max(
++				_maximumEstimatedGpuMeshBytes,
++				statistics.EstimatedAllocatedGpuMeshBytes);
++			_maximumMeshBoundsCacheEntryCount = Math.Max(
++				_maximumMeshBoundsCacheEntryCount,
++				statistics.MeshBoundsCacheEntryCount);
++			_maximumPendingGpuDisposalCount = Math.Max(
++				_maximumPendingGpuDisposalCount,
++				statistics.PendingGpuDisposalCount);
++			_maximumPendingGpuBufferCount = Math.Max(
++				_maximumPendingGpuBufferCount,
++				statistics.PendingGpuBufferCount);
++			_maximumPendingGpuDisposalBytes = Math.Max(
++				_maximumPendingGpuDisposalBytes,
++				statistics.PendingGpuDisposalBytes);
+ 			_maximumMaterialCacheCount = Math.Max(
+ 				_maximumMaterialCacheCount,
+ 				statistics.MaterialCacheCount);
+@@ -237,7 +265,15 @@ internal sealed class Diagnostics
+ 				$"Batches: {statistics.OpaqueBatchCount + statistics.TransparentBatchCount} | " +
+ 				$"Instances: {statistics.VisibleInstanceCount} | " +
+ 				$"Shadows: {(statistics.ShadowsUsed ? "On" : "Off")} | " +
+-				$"Hi-Z: {(statistics.OcclusionCullingUsed ? "On" : "Off")}";
++				$"Hi-Z: {(statistics.OcclusionCullingUsed ? "On" : "Off")}\n" +
++				$"Mesh GPU: live {statistics.LiveMeshResourceCount}, {statistics.LiveGpuMeshBufferCount} buffers, " +
++				$"~{statistics.EstimatedAllocatedGpuMeshBytes / (1024.0 * 1024.0):F1} MiB | " +
++				$"pending {statistics.PendingGpuDisposalCount}, " +
++				$"~{statistics.PendingGpuDisposalBytes / (1024.0 * 1024.0):F1} MiB\n" +
++				$"Mesh lifetime: acquire {statistics.MeshResourceAcquireCount}, " +
++				$"release {statistics.MeshResourceReleaseCount} | " +
++				$"bounds {statistics.MeshBoundsCacheEntryCount} (released {statistics.MeshBoundsCacheReleaseCount}) | " +
++				$"cache hit/miss {statistics.MeshCacheHitCount}/{statistics.MeshCacheMissCount}";
+ 		}
+ 
+ 		public void Save()
+@@ -258,7 +294,7 @@ internal sealed class Diagnostics
+ 
+ 			var report = new
+ 			{
+-				schemaVersion = 1,
++				schemaVersion = 2,
+ 				session = new
+ 				{
+ 					startedAt = _startedAt,
+@@ -325,6 +361,13 @@ internal sealed class Diagnostics
+ 					visibleInstances = _maximumVisibleInstanceCount,
+ 					drawCalls = _maximumDrawCallCount,
+ 					meshCacheEntries = _maximumMeshCacheCount,
++					liveMeshResources = _maximumLiveMeshResourceCount,
++					liveGpuMeshBuffers = _maximumLiveGpuMeshBufferCount,
++					estimatedAllocatedGpuMeshBytes = _maximumEstimatedGpuMeshBytes,
++					meshBoundsCacheEntries = _maximumMeshBoundsCacheEntryCount,
++					pendingGpuDisposals = _maximumPendingGpuDisposalCount,
++					pendingGpuBuffers = _maximumPendingGpuBufferCount,
++					pendingGpuDisposalBytes = _maximumPendingGpuDisposalBytes,
+ 					materialCacheEntries = _maximumMaterialCacheCount,
+ 					textureCacheEntries = _maximumTextureCacheCount
+ 				},
+@@ -354,6 +397,18 @@ internal sealed class Diagnostics
+ 					_lastFrame.OpaqueDrawCalls,
+ 					_lastFrame.TransparentDrawCalls,
+ 					_lastFrame.MeshCacheCount,
++					_lastFrame.LiveMeshResourceCount,
++					_lastFrame.LiveGpuMeshBufferCount,
++					_lastFrame.EstimatedAllocatedGpuMeshBytes,
++					_lastFrame.MeshBoundsCacheEntryCount,
++					_lastFrame.MeshBoundsCacheReleaseCount,
++					_lastFrame.PendingGpuDisposalCount,
++					_lastFrame.PendingGpuBufferCount,
++					_lastFrame.PendingGpuDisposalBytes,
++					_lastFrame.MeshResourceAcquireCount,
++					_lastFrame.MeshResourceReleaseCount,
++					_lastFrame.MeshCacheHitCount,
++					_lastFrame.MeshCacheMissCount,
+ 					_lastFrame.MaterialCacheCount,
+ 					_lastFrame.TextureCacheCount,
+ 					_lastFrame.InstanceBufferCapacity,
+@@ -365,6 +420,8 @@ internal sealed class Diagnostics
+ 				{
+ 					"All timings are CPU-side measurements.",
+ 					"SubmitCommands and SwapBuffers measure CPU call duration, not GPU execution time.",
++					"Estimated GPU mesh bytes are the sum of requested buffer sizes, not physical driver memory usage.",
++					"Pending GPU disposal metrics include resources awaiting completion of their last using submission.",
+ 					"FramePreparation includes SceneCollection, TransparentSort and InstancePacking; these breakdown values must not be added to FramePreparation.",
+ 					"Renderer FPS is calculated from recorded RenderFrame calls over the diagnostics session duration."
+ 				}
+diff --git a/src/Veonex.Core/Meshes/Mesh.cs b/src/Veonex.Core/Meshes/Mesh.cs
+index d5a1828..0baa1d3 100644
+--- a/src/Veonex.Core/Meshes/Mesh.cs
++++ b/src/Veonex.Core/Meshes/Mesh.cs
+@@ -1,13 +1,22 @@
+-﻿namespace Veonex.Core;
++namespace Veonex.Core;
+ 
+ public sealed class Mesh
+ {
++    private int _referenceCount;
++
+     public Guid Id { get; }
+ 
+     public string Name { get; set; }
+ 
++    /// <summary>
++    /// CPU geometry owned by this Mesh object. The managed data remains alive while
++    /// the Mesh itself is reachable; renderer references only control GPU residency.
++    /// </summary>
+     public MeshData Data { get; }
+ 
++    internal int ReferenceCount => Volatile.Read(ref _referenceCount);
++
++    internal event Action<Mesh>? LastReferenceReleased;
+ 
+     public Mesh(
+         string name,
+@@ -24,7 +33,31 @@ public sealed class Mesh
+         Data = data;
+     }
+ 
++    internal void AcquireReference()
++    {
++        int newCount = Interlocked.Increment(ref _referenceCount);
++        if (newCount <= 0)
++        {
++            Interlocked.Decrement(ref _referenceCount);
++            throw new InvalidOperationException(
++                $"Mesh {Id} reference count overflowed.");
++        }
++    }
++
++    internal void ReleaseReference()
++    {
++        int newCount = Interlocked.Decrement(ref _referenceCount);
++        if (newCount < 0)
++        {
++            Interlocked.Increment(ref _referenceCount);
++            throw new InvalidOperationException(
++                $"Mesh {Id} was released without a matching reference acquisition.");
++        }
++
++        if (newCount == 0)
++            LastReferenceReleased?.Invoke(this);
++    }
+ 
+     public override string ToString()
+         => $"{Name} ({Id})";
+-}
+\ No newline at end of file
++}
+diff --git a/src/Veonex.Core/Modules/MeshRenderer.cs b/src/Veonex.Core/Modules/MeshRenderer.cs
+index b1fa1f4..c48dfa8 100644
+--- a/src/Veonex.Core/Modules/MeshRenderer.cs
++++ b/src/Veonex.Core/Modules/MeshRenderer.cs
+@@ -16,7 +16,15 @@ public sealed class MeshRenderer : Module
+         set
+         {
+             ThrowIfRemoved();
++
++            if (ReferenceEquals(_mesh, value))
++                return;
++
++            value?.AcquireReference();
++
++            Mesh? previous = _mesh;
+             _mesh = value;
++            previous?.ReleaseReference();
+         }
+     }
+ 
+@@ -56,4 +64,12 @@ public sealed class MeshRenderer : Module
+                 "MeshRenderer requires Transform module.");
+         }
+     }
++
++    public override void OnRemoved()
++    {
++        Mesh? mesh = _mesh;
++        _mesh = null;
++        _material = null;
++        mesh?.ReleaseReference();
++    }
+ }
+diff --git a/src/Veonex.Core/Veonex.Core.csproj b/src/Veonex.Core/Veonex.Core.csproj
+index 009b297..b750896 100644
+--- a/src/Veonex.Core/Veonex.Core.csproj
++++ b/src/Veonex.Core/Veonex.Core.csproj
+@@ -1,4 +1,4 @@
+-﻿<Project Sdk="Microsoft.NET.Sdk">
++<Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+     <TargetFramework>net11.0</TargetFramework>
+@@ -8,6 +8,8 @@
+ 
+   <ItemGroup>
+     <ProjectReference Include="..\Veonex.Mathematics\Veonex.Mathematics.csproj" />
++    <InternalsVisibleTo Include="Veonex.Render" />
++    <InternalsVisibleTo Include="Veonex.Core.Tests" />
+   </ItemGroup>
+ 
+ </Project>
+diff --git a/src/Veonex.Render/Diagnostics/RenderDiagnostics.cs b/src/Veonex.Render/Diagnostics/RenderDiagnostics.cs
+index b4fe58e..6909b6e 100644
+--- a/src/Veonex.Render/Diagnostics/RenderDiagnostics.cs
++++ b/src/Veonex.Render/Diagnostics/RenderDiagnostics.cs
+@@ -1,4 +1,4 @@
+-﻿
++
+ #if VEONEX_RENDER_DIAGNOSTICS
+ using System.Diagnostics;
+ using Veonex.Render.Diagnostics;
+@@ -39,6 +39,19 @@ internal readonly struct RenderDiagnosticsFrame
+ 	public int TransparentDrawCalls { get; init; }
+ 
+ 	public int MeshCacheCount { get; init; }
++	public int LiveMeshResourceCount { get; init; }
++	public int LiveGpuMeshBufferCount { get; init; }
++	public long EstimatedAllocatedGpuMeshBytes { get; init; }
++	public int MeshBoundsCacheEntryCount { get; init; }
++	public long MeshBoundsCacheReleaseCount { get; init; }
++	public int PendingGpuDisposalCount { get; init; }
++	public int PendingGpuBufferCount { get; init; }
++	public long PendingGpuDisposalBytes { get; init; }
++	public long MeshResourceAcquireCount { get; init; }
++	public long MeshResourceReleaseCount { get; init; }
++	public long MeshCacheHitCount { get; init; }
++	public long MeshCacheMissCount { get; init; }
++
+ 	public int MaterialCacheCount { get; init; }
+ 	public int TextureCacheCount { get; init; }
+ 
+@@ -142,6 +155,18 @@ internal sealed class RenderDiagnostics
+ 			TransparentDrawCalls = frame.TransparentDrawCalls,
+ 
+ 			MeshCacheCount = frame.MeshCacheCount,
++			LiveMeshResourceCount = frame.LiveMeshResourceCount,
++			LiveGpuMeshBufferCount = frame.LiveGpuMeshBufferCount,
++			EstimatedAllocatedGpuMeshBytes = frame.EstimatedAllocatedGpuMeshBytes,
++			MeshBoundsCacheEntryCount = frame.MeshBoundsCacheEntryCount,
++			MeshBoundsCacheReleaseCount = frame.MeshBoundsCacheReleaseCount,
++			PendingGpuDisposalCount = frame.PendingGpuDisposalCount,
++			PendingGpuBufferCount = frame.PendingGpuBufferCount,
++			PendingGpuDisposalBytes = frame.PendingGpuDisposalBytes,
++			MeshResourceAcquireCount = frame.MeshResourceAcquireCount,
++			MeshResourceReleaseCount = frame.MeshResourceReleaseCount,
++			MeshCacheHitCount = frame.MeshCacheHitCount,
++			MeshCacheMissCount = frame.MeshCacheMissCount,
+ 			MaterialCacheCount = frame.MaterialCacheCount,
+ 			TextureCacheCount = frame.TextureCacheCount,
+ 
+diff --git a/src/Veonex.Render/Diagnostics/RenderStatistics.cs b/src/Veonex.Render/Diagnostics/RenderStatistics.cs
+index 4a14d7d..1aeecce 100644
+--- a/src/Veonex.Render/Diagnostics/RenderStatistics.cs
++++ b/src/Veonex.Render/Diagnostics/RenderStatistics.cs
+@@ -45,6 +45,20 @@ public struct RenderStatistics
+ 	public int TransparentDrawCalls { get; internal set; }
+ 
+ 	public int MeshCacheCount { get; internal set; }
++	public int LiveMeshResourceCount { get; internal set; }
++	public int LiveGpuMeshBufferCount { get; internal set; }
++	/// <summary>Sum of requested GPU buffer sizes; this is an allocation estimate.</summary>
++	public long EstimatedAllocatedGpuMeshBytes { get; internal set; }
++	public int MeshBoundsCacheEntryCount { get; internal set; }
++	public long MeshBoundsCacheReleaseCount { get; internal set; }
++	public int PendingGpuDisposalCount { get; internal set; }
++	public int PendingGpuBufferCount { get; internal set; }
++	/// <summary>Estimated bytes belonging to resources waiting for safe disposal.</summary>
++	public long PendingGpuDisposalBytes { get; internal set; }
++	public long MeshResourceAcquireCount { get; internal set; }
++	public long MeshResourceReleaseCount { get; internal set; }
++	public long MeshCacheHitCount { get; internal set; }
++	public long MeshCacheMissCount { get; internal set; }
+ 	public int MaterialCacheCount { get; internal set; }
+ 	public int TextureCacheCount { get; internal set; }
+ 
+diff --git a/src/Veonex.Render/MeshBuffer.cs b/src/Veonex.Render/MeshBuffer.cs
+index 9d1a7ce..98438a0 100644
+--- a/src/Veonex.Render/MeshBuffer.cs
++++ b/src/Veonex.Render/MeshBuffer.cs
+@@ -4,39 +4,78 @@ namespace Veonex.Render;
+ 
+ public sealed class MeshBuffer : IDisposable
+ {
++    private bool _disposed;
++
+     public DeviceBuffer PositionBuffer { get; }
+     public DeviceBuffer? NormalBuffer { get; }
+     public DeviceBuffer? UVBuffer { get; }
+     public DeviceBuffer IndexBuffer { get; }
+ 
+-
+     public uint IndexCount { get; }
+ 
++    /// <summary>
++    /// Sum of the requested buffer sizes. This is an allocation estimate, not a
++    /// measurement of the physical GPU memory committed by the driver.
++    /// </summary>
++    public long EstimatedAllocatedBytes { get; }
++
++    public int BufferCount =>
++        2 + (NormalBuffer is null ? 0 : 1) + (UVBuffer is null ? 0 : 1);
+ 
+     public MeshBuffer(
+         DeviceBuffer positionBuffer,
+         DeviceBuffer indexBuffer,
+         uint indexCount,
+         DeviceBuffer? normalBuffer = null,
+-        DeviceBuffer? uvBuffer = null)
++        DeviceBuffer? uvBuffer = null,
++        long estimatedAllocatedBytes = 0)
+     {
+-        PositionBuffer = positionBuffer;
+-
+-        IndexBuffer = indexBuffer;
++        PositionBuffer = positionBuffer ?? throw new ArgumentNullException(nameof(positionBuffer));
++        IndexBuffer = indexBuffer ?? throw new ArgumentNullException(nameof(indexBuffer));
+         IndexCount = indexCount;
+-
+         NormalBuffer = normalBuffer;
+         UVBuffer = uvBuffer;
++        EstimatedAllocatedBytes = estimatedAllocatedBytes;
+     }
+ 
+-
+     public void Dispose()
+     {
+-        PositionBuffer.Dispose();
++        if (_disposed)
++            return;
+ 
+-        NormalBuffer?.Dispose();
+-        UVBuffer?.Dispose();
++        _disposed = true;
++
++        List<Exception>? failures = null;
++        TryDispose(PositionBuffer, ref failures);
++        TryDispose(NormalBuffer, ref failures);
++        TryDispose(UVBuffer, ref failures);
++        TryDispose(IndexBuffer, ref failures);
++
++        if (failures is { Count: 1 })
++            throw failures[0];
++
++        if (failures is { Count: > 1 })
++        {
++            throw new AggregateException(
++                "One or more mesh buffers failed to dispose.",
++                failures);
++        }
++    }
++
++    private static void TryDispose(
++        DeviceBuffer? buffer,
++        ref List<Exception>? failures)
++    {
++        if (buffer is null)
++            return;
+ 
+-        IndexBuffer.Dispose();
++        try
++        {
++            buffer.Dispose();
++        }
++        catch (Exception exception)
++        {
++            (failures ??= []).Add(exception);
++        }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/src/Veonex.Render/RenderBackend.cs b/src/Veonex.Render/RenderBackend.cs
+index af97eaa..0601231 100644
+--- a/src/Veonex.Render/RenderBackend.cs
++++ b/src/Veonex.Render/RenderBackend.cs
+@@ -1,4 +1,4 @@
+-
++﻿
+ using NeoVeldrid;
+ using SDL;
+ using System.Numerics;
+@@ -26,6 +26,8 @@ public sealed class WindowParameters
+ 
+ public sealed unsafe class RenderBackend : IDisposable
+ {
++	private readonly record struct SubmittedFrameFence(ulong Serial, Fence Fence);
++
+ 	private readonly WindowParameters _parameters;
+ 	private readonly SDL_Window* _window;
+ 
+@@ -87,9 +89,18 @@ public sealed unsafe class RenderBackend : IDisposable
+ 	private readonly DeviceBuffer _lightingBuffer;
+ 	private readonly ResourceSet _lightingResourceSet;
+ 
+-	private readonly Dictionary<Guid, MeshBuffer> _meshCache = [];
++	private readonly MeshResourceCache<MeshBuffer> _meshCache;
+ 	private readonly Dictionary<Guid, MaterialResources> _materialCache = [];
+ 
++	private readonly Queue<SubmittedFrameFence> _inFlightFrameFences = [];
++	private readonly Dictionary<Guid, Mesh> _meshesUsedThisFrame = [];
++
++	private ulong _submittedFrameSerial;
++	private ulong _completedFrameSerial;
++	private ulong _renderFrameSerial;
++
++	private const int MaximumFramesInFlight = 3;
++
+ 	private readonly Dictionary<string, Texture> _textureCache =
+ 		new(ShaderPathComparer);
+ 
+@@ -280,8 +291,10 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 		public void Dispose()
+ 		{
+-			ResourceSet.Dispose();
+-			Buffer.Dispose();
++			List<Exception>? failures = null;
++			TryDisposeResource(ResourceSet, ref failures);
++			TryDisposeResource(Buffer, ref failures);
++			ThrowCleanupFailures("Material resources failed to dispose.", failures);
+ 		}
+ 	}
+ 
+@@ -312,14 +325,45 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 		public void Dispose()
+ 		{
+-			TransparentPipeline.Dispose();
+-			OpaquePipeline.Dispose();
++			List<Exception>? failures = null;
++			TryDisposeResource(TransparentPipeline, ref failures);
++			TryDisposeResource(OpaquePipeline, ref failures);
+ 
+ 			foreach (Shader shader in Shaders)
+-				shader.Dispose();
++				TryDisposeResource(shader, ref failures);
++
++			ThrowCleanupFailures("Shader program resources failed to dispose.", failures);
++		}
++	}
++
++	private static void TryDisposeResource(
++		IDisposable? resource,
++		ref List<Exception>? failures)
++	{
++		if (resource is null)
++			return;
++
++		try
++		{
++			resource.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
+ 		}
+ 	}
+ 
++	private static void ThrowCleanupFailures(
++		string message,
++		List<Exception>? failures)
++	{
++		if (failures is { Count: 1 })
++			throw failures[0];
++
++		if (failures is { Count: > 1 })
++			throw new AggregateException(message, failures);
++	}
++
+ 	private static readonly StringComparer ShaderPathComparer =
+ 		OperatingSystem.IsWindows()
+ 			? StringComparer.OrdinalIgnoreCase
+@@ -441,364 +485,507 @@ public sealed unsafe class RenderBackend : IDisposable
+ 		if (parameters.Height <= 0)
+ 			throw new ArgumentOutOfRangeException(nameof(parameters.Height));
+ 
+-		_parameters = parameters;
+-
+-		_sceneCollector = new SceneCollector(TextureHasAlpha);
++		try
++		{
++			_parameters = parameters;
+ 
+-		_window = CreateWindow();
++			_sceneCollector = new SceneCollector(TextureHasAlpha);
++			_meshCache = new MeshResourceCache<MeshBuffer>(
++				CreateMeshBuffer,
++				buffer => buffer.EstimatedAllocatedBytes,
++				buffer => buffer.BufferCount);
+ 
+-		(_renderWidth, _renderHeight) = GetWindowPixelSize();
++			_window = CreateWindow();
+ 
+-		_fullscreen = _parameters.Fullscreen;
++			(_renderWidth, _renderHeight) = GetWindowPixelSize();
+ 
+-		_graphicsDevice = CreateGraphicsDevice();
++			_fullscreen = _parameters.Fullscreen;
+ 
+-		_linearSampler = Factory.CreateSampler(
+-			new SamplerDescription(
+-				SamplerAddressMode.Wrap,
+-				SamplerAddressMode.Wrap,
+-				SamplerAddressMode.Wrap,
+-				SamplerFilter.MinLinear_MagLinear_MipLinear,
+-				null,
+-				1,
+-				0,
+-				uint.MaxValue,
+-				0,
+-				SamplerBorderColor.TransparentBlack));
++			_graphicsDevice = CreateGraphicsDevice();
+ 
+-		bool supportsAnisotropy =
+-			_graphicsDevice.Features.SamplerAnisotropy;
++			_linearSampler = Factory.CreateSampler(
++				new SamplerDescription(
++					SamplerAddressMode.Wrap,
++					SamplerAddressMode.Wrap,
++					SamplerAddressMode.Wrap,
++					SamplerFilter.MinLinear_MagLinear_MipLinear,
++					null,
++					1,
++					0,
++					uint.MaxValue,
++					0,
++					SamplerBorderColor.TransparentBlack));
++
++			bool supportsAnisotropy =
++				_graphicsDevice.Features.SamplerAnisotropy;
++
++			_textureSampler = Factory.CreateSampler(
++				new SamplerDescription(
++					SamplerAddressMode.Wrap,
++					SamplerAddressMode.Wrap,
++					SamplerAddressMode.Wrap,
++					supportsAnisotropy
++						? SamplerFilter.Anisotropic
++						: SamplerFilter.MinLinear_MagLinear_MipLinear,
++					null,
++					supportsAnisotropy ? 16u : 1u,
++					0,
++					uint.MaxValue,
++					0,
++					SamplerBorderColor.TransparentBlack));
+ 
+-		_textureSampler = Factory.CreateSampler(
+-			new SamplerDescription(
+-				SamplerAddressMode.Wrap,
+-				SamplerAddressMode.Wrap,
+-				SamplerAddressMode.Wrap,
++			Logger.Info(
++				"Textures",
+ 				supportsAnisotropy
+-					? SamplerFilter.Anisotropic
+-					: SamplerFilter.MinLinear_MagLinear_MipLinear,
+-				null,
+-				supportsAnisotropy ? 16u : 1u,
+-				0,
+-				uint.MaxValue,
+-				0,
+-				SamplerBorderColor.TransparentBlack));
+-
+-		Logger.Info(
+-			"Textures",
+-			supportsAnisotropy
+-				? "Anisotropic filtering enabled (up to 16x)."
+-				: "Anisotropic filtering unavailable; using trilinear filtering.");
+-
+-		_shadowSampler = Factory.CreateSampler(
+-			new SamplerDescription(
+-				SamplerAddressMode.Clamp,
+-				SamplerAddressMode.Clamp,
+-				SamplerAddressMode.Clamp,
+-				SamplerFilter.MinPoint_MagPoint_MipPoint,
+-				null,
+-				1,
++					? "Anisotropic filtering enabled (up to 16x)."
++					: "Anisotropic filtering unavailable; using trilinear filtering.");
++
++			_shadowSampler = Factory.CreateSampler(
++				new SamplerDescription(
++					SamplerAddressMode.Clamp,
++					SamplerAddressMode.Clamp,
++					SamplerAddressMode.Clamp,
++					SamplerFilter.MinPoint_MagPoint_MipPoint,
++					null,
++					1,
++					0,
++					0,
++					0,
++					SamplerBorderColor.TransparentBlack));
++
++			_whiteTexture = Factory.CreateTexture(
++				TextureDescription.Texture2D(
++					1,
++					1,
++					1,
++					1,
++					PixelFormat.R8_G8_B8_A8_UNorm,
++					TextureUsage.Sampled));
++
++			byte[] whitePixel = [255, 255, 255, 255];
++
++			_graphicsDevice.UpdateTexture(
++				_whiteTexture,
++				whitePixel,
+ 				0,
+ 				0,
+ 				0,
+-				SamplerBorderColor.TransparentBlack));
+-
+-		_whiteTexture = Factory.CreateTexture(
+-			TextureDescription.Texture2D(
+-				1,
+ 				1,
+ 				1,
+ 				1,
+-				PixelFormat.R8_G8_B8_A8_UNorm,
+-				TextureUsage.Sampled));
+-
+-		byte[] whitePixel = [255, 255, 255, 255];
+-
+-		_graphicsDevice.UpdateTexture(
+-			_whiteTexture,
+-			whitePixel,
+-			0,
+-			0,
+-			0,
+-			1,
+-			1,
+-			1,
+-			0,
+-			0);
++				0,
++				0);
+ 
+-		(Texture? texture, Framebuffer? framebuffer, bool supported) =
+-			CreateShadowTarget();
++			(Texture? texture, Framebuffer? framebuffer, bool supported) =
++				CreateShadowTarget();
+ 
+-		_shadowTexture = texture;
+-		_shadowFramebuffer = framebuffer;
++			_shadowTexture = texture;
++			_shadowFramebuffer = framebuffer;
+ 
+-		_shadowTextureView = Factory.CreateTextureView(
+-			_shadowTexture ?? _whiteTexture);
++			_shadowTextureView = Factory.CreateTextureView(
++				_shadowTexture ?? _whiteTexture);
+ 
+-		_shadowMapSupported = supported;
++			_shadowMapSupported = supported;
+ 
+-		_commandList = Factory.CreateCommandList();
+-		_textureUploadCommandList = Factory.CreateCommandList();
++			_commandList = Factory.CreateCommandList();
++			_textureUploadCommandList = Factory.CreateCommandList();
+ 
+-		_gpuTextureCompressor = null;
++			_gpuTextureCompressor = null;
+ 
+-		bool supportsCompute =
+-			_graphicsDevice.Features.ComputeShader;
++			bool supportsCompute =
++				_graphicsDevice.Features.ComputeShader;
+ 
+-		bool supportsStructured =
+-			_graphicsDevice.Features.StructuredBuffer;
++			bool supportsStructured =
++				_graphicsDevice.Features.StructuredBuffer;
+ 
+-		bool supportsBc7 =
+-			_graphicsDevice.GetPixelFormatSupport(
+-				PixelFormat.BC7_UNorm,
+-				TextureType.Texture2D,
+-				TextureUsage.Sampled);
++			bool supportsBc7 =
++				_graphicsDevice.GetPixelFormatSupport(
++					PixelFormat.BC7_UNorm,
++					TextureType.Texture2D,
++					TextureUsage.Sampled);
+ 
+-		Logger.Info(
+-			"Textures",
+-			$"GPU BC7 capabilities: Compute={supportsCompute}, " +
+-			$"StructuredBuffer={supportsStructured}, BC7={supportsBc7}");
++			Logger.Info(
++				"Textures",
++				$"GPU BC7 capabilities: Compute={supportsCompute}, " +
++				$"StructuredBuffer={supportsStructured}, BC7={supportsBc7}");
+ 
+-		if (supportsCompute && supportsStructured && supportsBc7)
+-		{
+-			try
++			if (supportsCompute && supportsStructured && supportsBc7)
+ 			{
+-				string bc7shaderPath = Path.Combine(
+-					AppContext.BaseDirectory,
+-					"Shaders",
+-					"BC7Encode.comp");
+-
+-				_gpuTextureCompressor = new GpuTextureCompressor(
+-					Factory,
+-					_graphicsDevice,
+-					bc7shaderPath);
+-
+-				Logger.Info(
+-					"Textures",
+-					"GPU BC7 Mode 6 compression initialized.");
++				try
++				{
++					string bc7shaderPath = Path.Combine(
++						AppContext.BaseDirectory,
++						"Shaders",
++						"BC7Encode.comp");
++
++					_gpuTextureCompressor = new GpuTextureCompressor(
++						Factory,
++						_graphicsDevice,
++						bc7shaderPath);
++
++					Logger.Info(
++						"Textures",
++						"GPU BC7 Mode 6 compression initialized.");
++				}
++				catch (Exception ex)
++				{
++					Logger.Warning(
++						"Textures",
++						$"GPU BC7 initialization failed: {ex.Message}",
++						ex);
++				}
+ 			}
+-			catch (Exception ex)
++			else
+ 			{
+ 				Logger.Warning(
+ 					"Textures",
+-					$"GPU BC7 initialization failed: {ex.Message}",
+-					ex);
++					"GPU BC7 is unavailable. Check device capabilities.");
+ 			}
+-		}
+-		else
+-		{
+-			Logger.Warning(
+-				"Textures",
+-				"GPU BC7 is unavailable. Check device capabilities.");
+-		}
+ 
+-		_cameraLayout = Factory.CreateResourceLayout(
+-			new ResourceLayoutDescription(
+-				new ResourceLayoutElementDescription(
+-					"ViewProjection",
+-					ResourceKind.UniformBuffer,
+-					ShaderStages.Vertex)));
++			_cameraLayout = Factory.CreateResourceLayout(
++				new ResourceLayoutDescription(
++					new ResourceLayoutElementDescription(
++						"ViewProjection",
++						ResourceKind.UniformBuffer,
++						ShaderStages.Vertex)));
+ 
+-		_cameraBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<CameraBuffer>(),
+-				BufferUsage.UniformBuffer));
++			_cameraBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<CameraBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_cameraResourceSet = Factory.CreateResourceSet(
+-			new ResourceSetDescription(
+-				_cameraLayout,
+-				_cameraBuffer));
++			_cameraResourceSet = Factory.CreateResourceSet(
++				new ResourceSetDescription(
++					_cameraLayout,
++					_cameraBuffer));
+ 
+-		_occlusionCameraBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<CameraBuffer>(),
+-				BufferUsage.UniformBuffer));
++			_occlusionCameraBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<CameraBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_occlusionCameraResourceSet = Factory.CreateResourceSet(
+-			new ResourceSetDescription(
+-				_cameraLayout,
+-				_occlusionCameraBuffer));
++			_occlusionCameraResourceSet = Factory.CreateResourceSet(
++				new ResourceSetDescription(
++					_cameraLayout,
++					_occlusionCameraBuffer));
+ 
+-		_shadowCameraBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<CameraBuffer>(),
+-				BufferUsage.UniformBuffer));
++			_shadowCameraBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<CameraBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_shadowCameraResourceSet = Factory.CreateResourceSet(
+-			new ResourceSetDescription(
+-				_cameraLayout,
+-				_shadowCameraBuffer));
++			_shadowCameraResourceSet = Factory.CreateResourceSet(
++				new ResourceSetDescription(
++					_cameraLayout,
++					_shadowCameraBuffer));
+ 
+-		_shadowMatrixBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<CameraBuffer>(),
+-				BufferUsage.UniformBuffer));
++			_shadowMatrixBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<CameraBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_materialLayout = Factory.CreateResourceLayout(
+-			new ResourceLayoutDescription(
+-				new ResourceLayoutElementDescription(
+-					"MaterialColor",
+-					ResourceKind.UniformBuffer,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"AlbedoTexture",
+-					ResourceKind.TextureReadOnly,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"AlbedoSampler",
+-					ResourceKind.Sampler,
+-					ShaderStages.Fragment)));
++			_materialLayout = Factory.CreateResourceLayout(
++				new ResourceLayoutDescription(
++					new ResourceLayoutElementDescription(
++						"MaterialColor",
++						ResourceKind.UniformBuffer,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"AlbedoTexture",
++						ResourceKind.TextureReadOnly,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"AlbedoSampler",
++						ResourceKind.Sampler,
++						ShaderStages.Fragment)));
++
++			_lightingLayout = Factory.CreateResourceLayout(
++				new ResourceLayoutDescription(
++					new ResourceLayoutElementDescription(
++						"LightingBuffer",
++						ResourceKind.UniformBuffer,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"ShadowMap",
++						ResourceKind.TextureReadOnly,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"ShadowSampler",
++						ResourceKind.Sampler,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"ShadowMatrixBuffer",
++						ResourceKind.UniformBuffer,
++						ShaderStages.Vertex)));
++
++			_lightingBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<LightingBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_lightingLayout = Factory.CreateResourceLayout(
+-			new ResourceLayoutDescription(
+-				new ResourceLayoutElementDescription(
+-					"LightingBuffer",
+-					ResourceKind.UniformBuffer,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"ShadowMap",
+-					ResourceKind.TextureReadOnly,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"ShadowSampler",
+-					ResourceKind.Sampler,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"ShadowMatrixBuffer",
+-					ResourceKind.UniformBuffer,
+-					ShaderStages.Vertex)));
++			_lightingResourceSet = Factory.CreateResourceSet(
++				new ResourceSetDescription(
++					_lightingLayout,
++					_lightingBuffer,
++					_shadowTextureView,
++					_shadowSampler,
++					_shadowMatrixBuffer));
++
++			_skyLayout = Factory.CreateResourceLayout(
++				new ResourceLayoutDescription(
++					new ResourceLayoutElementDescription(
++						"SkyBuffer",
++						ResourceKind.UniformBuffer,
++						ShaderStages.Fragment)));
++
++			_skyBuffer = Factory.CreateBuffer(
++				new BufferDescription(
++					(uint)Marshal.SizeOf<SkyBuffer>(),
++					BufferUsage.UniformBuffer));
+ 
+-		_lightingBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<LightingBuffer>(),
+-				BufferUsage.UniformBuffer));
++			_skyResourceSet = Factory.CreateResourceSet(
++				new ResourceSetDescription(
++					_skyLayout,
++					_skyBuffer));
+ 
+-		_lightingResourceSet = Factory.CreateResourceSet(
+-			new ResourceSetDescription(
+-				_lightingLayout,
+-				_lightingBuffer,
+-				_shadowTextureView,
+-				_shadowSampler,
+-				_shadowMatrixBuffer));
++			_defaultShaderPath = ResolveShaderPath("Basic");
+ 
+-		_skyLayout = Factory.CreateResourceLayout(
+-			new ResourceLayoutDescription(
+-				new ResourceLayoutElementDescription(
+-					"SkyBuffer",
+-					ResourceKind.UniformBuffer,
+-					ShaderStages.Fragment)));
++			_ = GetOrCreateShaderProgram(_defaultShaderPath);
+ 
+-		_skyBuffer = Factory.CreateBuffer(
+-			new BufferDescription(
+-				(uint)Marshal.SizeOf<SkyBuffer>(),
+-				BufferUsage.UniformBuffer));
++			string skyShaderPath = Path.Combine(
++				AppContext.BaseDirectory,
++				"Shaders",
++				"Sky.ves");
+ 
+-		_skyResourceSet = Factory.CreateResourceSet(
+-			new ResourceSetDescription(
+-				_skyLayout,
+-				_skyBuffer));
++			_skyShaders = ShaderLoader.Load(
++				Factory,
++				skyShaderPath);
+ 
+-		_defaultShaderPath = ResolveShaderPath("Basic");
++			_skyPipeline = CreateSkyPipeline();
+ 
+-		_ = GetOrCreateShaderProgram(_defaultShaderPath);
++			Logger.Info(
++				"Renderer",
++				"Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
+ 
+-		string skyShaderPath = Path.Combine(
+-			AppContext.BaseDirectory,
+-			"Shaders",
+-			"Sky.ves");
++			_uiRenderer = new UIRenderer(
++				Factory,
++				_graphicsDevice,
++				_graphicsDevice.SwapchainFramebuffer.OutputDescription);
+ 
+-		_skyShaders = ShaderLoader.Load(
+-			Factory,
+-			skyShaderPath);
++			if (_shadowMapSupported)
++			{
++				try
++				{
++					string shadowShaderPath = Path.Combine(
++						AppContext.BaseDirectory,
++						"Shaders",
++						"ShadowDepth.ves");
+ 
+-		_skyPipeline = CreateSkyPipeline();
++					_shadowShaders = ShaderLoader.Load(
++						Factory,
++						shadowShaderPath);
+ 
+-		Logger.Info(
+-			"Renderer",
+-			"Reverse-Z enabled for the main depth buffer (Hi-Z and shadows use forward-Z).");
++					_shadowPipeline = CreateShadowPipeline();
+ 
+-		_uiRenderer = new UIRenderer(
+-			Factory,
+-			_graphicsDevice,
+-			_graphicsDevice.SwapchainFramebuffer.OutputDescription);
++					Logger.Info(
++						"Shadows",
++						$"Directional shadow mapping enabled ({ShadowMapSize}x{ShadowMapSize}).");
++				}
++				catch (Exception ex)
++				{
++					_shadowMapSupported = false;
+ 
+-		if (_shadowMapSupported)
+-		{
+-			try
+-			{
+-				string shadowShaderPath = Path.Combine(
+-					AppContext.BaseDirectory,
+-					"Shaders",
+-					"ShadowDepth.ves");
++					_shadowPipeline?.Dispose();
++					_shadowPipeline = null;
+ 
+-				_shadowShaders = ShaderLoader.Load(
+-					Factory,
+-					shadowShaderPath);
++					if (_shadowShaders != null)
++					{
++						foreach (Shader shader in _shadowShaders)
++							shader.Dispose();
+ 
+-				_shadowPipeline = CreateShadowPipeline();
++						_shadowShaders = null;
++					}
+ 
+-				Logger.Info(
+-					"Shadows",
+-					$"Directional shadow mapping enabled ({ShadowMapSize}x{ShadowMapSize}).");
++					Logger.Warning(
++						"Shadows",
++						$"Shadows disabled: {ex.Message}",
++						ex);
++				}
+ 			}
+-			catch (Exception ex)
+-			{
+-				_shadowMapSupported = false;
+ 
+-				_shadowPipeline?.Dispose();
+-				_shadowPipeline = null;
++			_occlusionCullingSupported =
++				_graphicsDevice.Features.ComputeShader &&
++				_graphicsDevice.Features.StructuredBuffer &&
++				_graphicsDevice.Features.DrawIndirect &&
++				_graphicsDevice.Features.SubsetTextureView &&
++				_graphicsDevice.IsDepthRangeZeroToOne &&
++				_graphicsDevice.GetPixelFormatSupport(
++					PixelFormat.R32_Float,
++					TextureType.Texture2D,
++					TextureUsage.Sampled | TextureUsage.Storage) &&
++				_graphicsDevice.GetPixelFormatSupport(
++					PixelFormat.D32_Float_S8_UInt,
++					TextureType.Texture2D,
++					TextureUsage.DepthStencil | TextureUsage.Sampled);
+ 
+-				if (_shadowShaders != null)
++			if (_occlusionCullingSupported)
++			{
++				try
+ 				{
+-					foreach (Shader shader in _shadowShaders)
+-						shader.Dispose();
++					InitializeOcclusionCulling();
+ 
+-					_shadowShaders = null;
++					Logger.Info(
++						"Occlusion",
++						"GPU Hi-Z occlusion culling enabled (64+ opaque instances).");
+ 				}
++				catch (Exception ex)
++				{
++					DisposeOcclusionResources();
+ 
+-				Logger.Warning(
+-					"Shadows",
+-					$"Shadows disabled: {ex.Message}",
+-					ex);
++					_occlusionCullingSupported = false;
++
++					Logger.Warning(
++						"Occlusion",
++						$"Hi-Z occlusion culling disabled: {ex.Message}",
++						ex);
++				}
+ 			}
+ 		}
++		catch
++		{
++			DisposeAfterInitializationFailure();
++			throw;
++		}
++	}
+ 
+-		_occlusionCullingSupported =
+-			_graphicsDevice.Features.ComputeShader &&
+-			_graphicsDevice.Features.StructuredBuffer &&
+-			_graphicsDevice.Features.DrawIndirect &&
+-			_graphicsDevice.Features.SubsetTextureView &&
+-			_graphicsDevice.IsDepthRangeZeroToOne &&
+-			_graphicsDevice.GetPixelFormatSupport(
+-				PixelFormat.R32_Float,
+-				TextureType.Texture2D,
+-				TextureUsage.Sampled | TextureUsage.Storage) &&
+-			_graphicsDevice.GetPixelFormatSupport(
+-				PixelFormat.D32_Float_S8_UInt,
+-				TextureType.Texture2D,
+-				TextureUsage.DepthStencil | TextureUsage.Sampled);
+ 
+-		if (_occlusionCullingSupported)
++	private void DisposeAfterInitializationFailure()
++	{
++		List<Exception>? cleanupFailures = null;
++
++		void Try(Action action)
+ 		{
+ 			try
+ 			{
+-				InitializeOcclusionCulling();
+-
+-				Logger.Info(
+-					"Occlusion",
+-					"GPU Hi-Z occlusion culling enabled (64+ opaque instances).");
++				action();
+ 			}
+-			catch (Exception ex)
++			catch (Exception exception)
+ 			{
+-				DisposeOcclusionResources();
++				(cleanupFailures ??= []).Add(exception);
++			}
++		}
+ 
+-				_occlusionCullingSupported = false;
++		void TryDispose(IDisposable? resource)
++		{
++			if (resource is not null)
++				Try(resource.Dispose);
++		}
+ 
+-				Logger.Warning(
+-					"Occlusion",
+-					$"Hi-Z occlusion culling disabled: {ex.Message}",
+-					ex);
+-			}
++		void TryDisposeEach<TResource>(IEnumerable<TResource>? resources)
++			where TResource : class, IDisposable
++		{
++			if (resources is null)
++				return;
++
++			foreach (TResource resource in resources)
++				TryDispose(resource);
++		}
++
++		// A failed constructor must release every child resource before the device.
++		// Waiting first also makes any partially submitted work safe to tear down.
++		Try(() => _graphicsDevice?.WaitForIdle());
++
++		while (_inFlightFrameFences.Count > 0)
++			TryDispose(_inFlightFrameFences.Dequeue().Fence);
++
++		TryDispose(_commandList);
++		TryDispose(_textureUploadCommandList);
++		TryDispose(_lightingResourceSet);
++
++		TryDisposeEach(_shaderCache.Values);
++		_shaderCache.Clear();
++		_resolvedShaderPaths.Clear();
++
++		TryDispose(_skyPipeline);
++		TryDispose(_shadowPipeline);
++		TryDisposeEach(_shadowShaders);
++		TryDispose(_shadowFramebuffer);
++		TryDispose(_shadowTextureView);
++		TryDispose(_shadowTexture);
++		TryDispose(_shadowInstanceBuffer);
++		_shadowInstanceBuffer = null;
++
++		Try(() => _sceneCollector?.Clear());
++
++		TryDispose(_occlusionCullResourceSet);
++		TryDispose(_hiZCopyResourceSet);
++		TryDisposeEach(_hiZDownsampleResourceSets);
++		TryDispose(_occlusionFramebuffer);
++		TryDisposeEach(_hiZMipViews);
++		TryDispose(_occlusionDepthView);
++		TryDispose(_hiZFullView);
++		TryDispose(_occlusionDepthTexture);
++		TryDispose(_hiZTexture);
++		TryDispose(_occlusionDepthPipeline);
++		TryDispose(_hiZCopyPipeline);
++		TryDispose(_hiZDownsamplePipeline);
++		TryDispose(_occlusionCullPipeline);
++		TryDisposeEach(_occlusionDepthShaders);
++		TryDispose(_hiZCopyShader);
++		TryDispose(_hiZDownsampleShader);
++		TryDispose(_occlusionCullShader);
++		TryDispose(_occlusionCullParametersBuffer);
++		TryDispose(_occlusionMetadataBuffer);
++		TryDispose(_occlusionVisibleInstanceBuffer);
++		TryDispose(_occlusionIndirectBuffer);
++		TryDispose(_occlusionBuildLayout);
++		TryDispose(_occlusionCullLayout);
++
++		TryDisposeEach(_skyShaders);
++
++		TryDisposeEach(_materialCache.Values);
++		_materialCache.Clear();
++		TryDisposeEach(_textureCache.Values);
++		_textureCache.Clear();
++		_textureAlphaCache.Clear();
++
++		TryDispose(_meshCache);
++		_meshesUsedThisFrame.Clear();
++		TryDispose(_instanceBuffer);
++		_instanceBuffer = null;
++		TryDispose(_cameraResourceSet);
++		TryDispose(_cameraBuffer);
++		TryDispose(_occlusionCameraResourceSet);
++		TryDispose(_occlusionCameraBuffer);
++		TryDispose(_shadowCameraResourceSet);
++		TryDispose(_shadowCameraBuffer);
++		TryDispose(_shadowMatrixBuffer);
++		TryDispose(_cameraLayout);
++		TryDispose(_materialLayout);
++		TryDispose(_lightingBuffer);
++		TryDispose(_lightingLayout);
++		TryDispose(_whiteTexture);
++		TryDispose(_textureSampler);
++		TryDispose(_linearSampler);
++		TryDispose(_shadowSampler);
++		TryDispose(_skyResourceSet);
++		TryDispose(_skyBuffer);
++		TryDispose(_skyLayout);
++		TryDispose(_uiRenderer);
++		TryDispose(_gpuTextureCompressor);
++
++		// GraphicsDevice.Dispose requires all child resources to be disposed first.
++		TryDispose(_graphicsDevice);
++
++		if (_window != null)
++			Try(() => SDL3.SDL_DestroyWindow(_window));
++
++		if (cleanupFailures is { Count: > 0 })
++		{
++			Logger.Warning(
++				"Renderer",
++				$"Renderer initialization cleanup encountered {cleanupFailures.Count} error(s).",
++				new AggregateException(cleanupFailures));
+ 		}
+ 	}
+ 
+@@ -1491,13 +1678,20 @@ public sealed unsafe class RenderBackend : IDisposable
+ 		}
+ 		catch (Exception ex)
+ 		{
+-			framebuffer?.Dispose();
+-			texture?.Dispose();
++			List<Exception>? cleanupFailures = null;
++			TryDisposeResource(framebuffer, ref cleanupFailures);
++			TryDisposeResource(texture, ref cleanupFailures);
++
++			Exception warningException = cleanupFailures is { Count: > 0 }
++				? new AggregateException(
++					"Shadow target creation failed and partial resource cleanup also reported errors.",
++					new[] { ex }.Concat(cleanupFailures))
++				: ex;
+ 
+ 			Logger.Warning(
+ 				"Shadows",
+ 				$"Shadow target unavailable: {ex.Message}",
+-				ex);
++				warningException);
+ 
+ 			return (null, null, false);
+ 		}
+@@ -1717,13 +1911,22 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 			return resources;
+ 		}
+-		catch
++		catch (Exception creationException)
+ 		{
+-			transparentPipeline?.Dispose();
+-			opaquePipeline?.Dispose();
++			List<Exception>? cleanupFailures = null;
++			TryDisposeResource(transparentPipeline, ref cleanupFailures);
++			TryDisposeResource(opaquePipeline, ref cleanupFailures);
+ 
+ 			foreach (Shader shaderObject in shaders)
+-				shaderObject.Dispose();
++				TryDisposeResource(shaderObject, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, creationException);
++				throw new AggregateException(
++					$"Shader program creation failed for '{path}' and one or more partial resources could not be disposed.",
++					cleanupFailures);
++			}
+ 
+ 			throw;
+ 		}
+@@ -1913,10 +2116,19 @@ public sealed unsafe class RenderBackend : IDisposable
+ 		double time,
+ 		UIDocument? uiDocument = null)
+ 	{
++		ObjectDisposedException.ThrowIf(_disposed, this);
++
++		_renderFrameSerial++;
++		PollCompletedFrameFences();
++		_meshCache.ProcessPendingReleases(_renderFrameSerial);
++		_sceneCollector.ProcessPendingMeshReleases();
++		RetirePendingMeshResources();
++
+ 		if (_renderWidth <= 0 || _renderHeight <= 0)
+ 			return;
+ 
+ 		_diagnostics.BeginFrame();
++		_meshesUsedThisFrame.Clear();
+ 
+ 		FrameContext frame;
+ 
+@@ -2024,7 +2236,7 @@ public sealed unsafe class RenderBackend : IDisposable
+ 		using (_diagnostics.Measure(
+ 			RenderDiagnosticStage.SubmitCommands))
+ 		{
+-			_graphicsDevice.SubmitCommands(_commandList);
++			SubmitFrameCommands();
+ 		}
+ 
+ 		using (_diagnostics.Measure(
+@@ -2033,6 +2245,10 @@ public sealed unsafe class RenderBackend : IDisposable
+ 			_graphicsDevice.SwapBuffers();
+ 		}
+ 
++		PollCompletedFrameFences();
++		_meshCache.ProcessPendingReleases(_renderFrameSerial);
++		RetirePendingMeshResources();
++
+ 		_diagnostics.CompleteFrame(
+ 			new RenderDiagnosticsFrame
+ 			{
+@@ -2051,7 +2267,19 @@ public sealed unsafe class RenderBackend : IDisposable
+ 				OpaqueDrawCalls = frame.OpaqueDrawCalls,
+ 				TransparentDrawCalls = frame.TransparentDrawCalls,
+ 
+-				MeshCacheCount = _meshCache.Count,
++				MeshCacheCount = _meshCache.LiveMeshResourceCount,
++				LiveMeshResourceCount = _meshCache.LiveMeshResourceCount,
++				LiveGpuMeshBufferCount = _meshCache.LiveGpuMeshBufferCount,
++				EstimatedAllocatedGpuMeshBytes = _meshCache.EstimatedAllocatedGpuMeshBytes,
++				MeshBoundsCacheEntryCount = _sceneCollector.MeshBoundsCacheEntryCount,
++				MeshBoundsCacheReleaseCount = _sceneCollector.MeshBoundsCacheReleaseCount,
++				PendingGpuDisposalCount = _meshCache.PendingGpuDisposalCount,
++				PendingGpuBufferCount = _meshCache.PendingGpuBufferCount,
++				PendingGpuDisposalBytes = _meshCache.PendingGpuDisposalBytes,
++				MeshResourceAcquireCount = _meshCache.ResourceAcquireCount,
++				MeshResourceReleaseCount = _meshCache.ResourceReleaseCount,
++				MeshCacheHitCount = _meshCache.CacheHitCount,
++				MeshCacheMissCount = _meshCache.CacheMissCount,
+ 				MaterialCacheCount = _materialCache.Count,
+ 				TextureCacheCount = _textureCache.Count,
+ 
+@@ -2066,6 +2294,96 @@ public sealed unsafe class RenderBackend : IDisposable
+ 		LogDrawCalls(frame);
+ 	}
+ 
++
++	private void SubmitFrameCommands()
++	{
++		PollCompletedFrameFences();
++
++		while (_inFlightFrameFences.Count >= MaximumFramesInFlight)
++			WaitForOldestFrameFence();
++
++		Fence fence = Factory.CreateFence(false);
++		ulong serial = checked(_submittedFrameSerial + 1);
++
++		try
++		{
++			_graphicsDevice.SubmitCommands(_commandList, fence);
++		}
++		catch
++		{
++			fence.Dispose();
++			throw;
++		}
++
++		_submittedFrameSerial = serial;
++		_inFlightFrameFences.Enqueue(new SubmittedFrameFence(serial, fence));
++
++		foreach (Mesh mesh in _meshesUsedThisFrame.Values)
++			_meshCache.MarkUsed(mesh, serial);
++
++		_meshesUsedThisFrame.Clear();
++	}
++
++	private void PollCompletedFrameFences()
++	{
++		while (_inFlightFrameFences.Count > 0)
++		{
++			SubmittedFrameFence submitted = _inFlightFrameFences.Peek();
++			if (!_graphicsDevice.WaitForFence(submitted.Fence, TimeSpan.Zero))
++				break;
++
++			CompleteOldestFrameFence();
++		}
++	}
++
++	private void WaitForOldestFrameFence()
++	{
++		if (_inFlightFrameFences.Count == 0)
++			return;
++
++		SubmittedFrameFence submitted = _inFlightFrameFences.Peek();
++		_graphicsDevice.WaitForFence(submitted.Fence);
++		CompleteOldestFrameFence();
++	}
++
++	private void CompleteOldestFrameFence()
++	{
++		SubmittedFrameFence submitted = _inFlightFrameFences.Dequeue();
++		submitted.Fence.Dispose();
++		_completedFrameSerial = Math.Max(
++			_completedFrameSerial,
++			submitted.Serial);
++	}
++
++	private void WaitForSubmission(ulong requiredSerial)
++	{
++		while (_completedFrameSerial < requiredSerial &&
++			_inFlightFrameFences.Count > 0)
++		{
++			WaitForOldestFrameFence();
++		}
++
++		if (_completedFrameSerial < requiredSerial)
++		{
++			// Defensive fallback: every submitted frame normally has a fence in
++			// the queue until it is completed. WaitForIdle keeps the release safe
++			// if that invariant is ever broken by a backend failure.
++			_graphicsDevice.WaitForIdle();
++			_completedFrameSerial = _submittedFrameSerial;
++		}
++	}
++
++	private void RetirePendingMeshResources()
++	{
++		_meshCache.RetireCompleted(_completedFrameSerial);
++
++		if (!_meshCache.ShouldWaitForPendingResources(_renderFrameSerial))
++			return;
++
++		WaitForSubmission(_meshCache.RequiredSubmissionSerial);
++		_meshCache.RetireCompleted(_completedFrameSerial);
++	}
++
+ 	private FrameContext PrepareFrameContext(
+ 		Scene scene,
+ 		Camera camera,
+@@ -3442,10 +3760,19 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 			return resources;
+ 		}
+-		catch
++		catch (Exception creationException)
+ 		{
+-			resourceSet?.Dispose();
+-			buffer?.Dispose();
++			List<Exception>? cleanupFailures = null;
++			TryDisposeResource(resourceSet, ref cleanupFailures);
++			TryDisposeResource(buffer, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, creationException);
++				throw new AggregateException(
++					$"Material resource creation failed for material {material.Id} and one or more partial resources could not be disposed.",
++					cleanupFailures);
++			}
+ 
+ 			throw;
+ 		}
+@@ -3453,21 +3780,9 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 	private MeshBuffer GetOrCreateMeshBuffer(Mesh mesh)
+ 	{
+-		if (_meshCache.TryGetValue(
+-			mesh.Id,
+-			out MeshBuffer? existing))
+-		{
+-			return existing;
+-		}
+-
+-		MeshBuffer created =
+-			CreateMeshBuffer(mesh);
+-
+-		_meshCache.Add(
+-			mesh.Id,
+-			created);
+-
+-		return created;
++		MeshBuffer buffer = _meshCache.Acquire(mesh);
++		_meshesUsedThisFrame[mesh.Id] = mesh;
++		return buffer;
+ 	}
+ 
+ 	private MeshBuffer CreateMeshBuffer(Mesh mesh)
+@@ -3587,12 +3902,17 @@ public sealed unsafe class RenderBackend : IDisposable
+ 				0,
+ 				data.Indices);
+ 
++			long estimatedAllocatedBytes = checked(
++				(long)data.VertexCount * sizeof(float) * 8L +
++				(long)data.IndexCount * sizeof(uint));
++
+ 			MeshBuffer result = new(
+ 				positionBuffer,
+ 				indexBuffer,
+ 				(uint)data.IndexCount,
+ 				normalBuffer,
+-				uvBuffer);
++				uvBuffer,
++				estimatedAllocatedBytes);
+ 
+ 			positionBuffer = null;
+ 			normalBuffer = null;
+@@ -3601,16 +3921,43 @@ public sealed unsafe class RenderBackend : IDisposable
+ 
+ 			return result;
+ 		}
+-		catch
++		catch (Exception creationException)
+ 		{
+-			positionBuffer?.Dispose();
+-			normalBuffer?.Dispose();
+-			uvBuffer?.Dispose();
+-			indexBuffer?.Dispose();
++			List<Exception>? cleanupFailures = null;
++			TryDisposePartialBuffer(positionBuffer, ref cleanupFailures);
++			TryDisposePartialBuffer(normalBuffer, ref cleanupFailures);
++			TryDisposePartialBuffer(uvBuffer, ref cleanupFailures);
++			TryDisposePartialBuffer(indexBuffer, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, creationException);
++				throw new AggregateException(
++					$"Mesh buffer creation failed for mesh {mesh.Id}, and one or more partial buffers could not be disposed.",
++					cleanupFailures);
++			}
+ 
+ 			throw;
+ 		}
+ 	}
++
++	private static void TryDisposePartialBuffer(
++		DeviceBuffer? buffer,
++		ref List<Exception>? failures)
++	{
++		if (buffer is null)
++			return;
++
++		try
++		{
++			buffer.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
++		}
++	}
++
+ 	private static Matrix4x4 CreateViewMatrix(Camera camera)
+ 	{
+ 		Transform transform =
+@@ -3763,122 +4110,134 @@ public sealed unsafe class RenderBackend : IDisposable
+ 			return;
+ 
+ 		_disposed = true;
++		List<Exception>? failures = null;
+ 
+-		try
+-		{
+-			_graphicsDevice.WaitForIdle();
+-		}
+-		catch (Exception ex)
++		void Try(Action action)
+ 		{
+-			Logger.Warning(
+-				"Renderer",
+-				$"Waiting for GPU idle during disposal failed: {ex.Message}",
+-				ex);
++			try
++			{
++				action();
++			}
++			catch (Exception exception)
++			{
++				(failures ??= []).Add(exception);
++			}
+ 		}
+ 
+-		_commandList.Dispose();
+-		_textureUploadCommandList.Dispose();
+-
+-		_lightingResourceSet.Dispose();
++		void TryDispose(IDisposable? resource)
++			=> TryDisposeResource(resource, ref failures);
+ 
+-		foreach (ShaderProgramResources program in _shaderCache.Values)
+-			program.Dispose();
+-
+-		_shaderCache.Clear();
+-		_resolvedShaderPaths.Clear();
++		void TryDisposeEach<TResource>(IEnumerable<TResource>? resources)
++			where TResource : class, IDisposable
++		{
++			if (resources is null)
++				return;
+ 
+-		_skyPipeline.Dispose();
++			foreach (TResource resource in resources)
++				TryDispose(resource);
++		}
+ 
+-		_shadowPipeline?.Dispose();
++		Try(() => _graphicsDevice.WaitForIdle());
+ 
+-		if (_shadowShaders != null)
++		while (_inFlightFrameFences.Count > 0)
+ 		{
+-			foreach (Shader shader in _shadowShaders)
+-				shader.Dispose();
++			SubmittedFrameFence submitted = _inFlightFrameFences.Dequeue();
++			TryDispose(submitted.Fence);
++			_completedFrameSerial = Math.Max(
++				_completedFrameSerial,
++				submitted.Serial);
+ 		}
+ 
+-		_shadowFramebuffer?.Dispose();
++		TryDispose(_commandList);
++		TryDispose(_textureUploadCommandList);
++		TryDispose(_lightingResourceSet);
+ 
+-		_shadowTextureView.Dispose();
+-		_shadowTexture?.Dispose();
++		TryDisposeEach(_shaderCache.Values);
++		_shaderCache.Clear();
++		_resolvedShaderPaths.Clear();
+ 
+-		_shadowInstanceBuffer?.Dispose();
++		TryDispose(_skyPipeline);
++		TryDispose(_shadowPipeline);
++		TryDisposeEach(_shadowShaders);
++		TryDispose(_shadowFramebuffer);
++		TryDispose(_shadowTextureView);
++		TryDispose(_shadowTexture);
++		TryDispose(_shadowInstanceBuffer);
+ 		_shadowInstanceBuffer = null;
++		_shadowInstanceUploadData = Array.Empty<RenderInstanceData>();
++
++		Try(() => _sceneCollector.Clear());
++
++		TryDispose(_occlusionCullResourceSet);
++		TryDispose(_hiZCopyResourceSet);
++		TryDisposeEach(_hiZDownsampleResourceSets);
++		TryDispose(_occlusionFramebuffer);
++		TryDisposeEach(_hiZMipViews);
++		TryDispose(_occlusionDepthView);
++		TryDispose(_hiZFullView);
++		TryDispose(_occlusionDepthTexture);
++		TryDispose(_hiZTexture);
++		TryDispose(_occlusionDepthPipeline);
++		TryDispose(_hiZCopyPipeline);
++		TryDispose(_hiZDownsamplePipeline);
++		TryDispose(_occlusionCullPipeline);
++		TryDisposeEach(_occlusionDepthShaders);
++		TryDispose(_hiZCopyShader);
++		TryDispose(_hiZDownsampleShader);
++		TryDispose(_occlusionCullShader);
++		TryDispose(_occlusionCullParametersBuffer);
++		TryDispose(_occlusionMetadataBuffer);
++		TryDispose(_occlusionVisibleInstanceBuffer);
++		TryDispose(_occlusionIndirectBuffer);
++		TryDispose(_occlusionBuildLayout);
++		TryDispose(_occlusionCullLayout);
++		_occlusionBufferCapacity = 0;
+ 
+-		_shadowInstanceUploadData =
+-			Array.Empty<RenderInstanceData>();
+-
+-		_sceneCollector.Clear();
+-
+-		DisposeOcclusionResources();
+-
+-		foreach (Shader shader in _skyShaders)
+-			shader.Dispose();
+-
+-		foreach (MaterialResources resources in _materialCache.Values)
+-			resources.Dispose();
+-
++		TryDisposeEach(_skyShaders);
++		TryDisposeEach(_materialCache.Values);
+ 		_materialCache.Clear();
+-
+-		foreach (Texture texture in _textureCache.Values)
+-			texture.Dispose();
+-
++		TryDisposeEach(_textureCache.Values);
+ 		_textureCache.Clear();
+ 		_textureAlphaCache.Clear();
+ 
+-		foreach (MeshBuffer meshBuffer in _meshCache.Values)
+-			meshBuffer.Dispose();
+-
+-		_meshCache.Clear();
+-
+-		_instanceBuffer?.Dispose();
++		TryDispose(_meshCache);
++		TryDispose(_instanceBuffer);
+ 		_instanceBuffer = null;
+-
+ 		_instanceBufferCapacity = 0;
+-
+-		_instanceUploadData =
+-			Array.Empty<RenderInstanceData>();
+-
+-		_occlusionUploadData =
+-			Array.Empty<RenderOcclusionInstanceData>();
+-
+-		_occlusionIndirectUploadData =
+-			Array.Empty<IndirectDrawIndexedArguments>();
+-
+-		_cameraResourceSet.Dispose();
+-		_cameraBuffer.Dispose();
+-
+-		_occlusionCameraResourceSet.Dispose();
+-		_occlusionCameraBuffer.Dispose();
+-
+-		_shadowCameraResourceSet.Dispose();
+-		_shadowCameraBuffer.Dispose();
+-
+-		_shadowMatrixBuffer.Dispose();
+-
+-		_cameraLayout.Dispose();
+-		_materialLayout.Dispose();
+-
+-		_lightingBuffer.Dispose();
+-		_lightingLayout.Dispose();
+-
+-		_whiteTexture.Dispose();
+-
+-		_textureSampler.Dispose();
+-		_linearSampler.Dispose();
+-		_shadowSampler.Dispose();
+-
+-		_skyResourceSet.Dispose();
+-		_skyBuffer.Dispose();
+-		_skyLayout.Dispose();
+-
+-		_uiRenderer.Dispose();
+-
+-		_gpuTextureCompressor?.Dispose();
+-
+-		_graphicsDevice.Dispose();
++		_instanceUploadData = Array.Empty<RenderInstanceData>();
++		_occlusionUploadData = Array.Empty<RenderOcclusionInstanceData>();
++		_occlusionIndirectUploadData = Array.Empty<IndirectDrawIndexedArguments>();
++
++		TryDispose(_cameraResourceSet);
++		TryDispose(_cameraBuffer);
++		TryDispose(_occlusionCameraResourceSet);
++		TryDispose(_occlusionCameraBuffer);
++		TryDispose(_shadowCameraResourceSet);
++		TryDispose(_shadowCameraBuffer);
++		TryDispose(_shadowMatrixBuffer);
++		TryDispose(_cameraLayout);
++		TryDispose(_materialLayout);
++		TryDispose(_lightingBuffer);
++		TryDispose(_lightingLayout);
++		TryDispose(_whiteTexture);
++		TryDispose(_textureSampler);
++		TryDispose(_linearSampler);
++		TryDispose(_shadowSampler);
++		TryDispose(_skyResourceSet);
++		TryDispose(_skyBuffer);
++		TryDispose(_skyLayout);
++		TryDispose(_uiRenderer);
++		TryDispose(_gpuTextureCompressor);
++
++		// GraphicsDevice is the final owner boundary: all child resources must be
++		// disposed even when one of the earlier cleanup operations failed.
++		TryDispose(_graphicsDevice);
+ 
+ 		if (_window != null)
+-			SDL3.SDL_DestroyWindow(_window);
++			Try(() => SDL3.SDL_DestroyWindow(_window));
++
++		ThrowCleanupFailures(
++			"One or more renderer resources failed to dispose.",
++			failures);
+ 	}
+ }
+\ No newline at end of file
+diff --git a/mnt/data/veonex_work/Veonex-master/src/Veonex.Render/Resources/MeshResourceCache.cs b/src/Veonex.Render/Resources/MeshResourceCache.cs
+new file mode 100644
+index 0000000..8dbc173
+--- /dev/null
++++ b/src/Veonex.Render/Resources/MeshResourceCache.cs
+@@ -0,0 +1,419 @@
++using System.Collections.Concurrent;
++using Veonex.Core;
++
++namespace Veonex.Render;
++
++/// <summary>
++/// Owns renderer resources for meshes while at least one MeshRenderer references them.
++/// Resources move to a pending state after the final release and are destroyed only
++/// after the submission that last used them has completed.
++/// </summary>
++internal sealed class MeshResourceCache<TResource> : IDisposable
++	where TResource : class, IDisposable
++{
++	private const int PendingResourceLimit = 16;
++	private const long PendingByteLimit = 64L * 1024 * 1024;
++	private const ulong PendingAgeLimitFrames = 120;
++
++	private sealed class Entry
++	{
++		public Mesh Mesh { get; }
++		public TResource Resource { get; }
++		public ulong LastUsedSubmission { get; set; }
++		public ulong RetiredAtFrame { get; set; }
++
++		public Entry(Mesh mesh, TResource resource)
++		{
++			Mesh = mesh;
++			Resource = resource;
++		}
++	}
++
++	private readonly Func<Mesh, TResource> _resourceFactory;
++	private readonly Func<TResource, long> _getEstimatedBytes;
++	private readonly Func<TResource, int> _getBufferCount;
++
++	private readonly Dictionary<Guid, Entry> _liveResources = [];
++	private readonly Dictionary<Guid, Entry> _pendingResources = [];
++	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
++	private readonly List<Guid> _iterationKeys = [];
++
++	private bool _disposed;
++
++	public int LiveMeshResourceCount => _liveResources.Count;
++	public int LiveGpuMeshBufferCount { get; private set; }
++	public long EstimatedAllocatedGpuMeshBytes { get; private set; }
++
++	public int PendingGpuDisposalCount => _pendingResources.Count;
++	public int PendingGpuBufferCount { get; private set; }
++	public long PendingGpuDisposalBytes { get; private set; }
++
++	public long ResourceAcquireCount { get; private set; }
++	public long ResourceReleaseCount { get; private set; }
++	public long CacheHitCount { get; private set; }
++	public long CacheMissCount { get; private set; }
++
++	public MeshResourceCache(
++		Func<Mesh, TResource> resourceFactory,
++		Func<TResource, long> getEstimatedBytes,
++		Func<TResource, int> getBufferCount)
++	{
++		ArgumentNullException.ThrowIfNull(resourceFactory);
++		ArgumentNullException.ThrowIfNull(getEstimatedBytes);
++		ArgumentNullException.ThrowIfNull(getBufferCount);
++
++		_resourceFactory = resourceFactory;
++		_getEstimatedBytes = getEstimatedBytes;
++		_getBufferCount = getBufferCount;
++	}
++
++	public TResource Acquire(Mesh mesh)
++	{
++		ObjectDisposedException.ThrowIf(_disposed, this);
++		ArgumentNullException.ThrowIfNull(mesh);
++
++		if (mesh.ReferenceCount <= 0)
++		{
++			throw new InvalidOperationException(
++				$"Mesh {mesh.Id} cannot be acquired without an active MeshRenderer reference.");
++		}
++
++		if (_liveResources.TryGetValue(mesh.Id, out Entry? liveEntry))
++		{
++			CacheHitCount++;
++			return liveEntry.Resource;
++		}
++
++		if (_pendingResources.Remove(mesh.Id, out Entry? pendingEntry))
++		{
++			RemovePendingAccounting(pendingEntry);
++			_liveResources.Add(mesh.Id, pendingEntry);
++			AddLiveAccounting(pendingEntry);
++			Subscribe(pendingEntry.Mesh);
++
++			// The mesh may have lost its final reference after the initial check
++			// but before this cache entry was subscribed again.
++			if (mesh.ReferenceCount == 0)
++				_releasedMeshes.Enqueue(mesh);
++
++			ResourceAcquireCount++;
++			CacheHitCount++;
++			return pendingEntry.Resource;
++		}
++
++		CacheMissCount++;
++
++		TResource resource = _resourceFactory(mesh);
++		if (resource is null)
++		{
++			throw new InvalidOperationException(
++				$"The resource factory returned null for mesh {mesh.Id}.");
++		}
++
++		var entry = new Entry(mesh, resource);
++		bool addedToLive = false;
++		bool liveAccountingAdded = false;
++		bool subscribed = false;
++
++		try
++		{
++			_liveResources.Add(mesh.Id, entry);
++			addedToLive = true;
++
++			AddLiveAccounting(entry);
++			liveAccountingAdded = true;
++
++			Subscribe(mesh);
++			subscribed = true;
++
++			// A release may race resource creation. Queue a second check after
++			// subscribing so the zero-reference transition cannot be lost.
++			if (mesh.ReferenceCount == 0)
++				_releasedMeshes.Enqueue(mesh);
++		}
++		catch (Exception creationException)
++		{
++			if (subscribed)
++				Unsubscribe(mesh);
++
++			if (liveAccountingAdded)
++				RemoveLiveAccounting(entry);
++
++			if (addedToLive)
++				_liveResources.Remove(mesh.Id);
++
++			try
++			{
++				resource.Dispose();
++			}
++			catch (Exception disposalException)
++			{
++				throw new AggregateException(
++					$"Mesh resource creation failed for mesh {mesh.Id}, and its partial resource could not be disposed.",
++					creationException,
++					disposalException);
++			}
++
++			throw;
++		}
++
++		ResourceAcquireCount++;
++		return resource;
++	}
++
++	public void MarkUsed(Mesh mesh, ulong submissionSerial)
++	{
++		ArgumentNullException.ThrowIfNull(mesh);
++
++		if (_liveResources.TryGetValue(mesh.Id, out Entry? entry) &&
++			submissionSerial > entry.LastUsedSubmission)
++		{
++			entry.LastUsedSubmission = submissionSerial;
++		}
++	}
++
++	/// <summary>
++	/// Moves resources whose mesh lost its final renderer reference into the pending
++	/// set. This method must run on the renderer thread; event callbacks only enqueue.
++	/// </summary>
++	public void ProcessPendingReleases(ulong currentFrame)
++	{
++		ObjectDisposedException.ThrowIf(_disposed, this);
++
++		while (_releasedMeshes.TryDequeue(out Mesh mesh))
++		{
++			if (mesh.ReferenceCount != 0)
++				continue;
++
++			if (!_liveResources.Remove(mesh.Id, out Entry? entry))
++				continue;
++
++			Unsubscribe(mesh);
++			RemoveLiveAccounting(entry);
++
++			entry.RetiredAtFrame = currentFrame;
++			_pendingResources.Add(mesh.Id, entry);
++			AddPendingAccounting(entry);
++		}
++	}
++
++	/// <summary>
++	/// Restores resources that were reacquired and destroys resources whose final
++	/// using submission has completed.
++	/// </summary>
++	public void RetireCompleted(ulong completedSubmissionSerial)
++	{
++		ObjectDisposedException.ThrowIf(_disposed, this);
++
++		_iterationKeys.Clear();
++
++		foreach ((Guid id, Entry entry) in _pendingResources)
++		{
++			if (entry.Mesh.ReferenceCount > 0 ||
++				entry.LastUsedSubmission <= completedSubmissionSerial)
++			{
++				_iterationKeys.Add(id);
++			}
++		}
++
++		List<Exception>? disposalFailures = null;
++
++		foreach (Guid id in _iterationKeys)
++		{
++			if (!_pendingResources.Remove(id, out Entry? entry))
++				continue;
++
++			RemovePendingAccounting(entry);
++
++			if (entry.Mesh.ReferenceCount > 0)
++			{
++				_liveResources.Add(id, entry);
++				AddLiveAccounting(entry);
++				Subscribe(entry.Mesh);
++
++				// The final renderer may release the mesh between the reference
++				// check above and subscription restoration.
++				if (entry.Mesh.ReferenceCount == 0)
++					_releasedMeshes.Enqueue(entry.Mesh);
++
++				ResourceAcquireCount++;
++				continue;
++			}
++
++			try
++			{
++				entry.Resource.Dispose();
++				ResourceReleaseCount++;
++			}
++			catch (Exception exception)
++			{
++				(disposalFailures ??= []).Add(exception);
++			}
++		}
++
++		if (disposalFailures is { Count: 1 })
++			throw disposalFailures[0];
++
++		if (disposalFailures is { Count: > 1 })
++		{
++			throw new AggregateException(
++				"One or more retired mesh GPU resources failed to dispose.",
++				disposalFailures);
++		}
++	}
++
++	public bool ShouldWaitForPendingResources(ulong currentFrame)
++	{
++		if (_pendingResources.Count == 0)
++			return false;
++
++		if (_pendingResources.Count >= PendingResourceLimit ||
++			PendingGpuDisposalBytes >= PendingByteLimit)
++		{
++			return true;
++		}
++
++		foreach (Entry entry in _pendingResources.Values)
++		{
++			if (currentFrame >= entry.RetiredAtFrame &&
++				currentFrame - entry.RetiredAtFrame >= PendingAgeLimitFrames)
++			{
++				return true;
++			}
++		}
++
++		return false;
++	}
++
++	public ulong RequiredSubmissionSerial
++	{
++		get
++		{
++			ulong requiredSerial = 0;
++
++			foreach (Entry entry in _pendingResources.Values)
++			{
++				if (entry.Mesh.ReferenceCount == 0 &&
++					entry.LastUsedSubmission > requiredSerial)
++				{
++					requiredSerial = entry.LastUsedSubmission;
++				}
++			}
++
++			return requiredSerial;
++		}
++	}
++
++	public void Dispose()
++	{
++		if (_disposed)
++			return;
++
++		_disposed = true;
++
++		List<Exception>? failures = null;
++
++		foreach (Entry entry in _liveResources.Values)
++		{
++			Unsubscribe(entry.Mesh);
++			TryDispose(entry.Resource, ref failures);
++		}
++
++		foreach (Entry entry in _pendingResources.Values)
++		{
++			Unsubscribe(entry.Mesh);
++			TryDispose(entry.Resource, ref failures);
++		}
++
++		_liveResources.Clear();
++		_pendingResources.Clear();
++		_releasedMeshes.Clear();
++		_iterationKeys.Clear();
++
++		LiveGpuMeshBufferCount = 0;
++		EstimatedAllocatedGpuMeshBytes = 0;
++		PendingGpuBufferCount = 0;
++		PendingGpuDisposalBytes = 0;
++
++		if (failures is { Count: 1 })
++			throw failures[0];
++
++		if (failures is { Count: > 1 })
++		{
++			throw new AggregateException(
++				"One or more mesh GPU resources failed to dispose.",
++				failures);
++		}
++	}
++
++	private void OnMeshLastReferenceReleased(Mesh mesh) =>
++		_releasedMeshes.Enqueue(mesh);
++
++	private void Subscribe(Mesh mesh) =>
++		mesh.LastReferenceReleased += OnMeshLastReferenceReleased;
++
++	private void Unsubscribe(Mesh mesh) =>
++		mesh.LastReferenceReleased -= OnMeshLastReferenceReleased;
++
++	private void AddLiveAccounting(Entry entry)
++	{
++		int bufferCount = _getBufferCount(entry.Resource);
++		long estimatedBytes = _getEstimatedBytes(entry.Resource);
++
++		if (bufferCount < 0 || estimatedBytes < 0)
++		{
++			throw new InvalidOperationException(
++				"Mesh resource diagnostics cannot contain negative counts or byte estimates.");
++		}
++
++		int nextBufferCount = checked(LiveGpuMeshBufferCount + bufferCount);
++		long nextEstimatedBytes = checked(EstimatedAllocatedGpuMeshBytes + estimatedBytes);
++
++		LiveGpuMeshBufferCount = nextBufferCount;
++		EstimatedAllocatedGpuMeshBytes = nextEstimatedBytes;
++	}
++
++	private void RemoveLiveAccounting(Entry entry)
++	{
++		LiveGpuMeshBufferCount -= _getBufferCount(entry.Resource);
++		EstimatedAllocatedGpuMeshBytes -= _getEstimatedBytes(entry.Resource);
++	}
++
++	private void AddPendingAccounting(Entry entry)
++	{
++		int bufferCount = _getBufferCount(entry.Resource);
++		long estimatedBytes = _getEstimatedBytes(entry.Resource);
++
++		if (bufferCount < 0 || estimatedBytes < 0)
++		{
++			throw new InvalidOperationException(
++				"Mesh resource diagnostics cannot contain negative counts or byte estimates.");
++		}
++
++		int nextBufferCount = checked(PendingGpuBufferCount + bufferCount);
++		long nextEstimatedBytes = checked(PendingGpuDisposalBytes + estimatedBytes);
++
++		PendingGpuBufferCount = nextBufferCount;
++		PendingGpuDisposalBytes = nextEstimatedBytes;
++	}
++
++	private void RemovePendingAccounting(Entry entry)
++	{
++		PendingGpuBufferCount -= _getBufferCount(entry.Resource);
++		PendingGpuDisposalBytes -= _getEstimatedBytes(entry.Resource);
++	}
++
++	private static void TryDispose(
++		TResource resource,
++		ref List<Exception>? failures)
++	{
++		try
++		{
++			resource.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
++		}
++	}
++}
+diff --git a/src/Veonex.Render/Scene/SceneCollector.cs b/src/Veonex.Render/Scene/SceneCollector.cs
+index 7fc6827..601424d 100644
+--- a/src/Veonex.Render/Scene/SceneCollector.cs
++++ b/src/Veonex.Render/Scene/SceneCollector.cs
+@@ -1,4 +1,5 @@
+-﻿using System.Numerics;
++using System.Collections.Concurrent;
++using System.Numerics;
+ using System.Runtime.InteropServices;
+ using Veonex.Core;
+ using Veonex.Mathematics;
+@@ -250,7 +251,9 @@ internal sealed class SceneCollector
+ 	private readonly Dictionary<BatchKey, SceneTransparentBatch> _transparentBatches = [];
+ 	private readonly List<SceneTransparentBatch> _sortedTransparentBatches = [];
+ 	private readonly Dictionary<Guid, SceneShadowDrawBatch> _shadowBatches = [];
+-	private readonly Dictionary<Guid, MeshBounds> _meshBoundsCache = [];
++	private readonly Dictionary<Guid, MeshBoundsEntry> _meshBoundsCache = [];
++	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
++	private long _meshBoundsReleaseCount;
+ 
+ 	public IEnumerable<SceneDrawBatch> OpaqueBatches => _opaqueBatches.Values;
+ 	public IReadOnlyList<SceneTransparentBatch> SortedTransparentBatches => _sortedTransparentBatches;
+@@ -261,6 +264,9 @@ internal sealed class SceneCollector
+ 	public int TransparentInstanceCount { get; private set; }
+ 	public int OpaqueBatchCount { get; private set; }
+ 
++	internal int MeshBoundsCacheEntryCount => _meshBoundsCache.Count;
++	internal long MeshBoundsCacheReleaseCount => _meshBoundsReleaseCount;
++
+ 	public SceneCollector(Func<string?, bool> textureHasAlpha)
+ 	{
+ 		ArgumentNullException.ThrowIfNull(textureHasAlpha);
+@@ -316,6 +322,7 @@ internal sealed class SceneCollector
+ 		Vector3 cameraForward,
+ 		Matrix4x4 viewProjection)
+ 	{
++		ProcessPendingMeshReleases();
+ 		ResetVisibleBatches();
+ 
+ 		Span<FrustumPlane> frustumPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
+@@ -393,6 +400,7 @@ internal sealed class SceneCollector
+ 		double cameraZ,
+ 		Matrix4x4 shadowViewProjection)
+ 	{
++		ProcessPendingMeshReleases();
+ 		ResetShadowCasters();
+ 
+ 		Span<FrustumPlane> shadowPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
+@@ -443,11 +451,15 @@ internal sealed class SceneCollector
+ 
+ 	public void Clear()
+ 	{
++		foreach (MeshBoundsEntry entry in _meshBoundsCache.Values)
++			entry.Mesh.LastReferenceReleased -= OnMeshLastReferenceReleased;
++
+ 		_opaqueBatches.Clear();
+ 		_transparentBatches.Clear();
+ 		_sortedTransparentBatches.Clear();
+ 		_shadowBatches.Clear();
+ 		_meshBoundsCache.Clear();
++		_releasedMeshes.Clear();
+ 
+ 		VisibleInstanceCount = 0;
+ 		OpaqueInstanceCount = 0;
+@@ -545,42 +557,89 @@ internal sealed class SceneCollector
+ 
+ 	private MeshBounds GetOrCreateMeshBounds(Mesh mesh)
+ 	{
+-		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBounds existing))
+-			return existing;
++		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBoundsEntry? existing))
++			return existing.Bounds;
+ 
+ 		MeshData data = mesh.Data;
++		MeshBounds bounds;
++
+ 		if (data.VertexCount == 0)
+ 		{
+-			MeshBounds empty = new(Vector3.Zero, 0f);
+-			_meshBoundsCache.Add(mesh.Id, empty);
+-			return empty;
++			bounds = new MeshBounds(Vector3.Zero, 0f);
+ 		}
++		else
++		{
++			Vector3 firstPosition = ToVector3(data.Positions[0]);
++			Vector3 min = firstPosition;
++			Vector3 max = firstPosition;
+ 
+-		Vector3 firstPosition = ToVector3(data.Positions[0]);
+-		Vector3 min = firstPosition;
+-		Vector3 max = firstPosition;
++			for (int i = 1; i < data.VertexCount; i++)
++			{
++				Vector3 position = ToVector3(data.Positions[i]);
++				min = Vector3.Min(min, position);
++				max = Vector3.Max(max, position);
++			}
++
++			Vector3 center = (min + max) * 0.5f;
++			float radiusSquared = 0f;
++
++			for (int i = 0; i < data.VertexCount; i++)
++			{
++				Vector3 position = ToVector3(data.Positions[i]);
++				radiusSquared = MathF.Max(
++					radiusSquared,
++					Vector3.DistanceSquared(center, position));
++			}
++
++			bounds = new MeshBounds(center, MathF.Sqrt(radiusSquared));
++		}
++
++		mesh.LastReferenceReleased += OnMeshLastReferenceReleased;
++		_meshBoundsCache.Add(mesh.Id, new MeshBoundsEntry(mesh, bounds));
++
++		// Cover a final release that races the subscription above.
++		if (mesh.ReferenceCount == 0)
++			_releasedMeshes.Enqueue(mesh);
++
++		return bounds;
++	}
+ 
+-		for (int i = 1; i < data.VertexCount; i++)
++	internal void ReleaseMesh(Guid meshId)
++	{
++		if (_meshBoundsCache.Remove(meshId, out MeshBoundsEntry? entry))
+ 		{
+-			Vector3 position = ToVector3(data.Positions[i]);
+-			min = Vector3.Min(min, position);
+-			max = Vector3.Max(max, position);
++			entry.Mesh.LastReferenceReleased -= OnMeshLastReferenceReleased;
++			_meshBoundsReleaseCount++;
+ 		}
+ 
+-		Vector3 center = (min + max) * 0.5f;
+-		float radiusSquared = 0f;
++		foreach (BatchKey key in _opaqueBatches.Keys
++			.Where(key => key.MeshId == meshId)
++			.ToArray())
++		{
++			_opaqueBatches.Remove(key);
++		}
+ 
+-		for (int i = 0; i < data.VertexCount; i++)
++		foreach (BatchKey key in _transparentBatches.Keys
++			.Where(key => key.MeshId == meshId)
++			.ToArray())
+ 		{
+-			Vector3 position = ToVector3(data.Positions[i]);
+-			radiusSquared = MathF.Max(
+-				radiusSquared,
+-				Vector3.DistanceSquared(center, position));
++			_transparentBatches.Remove(key);
+ 		}
+ 
+-		MeshBounds bounds = new(center, MathF.Sqrt(radiusSquared));
+-		_meshBoundsCache.Add(mesh.Id, bounds);
+-		return bounds;
++		_sortedTransparentBatches.RemoveAll(batch => batch.Mesh.Id == meshId);
++		_shadowBatches.Remove(meshId);
++	}
++
++	private void OnMeshLastReferenceReleased(Mesh mesh) =>
++		_releasedMeshes.Enqueue(mesh);
++
++	internal void ProcessPendingMeshReleases()
++	{
++		while (_releasedMeshes.TryDequeue(out Mesh mesh))
++		{
++			if (mesh.ReferenceCount == 0)
++				ReleaseMesh(mesh.Id);
++		}
+ 	}
+ 
+ 	private static Vector3 ToVector3(DVector3 value) =>
+@@ -733,6 +792,18 @@ internal sealed class SceneCollector
+ 
+ 	private readonly record struct BatchKey(Guid MeshId, Guid MaterialId);
+ 
++	private sealed class MeshBoundsEntry
++	{
++		public Mesh Mesh { get; }
++		public MeshBounds Bounds { get; }
++
++		public MeshBoundsEntry(Mesh mesh, MeshBounds bounds)
++		{
++			Mesh = mesh;
++			Bounds = bounds;
++		}
++	}
++
+ 	private readonly struct MeshBounds
+ 	{
+ 		public Vector3 Center { get; }
+diff --git a/src/Veonex.Render/Textures/Compression/GpuTextureCompressor.cs b/src/Veonex.Render/Textures/Compression/GpuTextureCompressor.cs
+index b575ea6..45b6be3 100644
+--- a/src/Veonex.Render/Textures/Compression/GpuTextureCompressor.cs
++++ b/src/Veonex.Render/Textures/Compression/GpuTextureCompressor.cs
+@@ -82,11 +82,21 @@ internal sealed class GpuTextureCompressor : IDisposable
+                     1,
+                     1));
+         }
+-        catch
++        catch (Exception initializationException)
+         {
+-            pipeline?.Dispose();
+-            layout?.Dispose();
+-            shader.Dispose();
++            List<Exception>? cleanupFailures = null;
++            TryDispose(pipeline, ref cleanupFailures);
++            TryDispose(layout, ref cleanupFailures);
++            TryDispose(shader, ref cleanupFailures);
++
++            if (cleanupFailures is { Count: > 0 })
++            {
++                cleanupFailures.Insert(0, initializationException);
++                throw new AggregateException(
++                    "GPU texture compressor initialization failed and one or more partial resources could not be disposed.",
++                    cleanupFailures);
++            }
++
+             throw;
+         }
+ 
+@@ -276,9 +286,37 @@ internal sealed class GpuTextureCompressor : IDisposable
+             return;
+ 
+         _disposed = true;
++        List<Exception>? failures = null;
++
++        TryDispose(_pipeline, ref failures);
++        TryDispose(_shader, ref failures);
++        TryDispose(_resourceLayout, ref failures);
++
++        if (failures is { Count: 1 })
++            throw failures[0];
++
++        if (failures is { Count: > 1 })
++        {
++            throw new AggregateException(
++                "GPU texture compressor resources failed to dispose.",
++                failures);
++        }
++    }
+ 
+-        _pipeline.Dispose();
+-        _shader.Dispose();
+-        _resourceLayout.Dispose();
++    private static void TryDispose(
++        IDisposable? resource,
++        ref List<Exception>? failures)
++    {
++        if (resource is null)
++            return;
++
++        try
++        {
++            resource.Dispose();
++        }
++        catch (Exception exception)
++        {
++            (failures ??= []).Add(exception);
++        }
+     }
+ }
+diff --git a/src/Veonex.Render/Textures/TextureLoader.cs b/src/Veonex.Render/Textures/TextureLoader.cs
+index 9c6445f..5ea3afc 100644
+--- a/src/Veonex.Render/Textures/TextureLoader.cs
++++ b/src/Veonex.Render/Textures/TextureLoader.cs
+@@ -1,4 +1,4 @@
+-using NeoVeldrid;
++﻿using NeoVeldrid;
+ using Veonex.Assets;
+ using Veonex.Render.TextureCompression;
+ 
+@@ -32,9 +32,27 @@ public static class TextureLoader
+             out hasAlpha,
+             out _);
+ 
+-        graphicsDevice.WaitForIdle();
++        try
++        {
++            graphicsDevice.WaitForIdle();
++            return texture;
++        }
++        catch (Exception waitException)
++        {
++            try
++            {
++                texture.Dispose();
++            }
++            catch (Exception disposalException)
++            {
++                throw new AggregateException(
++                    $"Waiting for texture upload completion failed for '{path}', and the texture could not be disposed.",
++                    waitException,
++                    disposalException);
++            }
+ 
+-        return texture;
++            throw;
++        }
+     }
+ 
+     public static Texture Load(
+diff --git a/src/Veonex.Render/Textures/TextureProcessor.cs b/src/Veonex.Render/Textures/TextureProcessor.cs
+index 6265b9f..684d6a1 100644
+--- a/src/Veonex.Render/Textures/TextureProcessor.cs
++++ b/src/Veonex.Render/Textures/TextureProcessor.cs
+@@ -134,9 +134,20 @@ internal static class TextureProcessor
+ 
+             return texture;
+         }
+-        catch
++        catch (Exception uploadException)
+         {
+-            texture.Dispose();
++            try
++            {
++                texture.Dispose();
++            }
++            catch (Exception disposalException)
++            {
++                throw new AggregateException(
++                    $"Texture upload failed for '{sourceName}', and the partially created texture could not be disposed.",
++                    uploadException,
++                    disposalException);
++            }
++
+             throw;
+         }
+     }
+diff --git a/src/Veonex.Render/UI/UIFontAtlas.cs b/src/Veonex.Render/UI/UIFontAtlas.cs
+index 76f23e5..b8393db 100644
+--- a/src/Veonex.Render/UI/UIFontAtlas.cs
++++ b/src/Veonex.Render/UI/UIFontAtlas.cs
+@@ -155,10 +155,36 @@ internal sealed unsafe class UIFontAtlas : IDisposable
+ 			Texture = texture;
+ 			ResourceSet = resourceSet;
+ 		}
+-		catch
++		catch (Exception initializationException)
+ 		{
+-			resourceSet?.Dispose();
+-			texture.Dispose();
++			List<Exception>? cleanupFailures = null;
++
++			try
++			{
++				resourceSet?.Dispose();
++			}
++			catch (Exception exception)
++			{
++				(cleanupFailures ??= []).Add(exception);
++			}
++
++			try
++			{
++				texture.Dispose();
++			}
++			catch (Exception exception)
++			{
++				(cleanupFailures ??= []).Add(exception);
++			}
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, initializationException);
++				throw new AggregateException(
++					"Font atlas initialization failed and one or more partial resources could not be disposed.",
++					cleanupFailures);
++			}
++
+ 			throw;
+ 		}
+ 	}
+@@ -364,8 +390,30 @@ internal sealed unsafe class UIFontAtlas : IDisposable
+ 			return;
+ 
+ 		_disposed = true;
++		List<Exception>? failures = null;
++
++		try
++		{
++			ResourceSet.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
++		}
++
++		try
++		{
++			Texture.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
++		}
++
++		if (failures is { Count: 1 })
++			throw failures[0];
+ 
+-		ResourceSet.Dispose();
+-		Texture.Dispose();
++		if (failures is { Count: > 1 })
++			throw new AggregateException("Font atlas resources failed to dispose.", failures);
+ 	}
+ }
+\ No newline at end of file
+diff --git a/src/Veonex.Render/UI/UIRenderer.cs b/src/Veonex.Render/UI/UIRenderer.cs
+index f3b0b27..7e3d434 100644
+--- a/src/Veonex.Render/UI/UIRenderer.cs
++++ b/src/Veonex.Render/UI/UIRenderer.cs
+@@ -76,8 +76,10 @@ public sealed class UIRenderer : IDisposable
+ 
+ 		public void Dispose()
+ 		{
+-			ResourceSet.Dispose();
+-			Texture.Dispose();
++			List<Exception>? failures = null;
++			UIRenderer.TryDispose(ResourceSet, ref failures);
++			UIRenderer.TryDispose(Texture, ref failures);
++			UIRenderer.ThrowCleanupFailures("UI texture resources failed to dispose.", failures);
+ 		}
+ 	}
+ 
+@@ -101,46 +103,57 @@ public sealed class UIRenderer : IDisposable
+ 		GraphicsDevice graphicsDevice,
+ 		OutputDescription outputDescription)
+ 	{
++		ArgumentNullException.ThrowIfNull(factory);
++		ArgumentNullException.ThrowIfNull(graphicsDevice);
++
+ 		_factory = factory;
+ 		_graphicsDevice = graphicsDevice;
+ 
+-		_sampler = factory.CreateSampler(
+-			new SamplerDescription(
+-				SamplerAddressMode.Clamp,
+-				SamplerAddressMode.Clamp,
+-				SamplerAddressMode.Clamp,
+-				SamplerFilter.MinLinear_MagLinear_MipLinear,
+-				null,
+-				1,
+-				0,
+-				0,
+-				0,
+-				SamplerBorderColor.TransparentBlack));
+-
+-		_textureLayout = factory.CreateResourceLayout(
+-			new ResourceLayoutDescription(
+-				new ResourceLayoutElementDescription(
+-					"GlyphTexture",
+-					ResourceKind.TextureReadOnly,
+-					ShaderStages.Fragment),
+-				new ResourceLayoutElementDescription(
+-					"GlyphSampler",
+-					ResourceKind.Sampler,
+-					ShaderStages.Fragment)));
+-
+-		_whiteTexture = factory.CreateTexture(
+-			TextureDescription.Texture2D(
+-				1,
+-				1,
+-				1,
+-				1,
+-				PixelFormat.R8_G8_B8_A8_UNorm,
+-				TextureUsage.Sampled));
++		Sampler? sampler = null;
++		ResourceLayout? textureLayout = null;
++		Texture? whiteTexture = null;
++		ResourceSet? whiteResourceSet = null;
++		Shader[]? shaders = null;
++		Pipeline? pipeline = null;
++		DeviceBuffer? vertexBuffer = null;
+ 
+ 		try
+ 		{
++			sampler = factory.CreateSampler(
++				new SamplerDescription(
++					SamplerAddressMode.Clamp,
++					SamplerAddressMode.Clamp,
++					SamplerAddressMode.Clamp,
++					SamplerFilter.MinLinear_MagLinear_MipLinear,
++					null,
++					1,
++					0,
++					0,
++					0,
++					SamplerBorderColor.TransparentBlack));
++
++			textureLayout = factory.CreateResourceLayout(
++				new ResourceLayoutDescription(
++					new ResourceLayoutElementDescription(
++						"GlyphTexture",
++						ResourceKind.TextureReadOnly,
++						ShaderStages.Fragment),
++					new ResourceLayoutElementDescription(
++						"GlyphSampler",
++						ResourceKind.Sampler,
++						ShaderStages.Fragment)));
++
++			whiteTexture = factory.CreateTexture(
++				TextureDescription.Texture2D(
++					1,
++					1,
++					1,
++					1,
++					PixelFormat.R8_G8_B8_A8_UNorm,
++					TextureUsage.Sampled));
++
+ 			graphicsDevice.UpdateTexture(
+-				_whiteTexture,
++				whiteTexture!,
+ 				new byte[] { 255, 255, 255, 255 },
+ 				0,
+ 				0,
+@@ -151,67 +164,97 @@ public sealed class UIRenderer : IDisposable
+ 				0,
+ 				0);
+ 
+-			_whiteResourceSet = factory.CreateResourceSet(
++			whiteResourceSet = factory.CreateResourceSet(
+ 				new ResourceSetDescription(
+-					_textureLayout,
+-					_whiteTexture,
+-					_sampler));
++					textureLayout!,
++					whiteTexture!,
++					sampler!));
++
++			string shaderPath = Path.Combine(
++				AppContext.BaseDirectory,
++				"Shaders",
++				"UI.ves");
++
++			shaders = ShaderLoader.Load(factory, shaderPath);
++
++			VertexLayoutDescription vertexLayout = new(
++				new VertexElementDescription(
++					"Position",
++					VertexElementSemantic.Position,
++					VertexElementFormat.Float2),
++				new VertexElementDescription(
++					"UV",
++					VertexElementSemantic.TextureCoordinate,
++					VertexElementFormat.Float3),
++				new VertexElementDescription(
++					"Color",
++					VertexElementSemantic.Color,
++					VertexElementFormat.Float4));
++
++			ShaderSetDescription shaderSet = new(
++				[vertexLayout],
++				shaders!);
++
++			RasterizerStateDescription rasterizer = new(
++				FaceCullMode.None,
++				PolygonFillMode.Solid,
++				FrontFace.Clockwise,
++				depthClipEnabled: false,
++				scissorTestEnabled: false);
++
++			DepthStencilStateDescription depthState = new(
++				depthTestEnabled: false,
++				depthWriteEnabled: false,
++				comparisonKind: ComparisonKind.Always);
++
++			GraphicsPipelineDescription description = new(
++				BlendStateDescription.SingleAlphaBlend,
++				depthState,
++				rasterizer,
++				PrimitiveTopology.TriangleList,
++				shaderSet,
++				[textureLayout!],
++				outputDescription);
++
++			pipeline = factory.CreateGraphicsPipeline(description);
++			vertexBuffer = CreateVertexBuffer(_vertexCapacity);
+ 		}
+-		catch
++		catch (Exception initializationException)
+ 		{
+-			_whiteTexture.Dispose();
++			List<Exception>? cleanupFailures = null;
++
++			TryDispose(vertexBuffer, ref cleanupFailures);
++			TryDispose(pipeline, ref cleanupFailures);
++
++			if (shaders is not null)
++			{
++				foreach (Shader shader in shaders)
++					TryDispose(shader, ref cleanupFailures);
++			}
++
++			TryDispose(whiteResourceSet, ref cleanupFailures);
++			TryDispose(whiteTexture, ref cleanupFailures);
++			TryDispose(textureLayout, ref cleanupFailures);
++			TryDispose(sampler, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, initializationException);
++				throw new AggregateException(
++					"UI renderer initialization failed and one or more partial resources could not be disposed.",
++					cleanupFailures);
++			}
++
+ 			throw;
+ 		}
+ 
+-		string shaderPath = Path.Combine(
+-			AppContext.BaseDirectory,
+-			"Shaders",
+-			"UI.ves");
+-
+-		_shaders = ShaderLoader.Load(factory, shaderPath);
+-
+-		VertexLayoutDescription vertexLayout = new(
+-			new VertexElementDescription(
+-				"Position",
+-				VertexElementSemantic.Position,
+-				VertexElementFormat.Float2),
+-			new VertexElementDescription(
+-				"UV",
+-				VertexElementSemantic.TextureCoordinate,
+-				VertexElementFormat.Float3),
+-			new VertexElementDescription(
+-				"Color",
+-				VertexElementSemantic.Color,
+-				VertexElementFormat.Float4));
+-
+-		ShaderSetDescription shaderSet = new(
+-			[vertexLayout],
+-			_shaders);
+-
+-		RasterizerStateDescription rasterizer = new(
+-			FaceCullMode.None,
+-			PolygonFillMode.Solid,
+-			FrontFace.Clockwise,
+-			depthClipEnabled: false,
+-			scissorTestEnabled: false);
+-
+-		DepthStencilStateDescription depthState = new(
+-			depthTestEnabled: false,
+-			depthWriteEnabled: false,
+-			comparisonKind: ComparisonKind.Always);
+-
+-		GraphicsPipelineDescription description = new(
+-			BlendStateDescription.SingleAlphaBlend,
+-			depthState,
+-			rasterizer,
+-			PrimitiveTopology.TriangleList,
+-			shaderSet,
+-			[_textureLayout],
+-			outputDescription);
+-
+-		_pipeline = factory.CreateGraphicsPipeline(description);
+-
+-		_vertexBuffer = CreateVertexBuffer(_vertexCapacity);
++		_sampler = sampler!;
++		_textureLayout = textureLayout!;
++		_whiteTexture = whiteTexture!;
++		_whiteResourceSet = whiteResourceSet!;
++		_shaders = shaders!;
++		_pipeline = pipeline!;
++		_vertexBuffer = vertexBuffer!;
+ 	}
+ 
+ 	public bool Prepare(
+@@ -438,10 +481,20 @@ public sealed class UIRenderer : IDisposable
+ 
+ 			return cached;
+ 		}
+-		catch
++		catch (Exception creationException)
+ 		{
+-			resourceSet?.Dispose();
+-			texture.Dispose();
++			List<Exception>? cleanupFailures = null;
++			TryDispose(resourceSet, ref cleanupFailures);
++			TryDispose(texture, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, creationException);
++				throw new AggregateException(
++					$"UI background texture creation failed for '{fullPath}', and one or more partial resources could not be disposed.",
++					cleanupFailures);
++			}
++
+ 			throw;
+ 		}
+ 	}
+@@ -702,9 +755,26 @@ public sealed class UIRenderer : IDisposable
+ 			_textureLayout,
+ 			_sampler);
+ 
+-		_fontAtlases.Add(cacheKey, atlas);
++		try
++		{
++			_fontAtlases.Add(cacheKey, atlas);
++			return atlas;
++		}
++		catch (Exception registrationException)
++		{
++			List<Exception>? cleanupFailures = null;
++			TryDispose(atlas, ref cleanupFailures);
++
++			if (cleanupFailures is { Count: > 0 })
++			{
++				cleanupFailures.Insert(0, registrationException);
++				throw new AggregateException(
++					"Font atlas cache registration failed and the created atlas could not be fully disposed.",
++					cleanupFailures);
++			}
+ 
+-		return atlas;
++			throw;
++		}
+ 	}
+ 
+ 	private DrawBatch BeginBatch(ResourceSet resources)
+@@ -791,7 +861,26 @@ public sealed class UIRenderer : IDisposable
+ 
+ 		DeviceBuffer newBuffer = CreateVertexBuffer(capacity);
+ 
+-		_vertexBuffer.Dispose();
++		try
++		{
++			_vertexBuffer.Dispose();
++		}
++		catch (Exception disposalException)
++		{
++			try
++			{
++				newBuffer.Dispose();
++			}
++			catch (Exception cleanupException)
++			{
++				throw new AggregateException(
++					"Replacing the UI vertex buffer failed and the replacement buffer could not be disposed.",
++					disposalException,
++					cleanupException);
++			}
++
++			throw;
++		}
+ 
+ 		_vertexBuffer = newBuffer;
+ 		_vertexCapacity = capacity;
+@@ -811,30 +900,56 @@ public sealed class UIRenderer : IDisposable
+ 			return;
+ 
+ 		_disposed = true;
++		List<Exception>? failures = null;
+ 
+ 		foreach (UIFontAtlas atlas in _fontAtlases.Values)
+-			atlas.Dispose();
+-
++			TryDispose(atlas, ref failures);
+ 		_fontAtlases.Clear();
+ 
+ 		foreach (CachedTexture texture in _backgroundTextures.Values)
+-			texture.Dispose();
+-
++			TryDispose(texture, ref failures);
+ 		_backgroundTextures.Clear();
+ 
+-		_whiteResourceSet.Dispose();
+-		_whiteTexture.Dispose();
+-
+-		_pipeline.Dispose();
+-		_vertexBuffer.Dispose();
+-
+-		_sampler.Dispose();
+-		_textureLayout.Dispose();
++		TryDispose(_whiteResourceSet, ref failures);
++		TryDispose(_whiteTexture, ref failures);
++		TryDispose(_pipeline, ref failures);
++		TryDispose(_vertexBuffer, ref failures);
++		TryDispose(_sampler, ref failures);
++		TryDispose(_textureLayout, ref failures);
+ 
+ 		foreach (Shader shader in _shaders)
+-			shader.Dispose();
++			TryDispose(shader, ref failures);
+ 
+ 		_batches.Clear();
+ 		_vertices = Array.Empty<UIVertex>();
++		ThrowCleanupFailures("One or more UI renderer resources failed to dispose.", failures);
++	}
++
++	private static void TryDispose(
++		IDisposable? resource,
++		ref List<Exception>? failures)
++	{
++		if (resource is null)
++			return;
++
++		try
++		{
++			resource.Dispose();
++		}
++		catch (Exception exception)
++		{
++			(failures ??= []).Add(exception);
++		}
++	}
++
++	private static void ThrowCleanupFailures(
++		string message,
++		List<Exception>? failures)
++	{
++		if (failures is { Count: 1 })
++			throw failures[0];
++
++		if (failures is { Count: > 1 })
++			throw new AggregateException(message, failures);
+ 	}
+ }
+\ No newline at end of file
+diff --git a/src/Veonex.Render/Veonex.Render.csproj b/src/Veonex.Render/Veonex.Render.csproj
+index 5d1bd7c..5d34a72 100644
+--- a/src/Veonex.Render/Veonex.Render.csproj
++++ b/src/Veonex.Render/Veonex.Render.csproj
+@@ -1,4 +1,4 @@
+-﻿<Project Sdk="Microsoft.NET.Sdk">
++<Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+     <TargetFramework>net11.0</TargetFramework>
+@@ -22,6 +22,7 @@
+   </ItemGroup>
+ 
+   <ItemGroup>
++    <InternalsVisibleTo Include="Veonex.Core.Tests" />
+     <ProjectReference Include="..\Veonex.Assets\Veonex.Assets.csproj" />
+     <ProjectReference Include="..\Veonex.Core\Veonex.Core.csproj" />
+     <ProjectReference Include="..\Veonex.Mathematics\Veonex.Mathematics.csproj" />
+diff --git a/mnt/data/veonex_work/Veonex-master/tests/Veonex.Core.Tests/Lifecycle/MeshRendererOwnershipTests.cs b/tests/Veonex.Core.Tests/Lifecycle/MeshRendererOwnershipTests.cs
+new file mode 100644
+index 0000000..c3145ab
+--- /dev/null
++++ b/tests/Veonex.Core.Tests/Lifecycle/MeshRendererOwnershipTests.cs
+@@ -0,0 +1,119 @@
++using Veonex.Core;
++using Veonex.Mathematics;
++
++namespace Veonex.Core.Tests;
++
++public sealed class MeshRendererOwnershipTests
++{
++    [Fact]
++    public void MeshAssignment_AcquiresOneReference_AndSameAssignmentIsNoOp()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("Renderer");
++        entity.Add<Transform>();
++        MeshRenderer renderer = entity.Add<MeshRenderer>();
++        Mesh mesh = CreateMesh();
++
++        renderer.Mesh = mesh;
++        renderer.Mesh = mesh;
++
++        Assert.Equal(1, mesh.ReferenceCount);
++
++        renderer.Mesh = null;
++
++        Assert.Equal(0, mesh.ReferenceCount);
++    }
++
++    [Fact]
++    public void ReplacingMesh_ReleasesPreviousAndAcquiresNext()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("Renderer");
++        entity.Add<Transform>();
++        MeshRenderer renderer = entity.Add<MeshRenderer>();
++        Mesh previous = CreateMesh("Previous");
++        Mesh replacement = CreateMesh("Replacement");
++
++        renderer.Mesh = previous;
++        renderer.Mesh = replacement;
++
++        Assert.Equal(0, previous.ReferenceCount);
++        Assert.Equal(1, replacement.ReferenceCount);
++
++        scene.Remove(entity);
++
++        Assert.Equal(0, replacement.ReferenceCount);
++    }
++
++    [Fact]
++    public void SharedMesh_IsReleasedOnlyAfterLastRendererIsRemoved()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        int finalReleaseCount = 0;
++        mesh.LastReferenceReleased += _ => finalReleaseCount++;
++
++        Entity first = CreateRendererEntity(scene, "First", mesh);
++        Entity second = CreateRendererEntity(scene, "Second", mesh);
++
++        Assert.Equal(2, mesh.ReferenceCount);
++
++        scene.Remove(first);
++
++        Assert.Equal(1, mesh.ReferenceCount);
++        Assert.Equal(0, finalReleaseCount);
++
++        scene.Remove(second);
++
++        Assert.Equal(0, mesh.ReferenceCount);
++        Assert.Equal(1, finalReleaseCount);
++    }
++
++    [Fact]
++    public void RemovingMeshRenderer_ReleasesItsReference_AndRepeatedNullAssignmentDoesNotReleaseAgain()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("Renderer");
++        entity.Add<Transform>();
++        MeshRenderer renderer = entity.Add<MeshRenderer>();
++        Mesh mesh = CreateMesh();
++        int finalReleaseCount = 0;
++        mesh.LastReferenceReleased += _ => finalReleaseCount++;
++
++        renderer.Mesh = mesh;
++        renderer.Mesh = null;
++        renderer.Mesh = null;
++
++        Assert.Equal(0, mesh.ReferenceCount);
++        Assert.Equal(1, finalReleaseCount);
++
++        Assert.True(entity.Remove<MeshRenderer>());
++        Assert.Equal(1, finalReleaseCount);
++    }
++
++    private static Entity CreateRendererEntity(Scene scene, string name, Mesh mesh)
++    {
++        Entity entity = scene.Add(name);
++        entity.Add<Transform>();
++        entity.Add<MeshRenderer>().Mesh = mesh;
++        return entity;
++    }
++
++    private static Mesh CreateMesh(string name = "TestMesh")
++    {
++        return new Mesh(
++            name,
++            new MeshData(
++                [
++                    new DVector3(-0.5, -0.5, 0.5),
++                    new DVector3(0.5, -0.5, 0.5),
++                    new DVector3(0.0, 0.5, 0.5)
++                ],
++                [0u, 1u, 2u],
++                [
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0)
++                ]));
++    }
++}
+diff --git a/mnt/data/veonex_work/Veonex-master/tests/Veonex.Core.Tests/Renderer/MeshResourceCacheTests.cs b/tests/Veonex.Core.Tests/Renderer/MeshResourceCacheTests.cs
+new file mode 100644
+index 0000000..2e634eb
+--- /dev/null
++++ b/tests/Veonex.Core.Tests/Renderer/MeshResourceCacheTests.cs
+@@ -0,0 +1,342 @@
++using Veonex.Core;
++using Veonex.Mathematics;
++using Veonex.Render;
++
++namespace Veonex.Core.Tests;
++
++public sealed class MeshResourceCacheTests
++{
++    [Fact]
++    public void Acquire_ReturnsCachedResourceForSameMesh()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity entity = CreateRendererEntity(scene, "Renderer", mesh);
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        FakeResource first = cache.Acquire(mesh);
++        FakeResource second = cache.Acquire(mesh);
++
++        Assert.Same(first, second);
++        Assert.Equal(1, cache.LiveMeshResourceCount);
++        Assert.Equal(1, cache.LiveGpuMeshBufferCount);
++        Assert.Equal(1L, cache.ResourceAcquireCount);
++        Assert.Equal(1L, cache.CacheMissCount);
++        Assert.Equal(1L, cache.CacheHitCount);
++
++        scene.Remove(entity);
++        cache.ProcessPendingReleases(1);
++        cache.RetireCompleted(0);
++    }
++
++    [Fact]
++    public void SharedMesh_RemainsLiveUntilFinalReferenceAndSubmissionComplete()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity first = CreateRendererEntity(scene, "First", mesh);
++        Entity second = CreateRendererEntity(scene, "Second", mesh);
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        FakeResource resource = cache.Acquire(mesh);
++        cache.MarkUsed(mesh, 5);
++
++        scene.Remove(first);
++        cache.ProcessPendingReleases(1);
++
++        Assert.Equal(1, mesh.ReferenceCount);
++        Assert.Equal(1, cache.LiveMeshResourceCount);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(0, resource.DisposeCount);
++
++        scene.Remove(second);
++        cache.ProcessPendingReleases(2);
++
++        Assert.Equal(0, cache.LiveMeshResourceCount);
++        Assert.Equal(1, cache.PendingGpuDisposalCount);
++        Assert.Equal(1, cache.PendingGpuBufferCount);
++        Assert.Equal(256L, cache.PendingGpuDisposalBytes);
++        Assert.Equal(0, resource.DisposeCount);
++
++        cache.RetireCompleted(4);
++
++        Assert.Equal(1, cache.PendingGpuDisposalCount);
++        Assert.Equal(0, resource.DisposeCount);
++
++        cache.RetireCompleted(5);
++
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(1, resource.DisposeCount);
++        Assert.Equal(1L, cache.ResourceReleaseCount);
++    }
++
++    [Fact]
++    public void ReacquiringPendingMesh_RestoresSameResourceWithoutDisposal()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity first = CreateRendererEntity(scene, "First", mesh);
++        Entity second = CreateRendererEntity(scene, "Second", null);
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        FakeResource resource = cache.Acquire(mesh);
++
++        first.Get<MeshRenderer>().Mesh = null;
++        cache.ProcessPendingReleases(1);
++
++        Assert.Equal(1, cache.PendingGpuDisposalCount);
++
++        second.Get<MeshRenderer>().Mesh = mesh;
++        FakeResource reacquired = cache.Acquire(mesh);
++
++        Assert.Same(resource, reacquired);
++        Assert.Equal(1, cache.LiveMeshResourceCount);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(0, resource.DisposeCount);
++
++        cache.RetireCompleted(ulong.MaxValue);
++
++        Assert.Equal(0, resource.DisposeCount);
++        Assert.Equal(1, cache.LiveMeshResourceCount);
++
++        second.Get<MeshRenderer>().Mesh = null;
++        cache.ProcessPendingReleases(2);
++        cache.RetireCompleted(0);
++
++        Assert.Equal(1, resource.DisposeCount);
++    }
++
++    [Fact]
++    public void DuplicateRelease_DestroysResourceExactlyOnce()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity entity = CreateRendererEntity(scene, "Renderer", mesh);
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++        FakeResource resource = cache.Acquire(mesh);
++
++        MeshRenderer renderer = entity.Get<MeshRenderer>();
++        renderer.Mesh = null;
++        renderer.Mesh = null;
++
++        cache.ProcessPendingReleases(1);
++        cache.ProcessPendingReleases(2);
++        cache.RetireCompleted(0);
++
++        Assert.Equal(1, resource.DisposeCount);
++        Assert.Equal(1L, cache.ResourceReleaseCount);
++        Assert.Equal(0, cache.LiveMeshResourceCount);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++    }
++
++    [Fact]
++    public void RepeatedAcquireReleaseCycles_KeepCacheCountsBounded()
++    {
++        Scene scene = new();
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        for (int i = 0; i < 256; i++)
++        {
++            Mesh mesh = CreateMesh($"Mesh_{i}");
++            Entity entity = CreateRendererEntity(scene, $"Renderer_{i}", mesh);
++
++            _ = cache.Acquire(mesh);
++            scene.Remove(entity);
++            cache.ProcessPendingReleases((ulong)i + 1);
++            cache.RetireCompleted(0);
++
++            Assert.Equal(0, cache.LiveMeshResourceCount);
++            Assert.Equal(0, cache.PendingGpuDisposalCount);
++            Assert.Equal(0, cache.LiveGpuMeshBufferCount);
++            Assert.Equal(0, cache.PendingGpuBufferCount);
++            Assert.Equal(0, cache.EstimatedAllocatedGpuMeshBytes);
++            Assert.Equal(0, cache.PendingGpuDisposalBytes);
++        }
++
++        Assert.Equal(256L, cache.ResourceAcquireCount);
++        Assert.Equal(256L, cache.ResourceReleaseCount);
++    }
++
++    [Fact]
++    public void PendingResourceAge_TriggersFenceWaitAfterRetentionWindow()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity entity = CreateRendererEntity(scene, "Renderer", mesh);
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        _ = cache.Acquire(mesh);
++        cache.MarkUsed(mesh, 7);
++        scene.Remove(entity);
++        cache.ProcessPendingReleases(2);
++
++        Assert.False(cache.ShouldWaitForPendingResources(121));
++        Assert.True(cache.ShouldWaitForPendingResources(122));
++        Assert.Equal(7UL, cache.RequiredSubmissionSerial);
++
++        cache.RetireCompleted(7);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++    }
++
++    [Fact]
++    public void PendingResourceCount_TriggersFenceWaitAtThreshold()
++    {
++        Scene scene = new();
++        using MeshResourceCache<FakeResource> cache = CreateCache();
++
++        for (int i = 0; i < 16; i++)
++        {
++            Mesh mesh = CreateMesh($"Mesh_{i}");
++            Entity entity = CreateRendererEntity(scene, $"Renderer_{i}", mesh);
++            _ = cache.Acquire(mesh);
++            scene.Remove(entity);
++        }
++
++        cache.ProcessPendingReleases(1);
++
++        Assert.Equal(16, cache.PendingGpuDisposalCount);
++        Assert.True(cache.ShouldWaitForPendingResources(1));
++        cache.RetireCompleted(0);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++    }
++
++    [Fact]
++    public void PendingEstimatedBytes_TriggersFenceWaitAtThreshold()
++    {
++        Scene scene = new();
++        using MeshResourceCache<FakeResource> cache = new(
++            _ => new FakeResource(8L * 1024 * 1024, 1),
++            resource => resource.EstimatedBytes,
++            resource => resource.BufferCount);
++
++        for (int i = 0; i < 9; i++)
++        {
++            Mesh mesh = CreateMesh($"Mesh_{i}");
++            Entity entity = CreateRendererEntity(scene, $"Renderer_{i}", mesh);
++            _ = cache.Acquire(mesh);
++            scene.Remove(entity);
++        }
++
++        cache.ProcessPendingReleases(1);
++
++        Assert.Equal(9, cache.PendingGpuDisposalCount);
++        Assert.Equal(72L * 1024 * 1024, cache.PendingGpuDisposalBytes);
++        Assert.True(cache.ShouldWaitForPendingResources(1));
++
++        cache.RetireCompleted(0);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(0L, cache.PendingGpuDisposalBytes);
++    }
++
++    [Fact]
++    public void RetireCompleted_AttemptsEveryResourceAndReportsDisposalFailures()
++    {
++        Scene scene = new();
++        using MeshResourceCache<FakeResource> cache = new(
++            mesh => new FakeResource(256, 1, throwOnDispose: mesh.Name == "Broken"),
++            resource => resource.EstimatedBytes,
++            resource => resource.BufferCount);
++
++        FakeResource[] resources = new FakeResource[3];
++
++        for (int i = 0; i < resources.Length; i++)
++        {
++            string name = i == 1 ? "Broken" : $"Mesh_{i}";
++            Mesh mesh = CreateMesh(name);
++            Entity entity = CreateRendererEntity(scene, $"Renderer_{i}", mesh);
++            resources[i] = cache.Acquire(mesh);
++            scene.Remove(entity);
++        }
++
++        cache.ProcessPendingReleases(1);
++
++        Assert.Throws<InvalidOperationException>(() => cache.RetireCompleted(0));
++
++        Assert.All(resources, resource => Assert.Equal(1, resource.DisposeCount));
++        Assert.Equal(2L, cache.ResourceReleaseCount);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(0, cache.PendingGpuBufferCount);
++    }
++
++    [Fact]
++    public void Dispose_ReleasesLiveAndPendingResources()
++    {
++        Scene scene = new();
++        Mesh liveMesh = CreateMesh("Live");
++        Mesh pendingMesh = CreateMesh("Pending");
++        Entity liveEntity = CreateRendererEntity(scene, "LiveRenderer", liveMesh);
++        Entity pendingEntity = CreateRendererEntity(scene, "PendingRenderer", pendingMesh);
++        MeshResourceCache<FakeResource> cache = CreateCache();
++
++        FakeResource liveResource = cache.Acquire(liveMesh);
++        FakeResource pendingResource = cache.Acquire(pendingMesh);
++        scene.Remove(pendingEntity);
++        cache.ProcessPendingReleases(1);
++
++        Assert.Equal(1, cache.LiveMeshResourceCount);
++        Assert.Equal(1, cache.PendingGpuDisposalCount);
++
++        cache.Dispose();
++
++        Assert.Equal(1, liveResource.DisposeCount);
++        Assert.Equal(1, pendingResource.DisposeCount);
++        Assert.Equal(0, cache.LiveMeshResourceCount);
++        Assert.Equal(0, cache.PendingGpuDisposalCount);
++        Assert.Equal(0, cache.LiveGpuMeshBufferCount);
++        Assert.Equal(0, cache.PendingGpuBufferCount);
++
++        scene.Remove(liveEntity);
++    }
++
++    private static MeshResourceCache<FakeResource> CreateCache() =>
++        new(
++            _ => new FakeResource(256, 1),
++            resource => resource.EstimatedBytes,
++            resource => resource.BufferCount);
++
++    private static Entity CreateRendererEntity(Scene scene, string name, Mesh? mesh)
++    {
++        Entity entity = scene.Add(name);
++        entity.Add<Transform>();
++        entity.Add<MeshRenderer>().Mesh = mesh;
++        return entity;
++    }
++
++    private static Mesh CreateMesh(string name = "TestMesh") =>
++        new(
++            name,
++            new MeshData(
++                [
++                    new DVector3(-0.5, -0.5, 0.5),
++                    new DVector3(0.5, -0.5, 0.5),
++                    new DVector3(0.0, 0.5, 0.5)
++                ],
++                [0u, 1u, 2u],
++                [
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0)
++                ]));
++
++    private sealed class FakeResource : IDisposable
++    {
++        public long EstimatedBytes { get; }
++        public int BufferCount { get; }
++        public int DisposeCount { get; private set; }
++        private readonly bool _throwOnDispose;
++
++        public FakeResource(long estimatedBytes, int bufferCount, bool throwOnDispose = false)
++        {
++            EstimatedBytes = estimatedBytes;
++            BufferCount = bufferCount;
++            _throwOnDispose = throwOnDispose;
++        }
++
++        public void Dispose()
++        {
++            DisposeCount++;
++            if (_throwOnDispose)
++                throw new InvalidOperationException("Simulated disposal failure.");
++        }
++    }
++}
+diff --git a/mnt/data/veonex_work/Veonex-master/tests/Veonex.Core.Tests/Renderer/SceneCollectorResourceTests.cs b/tests/Veonex.Core.Tests/Renderer/SceneCollectorResourceTests.cs
+new file mode 100644
+index 0000000..88bb159
+--- /dev/null
++++ b/tests/Veonex.Core.Tests/Renderer/SceneCollectorResourceTests.cs
+@@ -0,0 +1,156 @@
++using System.Numerics;
++using Veonex.Core;
++using Veonex.Mathematics;
++using Veonex.Render;
++
++namespace Veonex.Core.Tests;
++
++public sealed class SceneCollectorResourceTests
++{
++    [Fact]
++    public void BoundsAndBatches_AreReleasedAfterFinalMeshReference()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity entity = CreateRendererEntity(scene, "Renderer", mesh);
++        SceneCollector collector = new(_ => false);
++
++        Collect(collector, scene);
++        collector.CollectShadowCasters(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Matrix4x4.Identity);
++
++        Assert.Equal(1, collector.MeshBoundsCacheEntryCount);
++        Assert.Single(collector.OpaqueBatches);
++        Assert.Single(collector.ShadowBatches);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++
++        Assert.Equal(0, collector.MeshBoundsCacheEntryCount);
++        Assert.Equal(1L, collector.MeshBoundsCacheReleaseCount);
++        Assert.Empty(collector.OpaqueBatches);
++        Assert.Empty(collector.ShadowBatches);
++    }
++
++    [Fact]
++    public void SharedMeshBounds_RemainCachedUntilLastRendererIsRemoved()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity first = CreateRendererEntity(scene, "First", mesh);
++        Entity second = CreateRendererEntity(scene, "Second", mesh);
++        SceneCollector collector = new(_ => false);
++
++        Collect(collector, scene);
++        Assert.Equal(1, collector.MeshBoundsCacheEntryCount);
++
++        scene.Remove(first);
++        collector.ProcessPendingMeshReleases();
++
++        Assert.Equal(1, collector.MeshBoundsCacheEntryCount);
++        Assert.Equal(0L, collector.MeshBoundsCacheReleaseCount);
++
++        scene.Remove(second);
++        collector.ProcessPendingMeshReleases();
++
++        Assert.Equal(0, collector.MeshBoundsCacheEntryCount);
++        Assert.Equal(1L, collector.MeshBoundsCacheReleaseCount);
++    }
++
++    [Fact]
++    public void TransparentBatches_AreReleasedAfterFinalMeshReference()
++    {
++        Scene scene = new();
++        Mesh mesh = CreateMesh();
++        Entity entity = scene.Add("TransparentRenderer");
++        entity.Add<Transform>();
++
++        MeshRenderer renderer = entity.Add<MeshRenderer>();
++        renderer.Mesh = mesh;
++        renderer.Material = new Material(
++            "TransparentMaterial",
++            "Basic",
++            new DVector4(1.0, 1.0, 1.0, 1.0),
++            useAlphaBlending: true);
++
++        SceneCollector collector = new(_ => false);
++        Collect(collector, scene);
++
++        Assert.Single(collector.SortedTransparentBatches);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++
++        Assert.Empty(collector.SortedTransparentBatches);
++        Assert.Equal(0, collector.MeshBoundsCacheEntryCount);
++    }
++
++    [Fact]
++    public void RepeatedCreateRemoveCycles_DoNotGrowBoundsCache()
++    {
++        Scene scene = new();
++        SceneCollector collector = new(_ => false);
++
++        for (int i = 0; i < 256; i++)
++        {
++            Mesh mesh = CreateMesh($"Mesh_{i}");
++            Entity entity = CreateRendererEntity(scene, $"Renderer_{i}", mesh);
++
++            Collect(collector, scene);
++            Assert.Equal(1, collector.MeshBoundsCacheEntryCount);
++
++            scene.Remove(entity);
++            collector.ProcessPendingMeshReleases();
++
++            Assert.Equal(0, collector.MeshBoundsCacheEntryCount);
++            Assert.Empty(collector.OpaqueBatches);
++        }
++
++        Assert.Equal(256L, collector.MeshBoundsCacheReleaseCount);
++    }
++
++    private static void Collect(SceneCollector collector, Scene scene)
++    {
++        collector.CollectVisibleInstances(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Vector3.UnitZ,
++            Matrix4x4.Identity);
++        collector.SortTransparentBatches();
++    }
++
++    private static Entity CreateRendererEntity(Scene scene, string name, Mesh mesh)
++    {
++        Entity entity = scene.Add(name);
++        entity.Add<Transform>();
++        MeshRenderer renderer = entity.Add<MeshRenderer>();
++        renderer.Mesh = mesh;
++        renderer.Material = new Material(
++            "TestMaterial",
++            "Basic",
++            new DVector4(1.0, 1.0, 1.0, 1.0));
++        return entity;
++    }
++
++    private static Mesh CreateMesh(string name = "TestMesh") =>
++        new(
++            name,
++            new MeshData(
++                [
++                    new DVector3(-0.5, -0.5, 0.5),
++                    new DVector3(0.5, -0.5, 0.5),
++                    new DVector3(0.0, 0.5, 0.5)
++                ],
++                [0u, 1u, 2u],
++                [
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0),
++                    new DVector3(0.0, 0.0, 1.0)
++                ]));
++}
+diff --git a/tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj b/tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj
+index ef595b1..2887309 100644
+--- a/tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj
++++ b/tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj
+@@ -1,4 +1,4 @@
+-﻿<Project Sdk="Microsoft.NET.Sdk">
++<Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+     <TargetFramework>net11.0</TargetFramework>
+@@ -19,6 +19,7 @@
+ 
+   <ItemGroup>
+     <ProjectReference Include="..\..\src\Veonex.Core\Veonex.Core.csproj" />
++    <ProjectReference Include="..\..\src\Veonex.Render\Veonex.Render.csproj" />
+   </ItemGroup>
+ 
+   <ItemGroup>
