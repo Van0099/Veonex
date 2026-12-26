@@ -113,6 +113,73 @@ public sealed class SceneCollectorResourceTests
         Assert.Equal(256L, collector.MeshBoundsCacheReleaseCount);
     }
 
+    [Fact]
+    public void MultiMeshSpatialChunks_CullOffscreenChunksAndKeepVisibleInstances()
+    {
+        Scene scene = new();
+        Entity entity = scene.Add("MultiMeshRenderer");
+        Transform transform = entity.Add<Transform>();
+        transform.Position = new DVector3(64.0, 0.0, 0.0);
+
+        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
+        Mesh mesh = CreateMesh();
+        Material material = new(
+            "MultiMeshMaterial",
+            "Basic",
+            new DVector4(1.0, 1.0, 1.0, 1.0));
+        MultiMeshBatch batch = renderer.CreateBatch(mesh, material, 512);
+
+        batch.Add(new MultiMeshInstance(
+            new Vector3(-64.0f, 0.0f, 0.0f),
+            Quaternion.Identity,
+            Vector3.One));
+
+        for (int i = 0; i < 511; i++)
+        {
+            batch.Add(new MultiMeshInstance(
+                new Vector3(64.0f + i * 16.0f, 0.0f, 0.0f),
+                Quaternion.Identity,
+                Vector3.One));
+        }
+
+        SceneCollector collector = new(_ => false);
+        Collect(collector, scene);
+
+        Assert.Equal(1, collector.VisibleInstanceCount);
+        Assert.Equal(1, collector.OpaqueInstanceCount);
+
+        batch.Set(
+            0,
+            new MultiMeshInstance(
+                new Vector3(10_000.0f, 0.0f, 0.0f),
+                Quaternion.Identity,
+                Vector3.One));
+        batch.Set(
+            1,
+            new MultiMeshInstance(
+                new Vector3(-64.0f, 0.0f, 0.0f),
+                Quaternion.Identity,
+                Vector3.One));
+
+        Collect(collector, scene);
+        Assert.Equal(1, collector.VisibleInstanceCount);
+        Assert.Equal(1, collector.OpaqueInstanceCount);
+        Assert.Equal(
+            1,
+            collector.CollectShadowCasters(
+                scene,
+                0.0,
+                0.0,
+                0.0,
+                Matrix4x4.Identity));
+
+        Collect(collector, scene);
+        Assert.Equal(1, collector.VisibleInstanceCount);
+
+        scene.Remove(entity);
+        collector.ProcessPendingMeshReleases();
+    }
+
     private static void Collect(SceneCollector collector, Scene scene)
     {
         collector.CollectVisibleInstances(

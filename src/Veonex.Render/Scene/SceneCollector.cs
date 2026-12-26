@@ -262,6 +262,8 @@ internal sealed class SceneShadowDrawBatch
 internal sealed class SceneCollector
 {
 	private const int FrustumPlaneCount = 6;
+	private const int MultiMeshSpatialChunkMinimumInstances = 128;
+	private const float MultiMeshSpatialChunkSize = 16f;
 
 	private readonly Func<string?, bool> _textureHasAlpha;
 
@@ -449,20 +451,11 @@ internal sealed class SceneCollector
 					transparentBatch = new SceneTransparentBatch(mesh, material);
 					_transparentBatches.Add(key, transparentBatch);
 				}
-
-				transparentBatch.EnsureCapacity(
-					checked(transparentBatch.InstanceCount + sourceCount));
 			}
-			else
+			else if (!_opaqueBatches.TryGetValue(key, out opaqueBatch))
 			{
-				if (!_opaqueBatches.TryGetValue(key, out opaqueBatch))
-				{
-					opaqueBatch = new SceneDrawBatch(mesh, material);
-					_opaqueBatches.Add(key, opaqueBatch);
-				}
-
-				opaqueBatch.EnsureCapacity(
-					checked(opaqueBatch.InstanceCount + sourceCount));
+				opaqueBatch = new SceneDrawBatch(mesh, material);
+				_opaqueBatches.Add(key, opaqueBatch);
 			}
 
 			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
@@ -471,31 +464,76 @@ internal sealed class SceneCollector
 				sourceBatch,
 				instances,
 				bounds,
-				root);
+				root,
+				allowSpatialChunkBuild: true);
 
 			Vector3 rootTranslation = root.Translation;
-			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
-			{
-				RenderInstanceData instance = cache.Instances[instanceIndex];
-				Matrix4x4 model = instance.Model;
-				model.M41 += rootTranslation.X;
-				model.M42 += rootTranslation.Y;
-				model.M43 += rootTranslation.Z;
-				instance.Model = model;
+			List<MultiMeshSpatialChunk> spatialChunks = cache.SpatialChunks;
 
-				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
-				float worldRadius = cache.WorldRadii[instanceIndex];
-				if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
+			if (spatialChunks.Count == 0)
+			{
+				for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
+				{
+					Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
+					float worldRadius = cache.WorldRadii[instanceIndex];
+					if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
+						continue;
+
+					RenderInstanceData instance = cache.Instances[instanceIndex];
+					Matrix4x4 model = instance.Model;
+					model.M41 += rootTranslation.X;
+					model.M42 += rootTranslation.Y;
+					model.M43 += rootTranslation.Z;
+					instance.Model = model;
+
+					if (transparentBatch is not null)
+					{
+						float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
+						transparentBatch.AddInstance(instance, viewDepth);
+					}
+					else
+					{
+						opaqueBatch!.AddInstance(instance, relativeCenter, worldRadius);
+					}
+				}
+
+				continue;
+			}
+
+			for (int chunkIndex = 0; chunkIndex < spatialChunks.Count; chunkIndex++)
+			{
+				MultiMeshSpatialChunk chunk = spatialChunks[chunkIndex];
+				Vector3 chunkCenter = chunk.Center + rootTranslation;
+				if (!IsSphereVisible(chunkCenter, chunk.Radius, frustumPlanes))
 					continue;
 
-				if (transparentBatch is not null)
+				List<int> chunkIndices = chunk.InstanceIndices;
+				for (int chunkInstanceIndex = 0;
+					chunkInstanceIndex < chunkIndices.Count;
+					chunkInstanceIndex++)
 				{
-					float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
-					transparentBatch.AddInstance(instance, viewDepth);
-				}
-				else
-				{
-					opaqueBatch!.AddInstance(instance, relativeCenter, worldRadius);
+					int instanceIndex = chunkIndices[chunkInstanceIndex];
+					Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
+					float worldRadius = cache.WorldRadii[instanceIndex];
+					if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
+						continue;
+
+					RenderInstanceData instance = cache.Instances[instanceIndex];
+					Matrix4x4 model = instance.Model;
+					model.M41 += rootTranslation.X;
+					model.M42 += rootTranslation.Y;
+					model.M43 += rootTranslation.Z;
+					instance.Model = model;
+
+					if (transparentBatch is not null)
+					{
+						float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
+						transparentBatch.AddInstance(instance, viewDepth);
+					}
+					else
+					{
+						opaqueBatch!.AddInstance(instance, relativeCenter, worldRadius);
+					}
 				}
 			}
 		}
@@ -505,7 +543,8 @@ internal sealed class SceneCollector
 		MultiMeshBatch sourceBatch,
 		ReadOnlySpan<MultiMeshInstance> instances,
 		MeshBounds bounds,
-		in MultiMeshRootTransform root)
+		in MultiMeshRootTransform root,
+		bool allowSpatialChunkBuild)
 	{
 		if (!_multiMeshRenderCaches.TryGetValue(
 			sourceBatch,
@@ -531,11 +570,14 @@ internal sealed class SceneCollector
 			for (int i = 0; i < instances.Length; i++)
 				UpdateCachedMultiMeshInstance(cache, i, instances[i], bounds, root);
 
+			RebuildMultiMeshSpatialChunks(cache, instances.Length);
+			cache.SpatialChunkRebuildPending = false;
 			sourceBatch.ClearDirtyIndices();
 			return cache;
 		}
 
 		List<int> dirtyIndices = sourceBatch.DirtyIndices;
+		bool cacheChanged = dirtyIndices.Count != 0;
 		for (int i = 0; i < dirtyIndices.Count; i++)
 		{
 			int instanceIndex = dirtyIndices[i];
@@ -550,8 +592,40 @@ internal sealed class SceneCollector
 				root);
 		}
 
+		if (cacheChanged)
+		{
+			// Defer the full index rebuild until the next stable visible collection.
+			cache.BeginSpatialChunkRebuild();
+			cache.SpatialChunkRebuildPending =
+				instances.Length >= MultiMeshSpatialChunkMinimumInstances;
+		}
+		else if (allowSpatialChunkBuild && cache.SpatialChunkRebuildPending)
+		{
+			RebuildMultiMeshSpatialChunks(cache, instances.Length);
+			cache.SpatialChunkRebuildPending = false;
+		}
+
 		sourceBatch.ClearDirtyIndices();
 		return cache;
+	}
+
+	private static void RebuildMultiMeshSpatialChunks(
+		MultiMeshBatchRenderCache cache,
+		int instanceCount)
+	{
+		cache.BeginSpatialChunkRebuild();
+		if (instanceCount < MultiMeshSpatialChunkMinimumInstances)
+			return;
+
+		for (int i = 0; i < instanceCount; i++)
+		{
+			cache.AddSpatialInstance(
+				i,
+				cache.RelativeCenters[i],
+				cache.WorldRadii[i]);
+		}
+
+		cache.FinishSpatialChunkRebuild();
 	}
 
 	private static void UpdateCachedMultiMeshInstance(
@@ -708,30 +782,68 @@ internal sealed class SceneCollector
 			if (!IsValidRenderable(mesh, material) || IsTransparentCached(material))
 				continue;
 
-			SceneShadowDrawBatch targetBatch = GetOrCreateShadowBatch(mesh);
-			targetBatch.EnsureCapacity(checked(targetBatch.InstanceCount + sourceCount));
-
 			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
 			ReadOnlySpan<MultiMeshInstance> instances = sourceBatch.Instances;
 			MultiMeshBatchRenderCache cache = GetOrUpdateMultiMeshCache(
 				sourceBatch,
 				instances,
 				bounds,
-				root);
+				root,
+				allowSpatialChunkBuild: false);
 
 			Vector3 rootTranslation = root.Translation;
-			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
-			{
-				RenderInstanceData instance = cache.Instances[instanceIndex];
-				Matrix4x4 model = instance.Model;
-				model.M41 += rootTranslation.X;
-				model.M42 += rootTranslation.Y;
-				model.M43 += rootTranslation.Z;
-				instance.Model = model;
+			SceneShadowDrawBatch? targetBatch = null;
+			List<MultiMeshSpatialChunk> spatialChunks = cache.SpatialChunks;
 
-				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
-				if (IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
+			if (spatialChunks.Count == 0)
+			{
+				for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
+				{
+					Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
+					if (!IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
+						continue;
+
+					RenderInstanceData instance = cache.Instances[instanceIndex];
+					Matrix4x4 model = instance.Model;
+					model.M41 += rootTranslation.X;
+					model.M42 += rootTranslation.Y;
+					model.M43 += rootTranslation.Z;
+					instance.Model = model;
+
+					targetBatch ??= GetOrCreateShadowBatch(mesh);
 					targetBatch.AddInstance(instance);
+				}
+
+				continue;
+			}
+
+			for (int chunkIndex = 0; chunkIndex < spatialChunks.Count; chunkIndex++)
+			{
+				MultiMeshSpatialChunk chunk = spatialChunks[chunkIndex];
+				Vector3 chunkCenter = chunk.Center + rootTranslation;
+				if (!IsSphereVisible(chunkCenter, chunk.Radius, shadowPlanes))
+					continue;
+
+				List<int> chunkIndices = chunk.InstanceIndices;
+				for (int chunkInstanceIndex = 0;
+					chunkInstanceIndex < chunkIndices.Count;
+					chunkInstanceIndex++)
+				{
+					int instanceIndex = chunkIndices[chunkInstanceIndex];
+					Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
+					if (!IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
+						continue;
+
+					RenderInstanceData instance = cache.Instances[instanceIndex];
+					Matrix4x4 model = instance.Model;
+					model.M41 += rootTranslation.X;
+					model.M42 += rootTranslation.Y;
+					model.M43 += rootTranslation.Z;
+					instance.Model = model;
+
+					targetBatch ??= GetOrCreateShadowBatch(mesh);
+					targetBatch.AddInstance(instance);
+				}
 			}
 		}
 	}
@@ -1357,14 +1469,70 @@ internal sealed class SceneCollector
 		}
 	}
 
+	private readonly record struct MultiMeshSpatialChunkKey(int X, int Z);
+
+	private sealed class MultiMeshSpatialChunk
+	{
+		private bool _hasBounds;
+		private Vector3 _minimum;
+		private Vector3 _maximum;
+		private float _maximumInstanceRadius;
+
+		public List<int> InstanceIndices { get; } = new();
+		public Vector3 Center { get; private set; }
+		public float Radius { get; private set; }
+
+		public void Reset()
+		{
+			InstanceIndices.Clear();
+			_hasBounds = false;
+			_minimum = Vector3.Zero;
+			_maximum = Vector3.Zero;
+			_maximumInstanceRadius = 0f;
+			Center = Vector3.Zero;
+			Radius = 0f;
+		}
+
+		public void Add(int instanceIndex, Vector3 center, float radius)
+		{
+			InstanceIndices.Add(instanceIndex);
+			if (!_hasBounds)
+			{
+				_minimum = center;
+				_maximum = center;
+				_maximumInstanceRadius = radius;
+				_hasBounds = true;
+				return;
+			}
+
+			_minimum = Vector3.Min(_minimum, center);
+			_maximum = Vector3.Max(_maximum, center);
+			_maximumInstanceRadius = MathF.Max(_maximumInstanceRadius, radius);
+		}
+
+		public void Complete()
+		{
+			if (!_hasBounds)
+				return;
+
+			Center = (_minimum + _maximum) * 0.5f;
+			Vector3 extents = (_maximum - _minimum) * 0.5f;
+			Radius = extents.Length() + _maximumInstanceRadius;
+		}
+	}
+
 	private sealed class MultiMeshBatchRenderCache
 	{
 		public RenderInstanceData[] Instances = Array.Empty<RenderInstanceData>();
 		public Vector3[] RelativeCenters = Array.Empty<Vector3>();
 		public float[] WorldRadii = Array.Empty<float>();
+		public List<MultiMeshSpatialChunk> SpatialChunks { get; } = new();
+		private readonly Dictionary<MultiMeshSpatialChunkKey, MultiMeshSpatialChunk> _spatialChunkLookup = new();
+		private readonly Stack<MultiMeshSpatialChunk> _spatialChunkPool = new();
 		public Vector3 RootScale;
 		public Quaternion RootRotation;
 		public bool HasRootTransform;
+		public bool SpatialChunkRebuildPending;
 
 		public void EnsureCapacity(int required)
 		{
@@ -1378,6 +1546,56 @@ internal sealed class SceneCollector
 			Array.Resize(ref Instances, capacity);
 			Array.Resize(ref RelativeCenters, capacity);
 			Array.Resize(ref WorldRadii, capacity);
+		}
+
+		public void BeginSpatialChunkRebuild()
+		{
+			for (int i = 0; i < SpatialChunks.Count; i++)
+			{
+				MultiMeshSpatialChunk chunk = SpatialChunks[i];
+				chunk.Reset();
+				_spatialChunkPool.Push(chunk);
+			}
+
+			SpatialChunks.Clear();
+			_spatialChunkLookup.Clear();
+		}
+
+		private static int GetCellCoordinate(float value)
+		{
+			float cell = MathF.Floor(value / SceneCollector.MultiMeshSpatialChunkSize);
+			if (float.IsNaN(cell))
+				return 0;
+			if (cell <= int.MinValue)
+				return int.MinValue;
+			if (cell >= int.MaxValue)
+				return int.MaxValue;
+
+			return (int)cell;
+		}
+
+		public void AddSpatialInstance(int instanceIndex, Vector3 center, float radius)
+		{
+			int cellX = GetCellCoordinate(center.X);
+			int cellZ = GetCellCoordinate(center.Z);
+			MultiMeshSpatialChunkKey key = new(cellX, cellZ);
+
+			if (!_spatialChunkLookup.TryGetValue(key, out MultiMeshSpatialChunk? chunk))
+			{
+				chunk = _spatialChunkPool.Count > 0
+					? _spatialChunkPool.Pop()
+					: new MultiMeshSpatialChunk();
+				_spatialChunkLookup.Add(key, chunk);
+				SpatialChunks.Add(chunk);
+			}
+
+			chunk.Add(instanceIndex, center, radius);
+		}
+
+		public void FinishSpatialChunkRebuild()
+		{
+			for (int i = 0; i < SpatialChunks.Count; i++)
+				SpatialChunks[i].Complete();
 		}
 	}
 
