@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Numerics;
 using System.Threading;
 using System.Threading.Tasks;
 using Veonex.Core;
@@ -11,23 +12,18 @@ namespace Veonex.Game;
 public sealed class WheatFieldLodSettings
 {
 	public string Name { get; init; } = "LOD";
-	/// <summary>World-space radius at which this LOD starts.</summary>
 	public double StartDistance { get; init; }
-	/// <summary>Deterministic fraction of cells retained by this LOD.</summary>
 	public double Density { get; init; } = 1.0;
 	public IReadOnlyList<Mesh>? Meshes { get; init; }
 	public Material? Material { get; init; }
-	public int? MaximumVerticesPerChunk { get; init; }
 }
 
-/// <summary>Configuration for an asynchronously streamed, procedurally populated wheat field.</summary>
+/// <summary>Configuration for a deterministic, continuously streamed wheat field.</summary>
 public sealed class WheatFieldSettings
 {
 	public double CenterX { get; init; }
 	public double CenterZ { get; init; }
 
-	/// <summary>World-space width/depth of one detailed chunk.</summary>
-	public double ChunkSize { get; init; } = 32.0;
 	public double Spacing { get; init; } = 0.55;
 	public double Jitter { get; init; } = 0.35;
 	public double EmptyCellProbability { get; init; } = 0.04;
@@ -37,37 +33,31 @@ public sealed class WheatFieldSettings
 	public double MinimumYaw { get; init; } = 0.0;
 	public double MaximumYaw { get; init; } = 360.0;
 
+	/// <summary>Radius within which new plant instances are streamed.</summary>
 	public double LoadDistance { get; init; } = 192.0;
+
+	/// <summary>Radius beyond which existing plant instances are removed.</summary>
 	public double UnloadDistance { get; init; } = 224.0;
 
-	/// <summary>Maximum number of background builds started in one UpdateStreaming call.</summary>
-	public int MaximumChunkBuildsPerFrame { get; init; } = 1;
+	/// <summary>Minimum target movement before generating the newly entered radial area.</summary>
+	public double StreamingUpdateDistance { get; init; } = 8.0;
 
-	/// <summary>Maximum number of chunk geometry jobs running simultaneously.</summary>
-	public int MaximumConcurrentChunkBuilds { get; init; } = 1;
+	/// <summary>Minimum target movement before reclassifying plants across radial LOD boundaries.</summary>
+	public double LodUpdateDistance { get; init; } = 2.0;
 
-	/// <summary>Maximum number of completed chunks committed to the scene per frame.</summary>
-	public int MaximumChunkCommitsPerFrame { get; init; } = 1;
+	/// <summary>Maximum number of completed plant candidates committed to MultiMesh batches per frame.</summary>
+	public int MaximumPlantAddsPerFrame { get; init; } = 8_192;
 
-	public int MaximumLoadedChunkCount { get; init; } = 192;
-	public int MaximumPlantsPerChunk { get; init; } = 8_192;
-	public int MaximumVerticesPerChunk { get; init; } = 3_000_000;
-	public long MaximumTotalVertexCount { get; init; } = 8_000_000;
-	public long MaximumTotalTriangleCount { get; init; } = 40_000_000;
+	/// <summary>Hard cap for active plant instances across every LOD.</summary>
+	public int MaximumPlantCount { get; init; } = 180_000;
 
-	/// <summary>
-	/// The radial LOD center is refreshed after the target moves this far.
-	/// A small dead zone avoids rebuilding ring-intersecting chunks every frame.
-	/// </summary>
-	public double LodUpdateDistance { get; init; } = 1.0;
-
-	/// <summary>Kept for compatibility with earlier settings. Radial per-plant LODs do not use chunk hysteresis.</summary>
-	public double TransitionHysteresis { get; init; } = 2.0;
+	/// <summary>Whether the vegetation contributes to the directional shadow map. Disabled by default for low-cost foliage rendering.</summary>
+	public bool CastShadows { get; init; }
 
 	/// <summary>Additional radial LODs. Constructor meshes represent the innermost/highest-detail LOD.</summary>
 	public IReadOnlyList<WheatFieldLodSettings> Lods { get; init; } = Array.Empty<WheatFieldLodSettings>();
 
-	/// <summary>Creates one merged wheat-colored surface over the currently rendered Terrain area.</summary>
+	/// <summary>Creates a distant wheat-colored surface over the currently rendered Terrain area.</summary>
 	public bool EnableFarCover { get; init; } = true;
 	public int FarCoverResolution { get; init; }
 	public double FarCoverStartDistance { get; init; } = 128.0;
@@ -78,21 +68,19 @@ public sealed class WheatFieldSettings
 }
 
 /// <summary>
-/// Streams deterministic wheat chunks around a moving target.
-/// CPU-side geometry generation runs on worker threads. Scene/entity/renderer
-/// creation and removal always happen on the thread calling UpdateStreaming.
-/// Chunks are only spatial streaming/build units. Each plant independently selects
-/// its LOD from radial distance to the target, forming concentric LOD circles.
+/// Streams deterministic vegetation as MultiMesh instances. No per-plant entities,
+/// per-region meshes, or duplicated plant vertex/index buffers are created.
+/// The spacing lattice is only a deterministic placement index; it is not a render chunk system.
+/// Call UpdateStreaming from the scene thread before RenderFrame.
 /// </summary>
 public sealed class WheatField : IDisposable
 {
-	private const int HardMaximumPlantCountPerChunk = 262_144;
-	private const int HardMaximumVerticesPerChunk = 4_000_000;
 	private const int HardMaximumLodCount = 8;
 	private const int HardMaximumFarCoverVertexCount = 1_048_576;
-	private const long HardMaximumTotalVertexCount = 64_000_000;
-	private const long HardMaximumTotalTriangleCount = 200_000_000;
+	private const int HardMaximumPlantCount = 1_000_000;
 	private const double DegreesToRadians = Math.PI / 180.0;
+	private const int EstimatedInstanceGpuBytes = 112;
+	private const int EstimatedInstanceCpuBytes = 40;
 
 	private const ulong PositionXSalt = 0xA24BAED4963EE407UL;
 	private const ulong PositionZSalt = 0x9FB21C651E98DF25UL;
@@ -105,22 +93,33 @@ public sealed class WheatField : IDisposable
 	private readonly Terrain _terrain;
 	private readonly WheatFieldSettings _settings;
 	private readonly LodDefinition[] _lods;
+	private readonly MultiMeshRenderer _multiMeshRenderer;
+	private readonly Entity _fieldEntity;
 	private readonly Material? _farMaterial;
 	private readonly string _entityPrefix;
-
-	private readonly Dictionary<ChunkCoordinate, LoadedChunk> _loadedChunks = new();
-	private readonly Dictionary<ChunkCoordinate, PendingBuild> _buildingChunks = new();
-	private readonly HashSet<ChunkCoordinate> _desiredChunks = new();
-	private readonly HashSet<ChunkCoordinate> _chunksToRebuild = new();
-	private readonly HashSet<ChunkCoordinate> _blockedChunks = new();
-	private readonly PriorityQueue<ChunkCoordinate, double> _pendingChunks = new();
-	private readonly List<ChunkCoordinate> _chunksToRemove = new();
-	private readonly List<ChunkCoordinate> _completedBuilds = new();
-
-	private readonly int _cellsPerChunk;
-	private readonly double _cellSize;
 	private readonly int _farResolution;
 	private readonly int[] _lodPlantCounts;
+	private readonly Dictionary<CellCoordinate, PlantRecord> _plants = new();
+	private readonly List<CellCoordinate> _removeScratch = new(1_024);
+
+	private double _lodCenterX;
+	private double _lodCenterZ;
+	private bool _hasLodCenter;
+
+	private double _coverageCenterX;
+	private double _coverageCenterZ;
+	private bool _hasCoverageCenter;
+
+	private double _pruneCenterX;
+	private double _pruneCenterZ;
+	private bool _hasPruneCenter;
+
+	private Task<PlantSeed[]?>? _plantBuildTask;
+	private CancellationTokenSource? _plantBuildCancellation;
+	private double _plantBuildCenterX;
+	private double _plantBuildCenterZ;
+	private PlantSeed[]? _pendingPlantSeeds;
+	private int _pendingPlantSeedIndex;
 
 	private Entity? _farCoverEntity;
 	private long _farCoverCenterX;
@@ -136,35 +135,17 @@ public sealed class WheatField : IDisposable
 	private long _farCoverBuildCenterX;
 	private long _farCoverBuildCenterZ;
 
-	private bool _hasLodCenter;
-	private double _lodCenterX;
-	private double _lodCenterZ;
-	private double _lodDirectionX;
-	private double _lodDirectionZ;
-	private int _lodRevision;
-
-	private long _loadedPlants;
-	private long _loadedVertices;
-	private long _loadedTriangles;
-	private long _loadedCpuBytes;
-	private long _loadedGpuBytes;
 	private bool _disposed;
 
-	public int PlantCount => checked((int)_loadedPlants);
-	public int LoadedChunkCount => _loadedChunks.Count;
+	public int PlantCount => _plants.Count;
+
+	/// <summary>Compatibility diagnostic. Vegetation is no longer stored in geometry chunks.</summary>
+	public int LoadedChunkCount => 0;
+
 	public bool HasFarCover => _farCoverEntity is not null;
 
-	/// <summary>Number of active MeshRenderer entities owned by the field.</summary>
-	public int RenderObjectCount
-	{
-		get
-		{
-			int count = _farCoverEntity is null ? 0 : 1;
-			foreach (LoadedChunk chunk in _loadedChunks.Values)
-				count += chunk.Parts.Count;
-			return count;
-		}
-	}
+	/// <summary>One field entity plus an optional distant cover entity.</summary>
+	public int RenderObjectCount => 1 + (_farCoverEntity is null ? 0 : 1);
 
 	public int VisibleRenderObjectCount => RenderObjectCount;
 	public int LodCount => _lods.Length;
@@ -172,10 +153,29 @@ public sealed class WheatField : IDisposable
 	public int VerticesPerPlant { get; }
 	public long TrianglesPerPlant { get; }
 	public IReadOnlyList<int> LodPlantCounts => _lodPlantCounts;
-	public long EstimatedTotalTriangles => _loadedTriangles;
-	public long EstimatedCpuGeometryBytes => _loadedCpuBytes;
-	public long EstimatedGpuGeometryBytes => _loadedGpuBytes;
-	public int ActiveBuildCount => _buildingChunks.Count;
+	public long EstimatedTotalTriangles
+	{
+		get
+		{
+			long total = _farCoverTriangleCount;
+			for (int i = 0; i < _lods.Length; i++)
+				total = checked(total + (long)_lodPlantCounts[i] * _lods[i].TrianglesPerPlant);
+			return total;
+		}
+	}
+
+	public long EstimatedCpuGeometryBytes =>
+		checked((long)PlantCount * EstimatedInstanceCpuBytes + _farCoverCpuBytes + _sourceCpuBytes);
+
+	public long EstimatedGpuGeometryBytes =>
+		checked((long)PlantCount * EstimatedInstanceGpuBytes + _farCoverGpuBytes + _sourceGpuBytes);
+
+	/// <summary>One active worker for instance placement and an optional far-cover worker.</summary>
+	public int ActiveBuildCount =>
+		(_plantBuildTask is null ? 0 : 1) + (_farCoverBuildTask is null ? 0 : 1);
+
+	private readonly long _sourceCpuBytes;
+	private readonly long _sourceGpuBytes;
 
 	public WheatField(
 		Scene scene,
@@ -188,7 +188,6 @@ public sealed class WheatField : IDisposable
 		ArgumentNullException.ThrowIfNull(terrain);
 		ArgumentNullException.ThrowIfNull(meshes);
 		ArgumentNullException.ThrowIfNull(material);
-
 		if (meshes.Count == 0)
 			throw new ArgumentException("At least one wheat mesh is required.", nameof(meshes));
 
@@ -198,41 +197,86 @@ public sealed class WheatField : IDisposable
 		_entityPrefix = $"WheatField_{Guid.NewGuid():N}";
 
 		ValidateSettings(_settings);
-		_lods = CreateLodDefinitions(meshes, material, _settings);
+		_lods = CreateLodDefinitions(meshes, material, _settings, out long sourceCpuBytes, out long sourceGpuBytes);
+		_sourceCpuBytes = sourceCpuBytes;
+		_sourceGpuBytes = sourceGpuBytes;
+
 		SourceMeshCount = _lods[0].Meshes.Length;
 		VerticesPerPlant = _lods[0].VerticesPerPlant;
 		TrianglesPerPlant = _lods[0].TrianglesPerPlant;
 		_lodPlantCounts = new int[_lods.Length];
-
-		_cellsPerChunk = Math.Max(1, checked((int)Math.Ceiling(_settings.ChunkSize / _settings.Spacing)));
-		_cellSize = _settings.ChunkSize / _cellsPerChunk;
+		_plants.EnsureCapacity(_settings.MaximumPlantCount);
 		_farResolution = _settings.FarCoverResolution > 0
 			? _settings.FarCoverResolution
 			: terrain.Resolution;
-
 		_farMaterial = _settings.EnableFarCover
 			? _settings.FarMaterial ?? new Material("WheatFieldFarMaterial", "Basic", _settings.FarColor)
 			: null;
+
+		Entity? fieldEntity = null;
+		try
+		{
+			fieldEntity = _scene.Add(_entityPrefix);
+			Transform transform = fieldEntity.Add<Transform>();
+			transform.Position = new DVector3(_settings.CenterX, 0.0, _settings.CenterZ);
+			transform.Rotation = DVector3.Zero;
+			transform.Scale = DVector3.One;
+
+			_multiMeshRenderer = fieldEntity.Add<MultiMeshRenderer>();
+			_multiMeshRenderer.CastShadows = _settings.CastShadows;
+			for (int lodIndex = 0; lodIndex < _lods.Length; lodIndex++)
+			{
+				LodDefinition lod = _lods[lodIndex];
+				lod.Batches = new MultiMeshBatch[lod.Meshes.Length];
+				for (int meshIndex = 0; meshIndex < lod.Meshes.Length; meshIndex++)
+				{
+					lod.Batches[meshIndex] = _multiMeshRenderer.CreateBatch(
+						lod.Meshes[meshIndex],
+						lod.Material,
+						initialCapacity: 64);
+				}
+			}
+
+			_fieldEntity = fieldEntity;
+		}
+		catch
+		{
+			if (fieldEntity is not null)
+				_scene.Remove(fieldEntity);
+			throw;
+		}
 	}
 
-	/// <summary>Call once per frame on the Scene/render thread, before RenderFrame.</summary>
+	/// <summary>Call once per frame on the scene/render thread, before RenderFrame.</summary>
 	public void UpdateStreaming(DVector3 targetPosition)
 	{
 		ThrowIfDisposed();
-
-		if (!double.IsFinite(targetPosition.X) ||
-			!double.IsFinite(targetPosition.Y) ||
-			!double.IsFinite(targetPosition.Z))
-		{
+		if (!double.IsFinite(targetPosition.X) || !double.IsFinite(targetPosition.Y) || !double.IsFinite(targetPosition.Z))
 			throw new ArgumentOutOfRangeException(nameof(targetPosition), "Target position must contain finite coordinates.");
-		}
 
-		UpdateLodCenter(targetPosition);
+		// Establish the first LOD center before committing asynchronous candidates.
+		if (!_hasLodCenter)
+			UpdateLodCenter(targetPosition.X, targetPosition.Z);
+
+		ProcessPlantBuild();
+		bool hadPendingSeeds = _pendingPlantSeeds is not null;
+		CommitPendingPlantSeeds(targetPosition.X, targetPosition.Z);
+		bool completedPlantBuild = hadPendingSeeds && _pendingPlantSeeds is null;
+
+		// Reevaluate after committing. The worker may have filtered candidates using an
+		// older LOD center, so the complete build-center shift must also be revisited.
+		UpdateLodCenter(targetPosition.X, targetPosition.Z);
+		if (completedPlantBuild && _hasCoverageCenter)
+			ReevaluateLodTransitionRegion(
+				_plantBuildCenterX, _plantBuildCenterZ, targetPosition.X, targetPosition.Z);
+
+		PruneDistantPlants(targetPosition.X, targetPosition.Z);
+
+		if (_plantBuildTask is null && _pendingPlantSeeds is null)
+			TryStartCoverageBuild(targetPosition.X, targetPosition.Z);
 
 		if (_settings.EnableFarCover)
 			UpdateFarCover(targetPosition);
-
-		UpdateDetailedStreaming(targetPosition);
 	}
 
 	private void ThrowIfDisposed()
@@ -247,235 +291,770 @@ public sealed class WheatField : IDisposable
 			return;
 
 		_disposed = true;
+		CancelWorker(_plantBuildTask, _plantBuildCancellation);
+		CancelWorker(_farCoverBuildTask, _farCoverBuildCancellation);
 
-		if (_farCoverBuildTask is not null && _farCoverBuildCancellation is not null)
-		{
-			Task<FarCoverBuildResult?> farTask = _farCoverBuildTask;
-			CancellationTokenSource farCancellation = _farCoverBuildCancellation;
-			farCancellation.Cancel();
-
-			_ = farTask.ContinueWith(
-				task =>
-				{
-					_ = task.Exception;
-					farCancellation.Dispose();
-				},
-				CancellationToken.None,
-				TaskContinuationOptions.ExecuteSynchronously,
-				TaskScheduler.Default);
-		}
-
+		_plantBuildTask = null;
+		_plantBuildCancellation = null;
 		_farCoverBuildTask = null;
 		_farCoverBuildCancellation = null;
-
-		foreach (PendingBuild pending in _buildingChunks.Values)
-		{
-			pending.Cancellation.Cancel();
-			_ = pending.Task.ContinueWith(
-				task =>
-				{
-					_ = task.Exception;
-					pending.Cancellation.Dispose();
-				},
-				CancellationToken.None,
-				TaskContinuationOptions.ExecuteSynchronously,
-				TaskScheduler.Default);
-		}
-
-		_buildingChunks.Clear();
-
-		foreach (LoadedChunk chunk in _loadedChunks.Values)
-			RemoveLoadedChunkEntities(chunk);
-
-		_loadedChunks.Clear();
-		_desiredChunks.Clear();
-		_chunksToRebuild.Clear();
-		_blockedChunks.Clear();
-		_pendingChunks.Clear();
+		_pendingPlantSeeds = null;
+		_pendingPlantSeedIndex = 0;
 
 		if (_farCoverEntity is not null)
 			_scene.Remove(_farCoverEntity);
-
 		_farCoverEntity = null;
+
+		_scene.Remove(_fieldEntity);
+		_plants.Clear();
 		Array.Clear(_lodPlantCounts, 0, _lodPlantCounts.Length);
-		_loadedPlants = 0;
-		_loadedVertices = 0;
-		_loadedTriangles = 0;
-		_loadedCpuBytes = 0;
-		_loadedGpuBytes = 0;
+		_removeScratch.Clear();
 		_farCoverVertexCount = 0;
 		_farCoverTriangleCount = 0;
 		_farCoverCpuBytes = 0;
 		_farCoverGpuBytes = 0;
 	}
 
+	private static void CancelWorker<T>(Task<T>? task, CancellationTokenSource? cancellation)
+	{
+		if (task is null || cancellation is null)
+			return;
+
+		cancellation.Cancel();
+		_ = task.ContinueWith(
+			completed =>
+			{
+				_ = completed.Exception;
+				cancellation.Dispose();
+			},
+			CancellationToken.None,
+			TaskContinuationOptions.ExecuteSynchronously,
+			TaskScheduler.Default);
+	}
+
 	// -------------------------------------------------------------------------
-	// Radial LOD center
+	// Streaming: logical placement grid, radial differences, and async candidates
 	// -------------------------------------------------------------------------
 
-	private void UpdateLodCenter(DVector3 targetPosition)
+	private void TryStartCoverageBuild(double targetX, double targetZ)
 	{
-		if (!_hasLodCenter)
+		if (!_hasCoverageCenter)
 		{
-			_lodCenterX = targetPosition.X;
-			_lodCenterZ = targetPosition.Z;
-			_hasLodCenter = true;
-			_lodRevision++;
+			StartPlantBuild(targetX, targetZ, 0.0, 0.0, hasOldCoverage: false);
 			return;
 		}
 
-		double dx = targetPosition.X - _lodCenterX;
-		double dz = targetPosition.Z - _lodCenterZ;
-		double movementSquared = dx * dx + dz * dz;
-		double updateDistance = _settings.LodUpdateDistance;
+		double dx = targetX - _coverageCenterX;
+		double dz = targetZ - _coverageCenterZ;
+		if (dx * dx + dz * dz < _settings.StreamingUpdateDistance * _settings.StreamingUpdateDistance)
+			return;
 
-		if (movementSquared < updateDistance * updateDistance)
+		StartPlantBuild(targetX, targetZ, _coverageCenterX, _coverageCenterZ, hasOldCoverage: true);
+	}
+
+	private void StartPlantBuild(
+		double centerX,
+		double centerZ,
+		double oldCenterX,
+		double oldCenterZ,
+		bool hasOldCoverage)
+	{
+		CancellationTokenSource cancellation = new();
+		_plantBuildCancellation = cancellation;
+		_plantBuildCenterX = centerX;
+		_plantBuildCenterZ = centerZ;
+
+		try
+		{
+			// The token is observed by the worker. It is deliberately not passed to Task.Run,
+			// so cancellation completes through the same result path as a normal build.
+			_plantBuildTask = Task.Run(() => BuildPlantSeeds(
+				centerX,
+				centerZ,
+				oldCenterX,
+				oldCenterZ,
+				hasOldCoverage,
+				cancellation.Token));
+		}
+		catch
+		{
+			_plantBuildTask = null;
+			_plantBuildCancellation = null;
+			cancellation.Dispose();
+			throw;
+		}
+	}
+
+	private void ProcessPlantBuild()
+	{
+		Task<PlantSeed[]?>? task = _plantBuildTask;
+		if (task is null || !task.IsCompleted)
+			return;
+
+		CancellationTokenSource cancellation = _plantBuildCancellation!;
+		_plantBuildTask = null;
+		_plantBuildCancellation = null;
+
+		PlantSeed[]? result = null;
+		try
+		{
+			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
+				result = task.GetAwaiter().GetResult();
+		}
+		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+		{
+			result = null;
+		}
+		catch (Exception exception)
+		{
+			throw new InvalidOperationException(
+				$"Wheat instance streaming build around ({_plantBuildCenterX:F1}, {_plantBuildCenterZ:F1}) failed.",
+				exception);
+		}
+		finally
+		{
+			cancellation.Dispose();
+		}
+
+		if (result is null)
+			return;
+
+		_pendingPlantSeeds = result;
+		_pendingPlantSeedIndex = 0;
+	}
+
+	private void CommitPendingPlantSeeds(double targetX, double targetZ)
+	{
+		PlantSeed[]? seeds = _pendingPlantSeeds;
+		if (seeds is null)
+			return;
+
+		int processed = 0;
+		while (_pendingPlantSeedIndex < seeds.Length && processed < _settings.MaximumPlantAddsPerFrame)
+		{
+			PlantSeed seed = seeds[_pendingPlantSeedIndex];
+			if (_plants.ContainsKey(seed.Cell))
+			{
+				_pendingPlantSeedIndex++;
+				processed++;
+				continue;
+			}
+
+			double dx = seed.WorldX - targetX;
+			double dz = seed.WorldZ - targetZ;
+			if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance)
+			{
+				_pendingPlantSeedIndex++;
+				processed++;
+				continue;
+			}
+
+			if (!TryGetLod(seed.Cell, seed.WorldX, seed.WorldZ, _lodCenterX, _lodCenterZ, out int lodIndex))
+			{
+				_pendingPlantSeedIndex++;
+				processed++;
+				continue;
+			}
+
+			if (_plants.Count >= _settings.MaximumPlantCount)
+				break;
+
+			AddPlant(seed, lodIndex);
+			_pendingPlantSeedIndex++;
+			processed++;
+		}
+
+		if (_pendingPlantSeedIndex < seeds.Length)
+			return;
+
+		_coverageCenterX = _plantBuildCenterX;
+		_coverageCenterZ = _plantBuildCenterZ;
+		_hasCoverageCenter = true;
+		_pendingPlantSeeds = null;
+		_pendingPlantSeedIndex = 0;
+	}
+
+	private PlantSeed[]? BuildPlantSeeds(
+		double centerX,
+		double centerZ,
+		double oldCenterX,
+		double oldCenterZ,
+		bool hasOldCoverage,
+		CancellationToken cancellationToken)
+	{
+		List<PlantSeed> seeds = new(Math.Min(_settings.MaximumPlantCount, 32_768));
+		int visited = 0;
+		VisitNewCoverageCells(
+			centerX,
+			centerZ,
+			oldCenterX,
+			oldCenterZ,
+			hasOldCoverage,
+			cell =>
+			{
+				if ((visited++ & 511) == 0 && cancellationToken.IsCancellationRequested)
+					return;
+
+				GetCellWorldPosition(cell, out double worldX, out double worldZ);
+				if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out _))
+					return;
+
+				double scale = Lerp(
+					_settings.MinimumScale,
+					_settings.MaximumScale,
+					Hash01(cell.X, cell.Z, ScaleSalt));
+				double yaw = Lerp(
+					_settings.MinimumYaw,
+					_settings.MaximumYaw,
+					Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
+				double groundY = _terrain.GetHeight(worldX, worldZ);
+				seeds.Add(new PlantSeed(
+					cell,
+					worldX,
+					worldZ,
+					groundY,
+					(float)scale,
+					(float)yaw));
+			},
+			cancellationToken);
+
+		if (cancellationToken.IsCancellationRequested)
+			return null;
+
+		seeds.Sort(new PlantSeedDistanceComparer(centerX, centerZ));
+		return seeds.ToArray();
+	}
+
+	private void VisitNewCoverageCells(
+		double centerX,
+		double centerZ,
+		double oldCenterX,
+		double oldCenterZ,
+		bool hasOldCoverage,
+		Action<CellCoordinate> visitor,
+		CancellationToken cancellationToken)
+	{
+		double radius = _settings.LoadDistance;
+		double radiusSquared = radius * radius;
+		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
+
+		long minX = MinimumCellIndex(centerX - radius, jitterBound, _settings.CenterX) - 1;
+		long maxX = MaximumCellIndex(centerX + radius, jitterBound, _settings.CenterX) + 1;
+
+		for (long cellX = minX; cellX <= maxX; cellX++)
+		{
+			if (((cellX - minX) & 63) == 0 && cancellationToken.IsCancellationRequested)
+				return;
+
+			double worldX = GetCellWorldX(cellX);
+			double dxNew = worldX - centerX;
+			double dxNewSquared = dxNew * dxNew;
+			if (dxNewSquared > radiusSquared)
+				continue;
+
+			double newHalf = Math.Sqrt(Math.Max(0.0, radiusSquared - dxNewSquared));
+			long minZ = MinimumCellIndex(centerZ - newHalf, jitterBound, _settings.CenterZ) - 1;
+			long maxZ = MaximumCellIndex(centerZ + newHalf, jitterBound, _settings.CenterZ) + 1;
+			long certainOldMin = 1;
+			long certainOldMax = 0;
+
+			if (hasOldCoverage)
+			{
+				double dxOld = worldX - oldCenterX;
+				double dxOldSquared = dxOld * dxOld;
+				if (dxOldSquared < radiusSquared)
+				{
+					double oldHalf = Math.Sqrt(radiusSquared - dxOldSquared);
+					certainOldMin = MinimumCellIndex(oldCenterZ - oldHalf + jitterBound, 0.0, _settings.CenterZ);
+					certainOldMax = MaximumCellIndex(oldCenterZ + oldHalf - jitterBound, 0.0, _settings.CenterZ);
+				}
+			}
+
+			VisitNewCoverageZRange(cellX, worldX, minZ, Math.Min(maxZ, certainOldMin - 1),
+				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
+			VisitNewCoverageZRange(cellX, worldX, Math.Max(minZ, certainOldMax + 1), maxZ,
+				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
+		}
+	}
+
+	private void VisitNewCoverageZRange(
+		long cellX,
+		double worldX,
+		long minZ,
+		long maxZ,
+		double centerX,
+		double centerZ,
+		double oldCenterX,
+		double oldCenterZ,
+		bool hasOldCoverage,
+		double radiusSquared,
+		Action<CellCoordinate> visitor,
+		CancellationToken cancellationToken)
+	{
+		if (minZ > maxZ)
+			return;
+
+		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
+		{
+			if ((cellZ & 127) == 0 && cancellationToken.IsCancellationRequested)
+				return;
+
+			GetCellWorldZ(cellZ, out double worldZ);
+			double dxNew = worldX - centerX;
+			double dzNew = worldZ - centerZ;
+			if (dxNew * dxNew + dzNew * dzNew > radiusSquared)
+				continue;
+
+			if (hasOldCoverage)
+			{
+				double dxOld = worldX - oldCenterX;
+				double dzOld = worldZ - oldCenterZ;
+				if (dxOld * dxOld + dzOld * dzOld <= radiusSquared)
+					continue;
+			}
+
+			visitor(new CellCoordinate(cellX, cellZ));
+		}
+	}
+
+	private void UpdateLodCenter(double targetX, double targetZ)
+	{
+		if (!_hasLodCenter)
+		{
+			_lodCenterX = targetX;
+			_lodCenterZ = targetZ;
+			_hasLodCenter = true;
+			return;
+		}
+
+		double dx = targetX - _lodCenterX;
+		double dz = targetZ - _lodCenterZ;
+		double movementSquared = dx * dx + dz * dz;
+		double threshold = _settings.LodUpdateDistance;
+		if (movementSquared < threshold * threshold)
 			return;
 
 		double oldX = _lodCenterX;
 		double oldZ = _lodCenterZ;
+		_lodCenterX = targetX;
+		_lodCenterZ = targetZ;
+		ReevaluateLodTransitionRegion(oldX, oldZ, targetX, targetZ);
+	}
+
+	/// <summary>Reevaluates every cell whose radial LOD may have changed between two centers.</summary>
+	private void ReevaluateLodTransitionRegion(
+		double oldCenterX,
+		double oldCenterZ,
+		double targetX,
+		double targetZ)
+	{
+		if (_lods.Length <= 1)
+			return;
+
+		double dx = targetX - oldCenterX;
+		double dz = targetZ - oldCenterZ;
+		double movementSquared = dx * dx + dz * dz;
+		if (movementSquared <= 1e-12)
+			return;
+
 		double movement = Math.Sqrt(movementSquared);
-		_lodCenterX = targetPosition.X;
-		_lodCenterZ = targetPosition.Z;
-		_lodDirectionX = dx / movement;
-		_lodDirectionZ = dz / movement;
-		_lodRevision++;
-		_blockedChunks.Clear();
-
-		// Chunks are only spatial build containers. LOD is evaluated per plant
-		// against circular distance from the current target. Rebuild only chunks
-		// where at least one plant actually changes its radial LOD or density.
-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
+		double fullRefreshDistance = Math.Max(
+			_settings.LoadDistance * 0.25,
+			_settings.StreamingUpdateDistance * 4.0);
+		if (movement >= fullRefreshDistance)
 		{
-			if (ChunkMayCrossLodBoundary(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ, movement) &&
-				ChunkHasLodChanges(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ))
-			{
-				_chunksToRebuild.Add(coordinate);
-			}
+			_removeScratch.Clear();
+			foreach (CellCoordinate cell in _plants.Keys)
+				_removeScratch.Add(cell);
+
+			for (int i = 0; i < _removeScratch.Count; i++)
+				ReevaluatePlant(_removeScratch[i], targetX, targetZ);
+
+			_plantBuildCancellation?.Cancel();
+			_pendingPlantSeeds = null;
+			_pendingPlantSeedIndex = 0;
+			_hasCoverageCenter = false;
+			return;
 		}
 
-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
+		// The placement worker filters candidates using its build-time LOD center.
+		// Revisit the entire swept boundary region after its result is committed, not
+		// only the small movement since the previous frame. This also inserts plants
+		// that were rejected by a lower-density LOD before they entered a denser one.
+		double placementMargin = _settings.Spacing * (0.5 + _settings.Jitter * 0.5);
+		for (int lodIndex = 1; lodIndex < _lods.Length; lodIndex++)
 		{
-			bool changed = ChunkMayCrossLodBoundary(
-				coordinate,
-				oldX,
-				oldZ,
-				_lodCenterX,
-				_lodCenterZ,
-				movement) &&
-				ChunkHasLodChanges(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ);
-
-			if (changed)
-				pending.Cancellation.Cancel();
-			else
-				// The pending geometry remains valid because no plant in this chunk
-				// changed its radial LOD assignment between the two centers.
-				pending.Revision = _lodRevision;
+			double boundary = _lods[lodIndex].StartDistance;
+			double inner = Math.Max(0.0, boundary - movement - placementMargin);
+			double outer = boundary + movement + placementMargin;
+			VisitAnnulus(targetX, targetZ, inner, outer, cell => ReevaluatePlant(cell, targetX, targetZ));
 		}
 	}
 
-	private bool ChunkHasLodChanges(
-		ChunkCoordinate coordinate,
-		double oldCenterX,
-		double oldCenterZ,
-		double newCenterX,
-		double newCenterZ)
-	{
-		if (_lods.Length <= 1)
-			return false;
-
-		for (int z = 0; z < _cellsPerChunk; z++)
-		{
-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
-
-			for (int x = 0; x < _cellsPerChunk; x++)
-			{
-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
-
-				bool existedBefore = TryGetPlantPlacement(
-					coordinate, x, z, globalX, globalZ,
-					oldCenterX, oldCenterZ,
-					out PlantPlacement oldPlacement);
-
-				bool existsNow = TryGetPlantPlacement(
-					coordinate, x, z, globalX, globalZ,
-					newCenterX, newCenterZ,
-					out PlantPlacement newPlacement);
-
-				if (existedBefore != existsNow ||
-					(existedBefore && oldPlacement.LodIndex != newPlacement.LodIndex))
-				{
-					return true;
-				}
-			}
-		}
-
-		return false;
-	}
-
-	private bool ChunkMayCrossLodBoundary(
-		ChunkCoordinate coordinate,
-		double oldCenterX,
-		double oldCenterZ,
-		double newCenterX,
-		double newCenterZ,
-		double movement)
-	{
-		if (_lods.Length <= 1)
-			return false;
-
-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
-
-		for (int i = 1; i < _lods.Length; i++)
-		{
-			double radius = _lods[i].StartDistance;
-			if (CircleMayIntersectBounds(radius, oldCenterX, oldCenterZ, minX, maxX, minZ, maxZ, movement) ||
-				CircleMayIntersectBounds(radius, newCenterX, newCenterZ, minX, maxX, minZ, maxZ, movement))
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	private static bool CircleMayIntersectBounds(
-		double radius,
+	private void VisitAnnulus(
 		double centerX,
 		double centerZ,
-		double minX,
-		double maxX,
-		double minZ,
-		double maxZ,
-		double margin)
+		double innerRadius,
+		double outerRadius,
+		Action<CellCoordinate> visitor)
 	{
-		double nearestX = centerX < minX ? minX - centerX : centerX > maxX ? centerX - maxX : 0.0;
-		double nearestZ = centerZ < minZ ? minZ - centerZ : centerZ > maxZ ? centerZ - maxZ : 0.0;
-		double minDistance = Math.Sqrt(nearestX * nearestX + nearestZ * nearestZ);
+		if (outerRadius <= 0.0 || innerRadius > outerRadius)
+			return;
 
-		double farthestX = Math.Max(Math.Abs(centerX - minX), Math.Abs(centerX - maxX));
-		double farthestZ = Math.Max(Math.Abs(centerZ - minZ), Math.Abs(centerZ - maxZ));
-		double maxDistance = Math.Sqrt(farthestX * farthestX + farthestZ * farthestZ);
+		double outerSquared = outerRadius * outerRadius;
+		double innerSquared = innerRadius * innerRadius;
+		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
+		long minX = MinimumCellIndex(centerX - outerRadius, jitterBound, _settings.CenterX) - 1;
+		long maxX = MaximumCellIndex(centerX + outerRadius, jitterBound, _settings.CenterX) + 1;
 
-		return radius >= minDistance - margin && radius <= maxDistance + margin;
+		for (long cellX = minX; cellX <= maxX; cellX++)
+		{
+			double worldX = GetCellWorldX(cellX);
+			double dx = worldX - centerX;
+			double dxSquared = dx * dx;
+			if (dxSquared > outerSquared)
+				continue;
+
+			double outerHalf = Math.Sqrt(Math.Max(0.0, outerSquared - dxSquared));
+			long minZ = MinimumCellIndex(centerZ - outerHalf, jitterBound, _settings.CenterZ) - 1;
+			long maxZ = MaximumCellIndex(centerZ + outerHalf, jitterBound, _settings.CenterZ) + 1;
+			long certainInnerMin = 1;
+			long certainInnerMax = 0;
+
+			if (innerRadius > 0.0 && dxSquared < innerSquared)
+			{
+				double innerHalf = Math.Sqrt(innerSquared - dxSquared);
+				certainInnerMin = MinimumCellIndex(centerZ - innerHalf + jitterBound, 0.0, _settings.CenterZ);
+				certainInnerMax = MaximumCellIndex(centerZ + innerHalf - jitterBound, 0.0, _settings.CenterZ);
+			}
+
+			VisitAnnulusZRange(cellX, worldX, minZ, Math.Min(maxZ, certainInnerMin - 1),
+				centerX, centerZ, innerSquared, outerSquared, visitor);
+			VisitAnnulusZRange(cellX, worldX, Math.Max(minZ, certainInnerMax + 1), maxZ,
+				centerX, centerZ, innerSquared, outerSquared, visitor);
+		}
 	}
 
+	private void VisitAnnulusZRange(
+		long cellX,
+		double worldX,
+		long minZ,
+		long maxZ,
+		double centerX,
+		double centerZ,
+		double innerSquared,
+		double outerSquared,
+		Action<CellCoordinate> visitor)
+	{
+		if (minZ > maxZ)
+			return;
+
+		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
+		{
+			GetCellWorldZ(cellZ, out double worldZ);
+			double dx = worldX - centerX;
+			double dz = worldZ - centerZ;
+			double distanceSquared = dx * dx + dz * dz;
+			if (distanceSquared < innerSquared || distanceSquared > outerSquared)
+				continue;
+
+			visitor(new CellCoordinate(cellX, cellZ));
+		}
+	}
+
+	private void ReevaluatePlant(CellCoordinate cell, double centerX, double centerZ)
+	{
+		GetCellWorldPosition(cell, out double worldX, out double worldZ);
+		bool hasCurrent = _plants.TryGetValue(cell, out PlantRecord current);
+		if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out int desiredLod))
+		{
+			if (hasCurrent)
+				RemovePlant(cell);
+			return;
+		}
+
+		if (hasCurrent)
+		{
+			if (current.LodIndex == desiredLod)
+				return;
+
+			MovePlant(cell, current, desiredLod);
+			return;
+		}
+
+		double dx = worldX - centerX;
+		double dz = worldZ - centerZ;
+		if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance ||
+			_plants.Count >= _settings.MaximumPlantCount)
+		{
+			return;
+		}
+
+		double scale = Lerp(
+			_settings.MinimumScale,
+			_settings.MaximumScale,
+			Hash01(cell.X, cell.Z, ScaleSalt));
+		double yaw = Lerp(
+			_settings.MinimumYaw,
+			_settings.MaximumYaw,
+			Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
+		double groundY = _terrain.GetHeight(worldX, worldZ);
+		AddPlant(new PlantSeed(cell, worldX, worldZ, groundY, (float)scale, (float)yaw), desiredLod);
+	}
+
+	private void MovePlant(CellCoordinate cell, PlantRecord current, int destinationLod)
+	{
+		LodDefinition oldLod = _lods[current.LodIndex];
+		MultiMeshInstance oldInstance = oldLod.Batches[0].Instances[current.InstanceIndex];
+		float scale = oldInstance.Scale.Y;
+		double groundY = oldInstance.Position.Y + oldLod.MinimumModelY * scale;
+		GetCellWorldPosition(cell, out double worldX, out double worldZ);
+		PlantSeed seed = new(cell, worldX, worldZ, groundY, scale, 0f);
+		RemovePlant(cell);
+		AddPlant(seed, destinationLod, oldInstance.Rotation, oldInstance.Scale);
+	}
+
+	private void PruneDistantPlants(double targetX, double targetZ)
+	{
+		if (_plants.Count == 0)
+		{
+			_pruneCenterX = targetX;
+			_pruneCenterZ = targetZ;
+			_hasPruneCenter = true;
+			return;
+		}
+
+		if (_hasPruneCenter)
+		{
+			double dx = targetX - _pruneCenterX;
+			double dz = targetZ - _pruneCenterZ;
+			double pruneDistance = Math.Max(
+				_settings.StreamingUpdateDistance,
+				_settings.UnloadDistance - _settings.LoadDistance);
+			if (dx * dx + dz * dz < pruneDistance * pruneDistance)
+				return;
+		}
+
+		_pruneCenterX = targetX;
+		_pruneCenterZ = targetZ;
+		_hasPruneCenter = true;
+		double unloadSquared = _settings.UnloadDistance * _settings.UnloadDistance;
+		_removeScratch.Clear();
+
+		foreach (CellCoordinate cell in _plants.Keys)
+		{
+			GetCellWorldPosition(cell, out double worldX, out double worldZ);
+			double dx = worldX - targetX;
+			double dz = worldZ - targetZ;
+			if (dx * dx + dz * dz > unloadSquared)
+				_removeScratch.Add(cell);
+		}
+
+		for (int i = 0; i < _removeScratch.Count; i++)
+			RemovePlant(_removeScratch[i]);
+	}
+
+	private void AddPlant(PlantSeed seed, int lodIndex)
+	{
+		AddPlant(seed, lodIndex, Quaternion.CreateFromAxisAngle(Vector3.UnitY, seed.YawRadians), new Vector3(seed.Scale));
+	}
+
+	private void AddPlant(
+		PlantSeed seed,
+		int lodIndex,
+		Quaternion rotation,
+		Vector3 scale)
+	{
+		if (_plants.ContainsKey(seed.Cell))
+			return;
+
+		LodDefinition lod = _lods[lodIndex];
+		MultiMeshInstance instance = new(
+			new Vector3(
+				(float)(seed.WorldX - _settings.CenterX),
+				(float)(seed.GroundY - lod.MinimumModelY * scale.Y),
+				(float)(seed.WorldZ - _settings.CenterZ)),
+			rotation,
+			scale);
+
+		// Reserve all backing arrays before mutating any batch. This keeps their indices
+		// synchronized even when an allocation fails during capacity growth.
+		for (int i = 0; i < lod.Batches.Length; i++)
+			lod.Batches[i].EnsureCapacity(checked(lod.Batches[i].Count + 1));
+
+		int instanceIndex = -1;
+		for (int i = 0; i < lod.Batches.Length; i++)
+		{
+			int index = lod.Batches[i].Add(instance);
+			if (instanceIndex < 0)
+				instanceIndex = index;
+			else if (index != instanceIndex)
+				throw new InvalidOperationException("MultiMesh LOD batches lost their shared instance ordering.");
+		}
+
+		_plants.Add(seed.Cell, new PlantRecord(lodIndex, instanceIndex));
+		_lodPlantCounts[lodIndex]++;
+	}
+
+	private void RemovePlant(CellCoordinate cell)
+	{
+		if (!_plants.Remove(cell, out PlantRecord record))
+			return;
+
+		LodDefinition lod = _lods[record.LodIndex];
+		bool moved = false;
+		MultiMeshInstance movedInstance = default;
+		for (int i = 0; i < lod.Batches.Length; i++)
+		{
+			lod.Batches[i].RemoveAtSwapBack(record.InstanceIndex, out bool batchMoved, out MultiMeshInstance batchMovedInstance);
+			if (i == 0)
+			{
+				moved = batchMoved;
+				movedInstance = batchMovedInstance;
+			}
+			else if (moved != batchMoved)
+			{
+				throw new InvalidOperationException("MultiMesh LOD batches lost their shared instance ordering.");
+			}
+		}
+
+		_lodPlantCounts[record.LodIndex]--;
+		if (!moved)
+			return;
+
+		CellCoordinate movedCell = GetCellCoordinate(movedInstance.Position.X, movedInstance.Position.Z);
+		if (!_plants.TryGetValue(movedCell, out PlantRecord movedRecord) || movedRecord.LodIndex != record.LodIndex)
+			throw new InvalidOperationException("MultiMesh swap-back could not resolve the displaced wheat instance.");
+
+		_plants[movedCell] = movedRecord with { InstanceIndex = record.InstanceIndex };
+	}
+
+	private bool TryGetLod(
+		CellCoordinate cell,
+		double worldX,
+		double worldZ,
+		double centerX,
+		double centerZ,
+		out int lodIndex)
+	{
+		if (Hash01(cell.X, cell.Z, EmptyCellSalt) < _settings.EmptyCellProbability)
+		{
+			lodIndex = -1;
+			return false;
+		}
+
+		double dx = worldX - centerX;
+		double dz = worldZ - centerZ;
+		lodIndex = FindPlantLod(dx * dx + dz * dz);
+		return Hash01(cell.X, cell.Z, LodDensitySalt) < _lods[lodIndex].Density;
+	}
+
+	private int FindPlantLod(double distanceSquared)
+	{
+		int result = 0;
+		for (int i = 1; i < _lods.Length; i++)
+		{
+			double boundary = _lods[i].StartDistance;
+			if (distanceSquared < boundary * boundary)
+				break;
+			result = i;
+		}
+		return result;
+	}
+
+	private void GetCellWorldPosition(CellCoordinate cell, out double worldX, out double worldZ)
+	{
+		double jitterX = (Hash01(cell.X, 0, PositionXSalt) - 0.5) * _settings.Jitter;
+		double jitterZ = (Hash01(0, cell.Z, PositionZSalt) - 0.5) * _settings.Jitter;
+		worldX = _settings.CenterX + (cell.X + 0.5 + jitterX) * _settings.Spacing;
+		worldZ = _settings.CenterZ + (cell.Z + 0.5 + jitterZ) * _settings.Spacing;
+	}
+
+	private double GetCellWorldX(long cellX)
+	{
+		double jitter = (Hash01(cellX, 0, PositionXSalt) - 0.5) * _settings.Jitter;
+		return _settings.CenterX + (cellX + 0.5 + jitter) * _settings.Spacing;
+	}
+
+	private void GetCellWorldZ(long cellZ, out double worldZ)
+	{
+		double jitter = (Hash01(0, cellZ, PositionZSalt) - 0.5) * _settings.Jitter;
+		worldZ = _settings.CenterZ + (cellZ + 0.5 + jitter) * _settings.Spacing;
+	}
+
+	private long MinimumCellIndex(double worldMinimum, double jitterBound, double origin)
+	{
+		return checked((long)Math.Ceiling(
+			(worldMinimum - jitterBound - origin) / _settings.Spacing - 0.5));
+	}
+
+	private long MaximumCellIndex(double worldMaximum, double jitterBound, double origin)
+	{
+		return checked((long)Math.Floor(
+			(worldMaximum + jitterBound - origin) / _settings.Spacing - 0.5));
+	}
+
+	private CellCoordinate GetCellCoordinate(float localX, float localZ)
+	{
+		return new CellCoordinate(
+			checked((long)Math.Floor(localX / _settings.Spacing)),
+			checked((long)Math.Floor(localZ / _settings.Spacing)));
+	}
+
+
+	private double Hash01(long x, long z, ulong salt)
+	{
+		ulong value = HashBits(x, z, salt);
+		return (value >> 11) * (1.0 / 9007199254740992.0);
+	}
+
+	private ulong HashBits(long x, long z, ulong salt)
+	{
+		unchecked
+		{
+			ulong value = (ulong)x * 0x9E3779B185EBCA87UL;
+			value ^= (ulong)z * 0xC2B2AE3D27D4EB4FUL;
+			value ^= _settings.Seed;
+			value ^= salt;
+			value ^= value >> 30;
+			value *= 0xBF58476D1CE4E5B9UL;
+			value ^= value >> 27;
+			value *= 0x94D049BB133111EBUL;
+			value ^= value >> 31;
+			return value;
+		}
+	}
+
+	private static double Lerp(double minimum, double maximum, double amount) =>
+		minimum + (maximum - minimum) * amount;
+
+	private static long ToChunkCoordinate(double worldCoordinate, double chunkSize) =>
+		checked((long)Math.Floor(worldCoordinate / chunkSize));
+
+	private static long EstimateCpuBytes(int vertexCount, bool hasUvs, int indexCount) => checked(
+		(long)vertexCount * sizeof(double) * 6L +
+		(hasUvs ? (long)vertexCount * sizeof(double) * 2L : 0L) +
+		(long)indexCount * sizeof(uint));
+
+	private static long EstimateGpuBytes(int vertexCount, bool hasUvs, int indexCount) => checked(
+		(long)vertexCount * sizeof(float) * 6L +
+		(hasUvs ? (long)vertexCount * sizeof(float) * 2L : 0L) +
+		(long)indexCount * sizeof(uint));
+
 	// -------------------------------------------------------------------------
-	// Far cover
+	// Distant cover: one terrain-following mesh, never per-plant geometry
 	// -------------------------------------------------------------------------
 
 	private void UpdateFarCover(DVector3 targetPosition)
 	{
 		long centerX = ToChunkCoordinate(targetPosition.X, _terrain.ChunkSize);
 		long centerZ = ToChunkCoordinate(targetPosition.Z, _terrain.ChunkSize);
-
 		ProcessFarCoverBuild(targetPosition, centerX, centerZ);
 
 		if (_farCoverBuildTask is not null)
 		{
 			if (_farCoverBuildCenterX != centerX || _farCoverBuildCenterZ != centerZ)
 				_farCoverBuildCancellation?.Cancel();
-
 			return;
 		}
 
@@ -494,8 +1073,6 @@ public sealed class WheatField : IDisposable
 
 		try
 		{
-			// Do not pass the token to Task.Run. The worker observes cancellation
-			// cooperatively and returns null instead of producing a canceled Task.
 			_farCoverBuildTask = Task.Run(
 				() => BuildFarCoverData(centerX, centerZ, cancellation.Token));
 		}
@@ -508,10 +1085,7 @@ public sealed class WheatField : IDisposable
 		}
 	}
 
-	private void ProcessFarCoverBuild(
-		DVector3 targetPosition,
-		long targetCenterX,
-		long targetCenterZ)
+	private void ProcessFarCoverBuild(DVector3 targetPosition, long targetCenterX, long targetCenterZ)
 	{
 		Task<FarCoverBuildResult?>? task = _farCoverBuildTask;
 		if (task is null || !task.IsCompleted)
@@ -520,13 +1094,12 @@ public sealed class WheatField : IDisposable
 		CancellationTokenSource cancellation = _farCoverBuildCancellation!;
 		_farCoverBuildTask = null;
 		_farCoverBuildCancellation = null;
-
 		FarCoverBuildResult? result = null;
 		bool canceled = cancellation.IsCancellationRequested || task.IsCanceled;
 
 		try
 		{
-			if (!task.IsCanceled)
+			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
 				result = task.GetAwaiter().GetResult();
 		}
 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -544,14 +1117,11 @@ public sealed class WheatField : IDisposable
 			cancellation.Dispose();
 		}
 
-		if (canceled || result is null)
-			return;
-
-		// The player may have moved while the mesh was being generated.
-		if (result.CenterX != targetCenterX || result.CenterZ != targetCenterZ)
-			return;
-
-		CommitFarCoverBuild(result, targetPosition);
+		if (!canceled && result is not null &&
+			result.CenterX == targetCenterX && result.CenterZ == targetCenterZ)
+		{
+			CommitFarCoverBuild(result);
+		}
 	}
 
 	private FarCoverBuildResult? BuildFarCoverData(
@@ -566,7 +1136,6 @@ public sealed class WheatField : IDisposable
 		int cellsPerEdge = checked(segmentsPerSide * _farResolution);
 		int vertexSide = checked(cellsPerEdge + 1);
 		long vertexCountLong = checked((long)vertexSide * vertexSide);
-
 		if (vertexCountLong > HardMaximumFarCoverVertexCount)
 		{
 			throw new InvalidOperationException(
@@ -578,37 +1147,16 @@ public sealed class WheatField : IDisposable
 		double originX = (centerX - _terrain.RenderDistance) * _terrain.ChunkSize;
 		double originZ = (centerZ - _terrain.RenderDistance) * _terrain.ChunkSize;
 		double vertexStep = _terrain.ChunkSize / _farResolution;
-
 		int indexCount = CountFarCoverIndices(
-			cellsPerEdge,
-			originX,
-			originZ,
-			vertexStep,
-			centerX,
-			centerZ,
-			cancellationToken,
-			out bool canceled);
-
+			cellsPerEdge, originX, originZ, vertexStep, centerX, centerZ, cancellationToken, out bool canceled);
 		if (canceled || cancellationToken.IsCancellationRequested)
 			return null;
-
-		long triangleCount = indexCount / 3L;
 		if (indexCount == 0)
 			throw new InvalidOperationException("Far-cover settings produced an empty mesh.");
 
-		if (vertexCount > _settings.MaximumTotalVertexCount || triangleCount > _settings.MaximumTotalTriangleCount)
-			throw new InvalidOperationException("The configured total geometry budget is too small for the far wheat cover.");
-
+		long triangleCount = indexCount / 3L;
 		FarCoverGeometry? geometry = BuildFarCoverMesh(
-			originX,
-			originZ,
-			cellsPerEdge,
-			vertexCount,
-			indexCount,
-			centerX,
-			centerZ,
-			cancellationToken);
-
+			originX, originZ, cellsPerEdge, vertexCount, indexCount, centerX, centerZ, cancellationToken);
 		if (geometry is null || cancellationToken.IsCancellationRequested)
 			return null;
 
@@ -624,10 +1172,8 @@ public sealed class WheatField : IDisposable
 			EstimateGpuBytes(vertexCount, true, indexCount));
 	}
 
-	private void CommitFarCoverBuild(FarCoverBuildResult result, DVector3 targetPosition)
+	private void CommitFarCoverBuild(FarCoverBuildResult result)
 	{
-		EnsureFarCoverBudget(result.VertexCount, result.TriangleCount, targetPosition);
-
 		Mesh mesh = new(
 			$"WheatField_FarCover_{result.CenterX}_{result.CenterZ}",
 			new MeshData(
@@ -635,23 +1181,9 @@ public sealed class WheatField : IDisposable
 				result.Geometry.Indices,
 				result.Geometry.Normals,
 				result.Geometry.UVs));
+		Entity entity = CreateFarCoverEntity(mesh, result.OriginX, result.OriginZ, result.CenterX, result.CenterZ);
 
-		Entity entity = CreateFarCoverEntity(
-			mesh,
-			result.OriginX,
-			result.OriginZ,
-			result.CenterX,
-			result.CenterZ);
-
-		if (_farCoverEntity is not null)
-		{
-			_scene.Remove(_farCoverEntity);
-			_loadedVertices -= _farCoverVertexCount;
-			_loadedTriangles -= _farCoverTriangleCount;
-			_loadedCpuBytes -= _farCoverCpuBytes;
-			_loadedGpuBytes -= _farCoverGpuBytes;
-		}
-
+		Entity? previous = _farCoverEntity;
 		_farCoverEntity = entity;
 		_farCoverCenterX = result.CenterX;
 		_farCoverCenterZ = result.CenterZ;
@@ -660,26 +1192,8 @@ public sealed class WheatField : IDisposable
 		_farCoverTriangleCount = result.TriangleCount;
 		_farCoverCpuBytes = result.CpuBytes;
 		_farCoverGpuBytes = result.GpuBytes;
-
-		_loadedVertices += _farCoverVertexCount;
-		_loadedTriangles += _farCoverTriangleCount;
-		_loadedCpuBytes += _farCoverCpuBytes;
-		_loadedGpuBytes += _farCoverGpuBytes;
-	}
-
-	private void EnsureFarCoverBudget(int requiredVertices, long requiredTriangles, DVector3 targetPosition)
-	{
-		while (_loadedVertices - _farCoverVertexCount + requiredVertices > _settings.MaximumTotalVertexCount ||
-			_loadedTriangles - _farCoverTriangleCount + requiredTriangles > _settings.MaximumTotalTriangleCount)
-		{
-			if (!TryFindFarthestDetailedChunk(null, targetPosition, out ChunkCoordinate coordinate, out _))
-			{
-				throw new InvalidOperationException(
-					"The wheat field cannot fit the far cover inside MaximumTotalVertexCount / MaximumTotalTriangleCount.");
-			}
-
-			RemoveLoadedChunk(coordinate);
-		}
+		if (previous is not null)
+			_scene.Remove(previous);
 	}
 
 	private int CountFarCoverIndices(
@@ -694,7 +1208,6 @@ public sealed class WheatField : IDisposable
 	{
 		canceled = false;
 		int visibleCellCount = 0;
-
 		for (int z = 0; z < cellsPerEdge; z++)
 		{
 			if (cancellationToken.IsCancellationRequested)
@@ -702,14 +1215,12 @@ public sealed class WheatField : IDisposable
 				canceled = true;
 				return 0;
 			}
-
 			for (int x = 0; x < cellsPerEdge; x++)
 			{
 				if (IsFarCoverCellVisible(x, z, originX, originZ, vertexStep, centerX, centerZ))
 					visibleCellCount++;
 			}
 		}
-
 		return checked(visibleCellCount * 6);
 	}
 
@@ -744,7 +1255,6 @@ public sealed class WheatField : IDisposable
 	{
 		int vertexSide = cellsPerEdge + 1;
 		double vertexStep = _terrain.ChunkSize / _farResolution;
-
 		if (cancellationToken.IsCancellationRequested)
 			return null;
 
@@ -752,38 +1262,29 @@ public sealed class WheatField : IDisposable
 		DVector3[] normals = new DVector3[vertexCount];
 		DVector2[] uvs = new DVector2[vertexCount];
 		uint[] indices = new uint[indexCount];
-
 		int paddedSide = checked(cellsPerEdge + 3);
 		double[] paddedHeights = new double[checked(paddedSide * paddedSide)];
 
-		// Sample terrain heights.
 		for (int z = -1; z <= cellsPerEdge + 1; z++)
 		{
 			if (cancellationToken.IsCancellationRequested)
 				return null;
-
 			double worldZ = originZ + z * vertexStep;
 			int row = (z + 1) * paddedSide;
-
 			for (int x = -1; x <= cellsPerEdge + 1; x++)
 			{
 				if ((x & 127) == 0 && cancellationToken.IsCancellationRequested)
 					return null;
-
-				double worldX = originX + x * vertexStep;
-				paddedHeights[row + x + 1] = _terrain.GetHeight(worldX, worldZ);
+				paddedHeights[row + x + 1] = _terrain.GetHeight(originX + x * vertexStep, worldZ);
 			}
 		}
 
-		// Generate vertices and normals.
 		for (int z = 0; z <= cellsPerEdge; z++)
 		{
 			if (cancellationToken.IsCancellationRequested)
 				return null;
-
 			int paddedRow = (z + 1) * paddedSide;
 			int vertexRow = z * vertexSide;
-
 			for (int x = 0; x <= cellsPerEdge; x++)
 			{
 				int vertexIndex = vertexRow + x;
@@ -792,47 +1293,35 @@ public sealed class WheatField : IDisposable
 				double localZ = z * vertexStep;
 				double worldX = originX + localX;
 				double worldZ = originZ + localZ;
-
 				positions[vertexIndex] = new DVector3(
 					localX,
 					paddedHeights[paddedIndex] + _settings.FarPlaneYOffset,
 					localZ);
 
-				double heightLeft = paddedHeights[paddedIndex - 1];
-				double heightRight = paddedHeights[paddedIndex + 1];
-				double heightBack = paddedHeights[paddedIndex - paddedSide];
-				double heightForward = paddedHeights[paddedIndex + paddedSide];
-
 				DVector3 normal = new(
-					heightLeft - heightRight,
+					paddedHeights[paddedIndex - 1] - paddedHeights[paddedIndex + 1],
 					2.0 * vertexStep,
-					heightBack - heightForward);
-
+					paddedHeights[paddedIndex - paddedSide] - paddedHeights[paddedIndex + paddedSide]);
 				normals[vertexIndex] = normal.Normalized();
 				uvs[vertexIndex] = new DVector2(worldX / 32.0, worldZ / 32.0);
 			}
 		}
 
-		// Generate indices.
 		int index = 0;
 		for (int z = 0; z < cellsPerEdge; z++)
 		{
 			if (cancellationToken.IsCancellationRequested)
 				return null;
-
 			int row = z * vertexSide;
 			int nextRow = (z + 1) * vertexSide;
-
 			for (int x = 0; x < cellsPerEdge; x++)
 			{
 				if (!IsFarCoverCellVisible(x, z, originX, originZ, vertexStep, centerX, centerZ))
 					continue;
-
 				uint a = (uint)(row + x);
 				uint b = (uint)(row + x + 1);
 				uint c = (uint)(nextRow + x);
 				uint d = (uint)(nextRow + x + 1);
-
 				indices[index++] = a;
 				indices[index++] = b;
 				indices[index++] = d;
@@ -844,10 +1333,8 @@ public sealed class WheatField : IDisposable
 
 		if (cancellationToken.IsCancellationRequested)
 			return null;
-
 		if (index != indices.Length)
 			throw new InvalidOperationException("Far-cover index count changed during mesh generation.");
-
 		return new FarCoverGeometry(positions, indices, normals, uvs);
 	}
 
@@ -858,9 +1345,8 @@ public sealed class WheatField : IDisposable
 		{
 			Transform transform = entity.Add<Transform>();
 			transform.Position = new DVector3(originX, 0.0, originZ);
-			transform.Rotation = new DVector3(0.0, 0.0, 0.0);
-			transform.Scale = new DVector3(1.0, 1.0, 1.0);
-
+			transform.Rotation = DVector3.Zero;
+			transform.Scale = DVector3.One;
 			MeshRenderer renderer = entity.Add<MeshRenderer>();
 			renderer.Mesh = mesh;
 			renderer.Material = _farMaterial!;
@@ -875,842 +1361,164 @@ public sealed class WheatField : IDisposable
 	}
 
 	// -------------------------------------------------------------------------
-	// Streaming and async build scheduling
-	// -------------------------------------------------------------------------
-
-	private void UpdateDetailedStreaming(DVector3 targetPosition)
-	{
-		_desiredChunks.Clear();
-
-		long centerChunkX = ToChunkCoordinate(targetPosition.X - _settings.CenterX, _settings.ChunkSize);
-		long centerChunkZ = ToChunkCoordinate(targetPosition.Z - _settings.CenterZ, _settings.ChunkSize);
-		int range = checked((int)Math.Ceiling(_settings.LoadDistance / _settings.ChunkSize) + 1);
-
-		for (int offsetZ = -range; offsetZ <= range; offsetZ++)
-		{
-			long chunkZ = checked(centerChunkZ + offsetZ);
-			for (int offsetX = -range; offsetX <= range; offsetX++)
-			{
-				long chunkX = checked(centerChunkX + offsetX);
-				ChunkCoordinate coordinate = new(chunkX, chunkZ);
-				double distance = GetChunkDistance(coordinate, targetPosition);
-				if (distance <= _settings.LoadDistance)
-					_desiredChunks.Add(coordinate);
-			}
-		}
-
-		_chunksToRemove.Clear();
-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
-		{
-			if (_desiredChunks.Contains(coordinate))
-				continue;
-
-			double distance = GetChunkDistance(coordinate, targetPosition);
-			if (distance > _settings.UnloadDistance)
-				_chunksToRemove.Add(coordinate);
-			else
-				_desiredChunks.Add(coordinate);
-		}
-
-		for (int i = 0; i < _chunksToRemove.Count; i++)
-			RemoveLoadedChunk(_chunksToRemove[i]);
-
-		// Cancel jobs that are no longer relevant. They remain in the dictionary until
-		// their worker exits, preventing duplicate jobs for the same chunk.
-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
-		{
-			// Once a build becomes outdated, let it finish.
-			// Its result will be committed and the chunk will be queued again.
-			if (pending.RequiresRefresh)
-				continue;
-
-			double pendingDx = _lodCenterX - pending.LodCenterX;
-			double pendingDz = _lodCenterZ - pending.LodCenterZ;
-
-			double pendingMovement = Math.Sqrt(
-				pendingDx * pendingDx +
-				pendingDz * pendingDz);
-
-			bool changed =
-				pendingMovement > 0.0 &&
-				ChunkMayCrossLodBoundary(
-					coordinate,
-					pending.LodCenterX,
-					pending.LodCenterZ,
-					_lodCenterX,
-					_lodCenterZ,
-					pendingMovement) &&
-				ChunkHasLodChanges(
-					coordinate,
-					pending.LodCenterX,
-					pending.LodCenterZ,
-					_lodCenterX,
-					_lodCenterZ);
-
-			if (changed)
-			{
-				pending.RequiresRefresh = true;
-				_chunksToRebuild.Add(coordinate);
-			}
-			else
-			{
-				// The generated geometry still has the correct LOD assignments.
-				// Advance the reference center without restarting the build.
-				pending.Revision = _lodRevision;
-				pending.LodCenterX = _lodCenterX;
-				pending.LodCenterZ = _lodCenterZ;
-			}
-		}
-
-		ProcessCompletedBuilds(targetPosition);
-
-		_pendingChunks.Clear();
-		foreach (ChunkCoordinate coordinate in _desiredChunks)
-		{
-			bool missing = !_loadedChunks.ContainsKey(coordinate);
-			bool needsRebuild = _chunksToRebuild.Contains(coordinate);
-			if ((!missing && !needsRebuild) || _blockedChunks.Contains(coordinate) || _buildingChunks.ContainsKey(coordinate))
-				continue;
-
-			_pendingChunks.Enqueue(coordinate, GetChunkBuildPriority(coordinate, targetPosition));
-		}
-
-		int started = 0;
-		while (started < _settings.MaximumChunkBuildsPerFrame &&
-			_buildingChunks.Count < _settings.MaximumConcurrentChunkBuilds &&
-			_pendingChunks.TryDequeue(out ChunkCoordinate coordinate, out _))
-		{
-			if (!_desiredChunks.Contains(coordinate) || _buildingChunks.ContainsKey(coordinate))
-				continue;
-
-			StartChunkBuild(coordinate);
-			started++;
-		}
-	}
-
-	private void StartChunkBuild(ChunkCoordinate coordinate)
-	{
-		CancellationTokenSource cancellation = new();
-		int revision = _lodRevision;
-		double lodCenterX = _lodCenterX;
-		double lodCenterZ = _lodCenterZ;
-
-		try
-		{
-			// Do not pass the token to Task.Run. The worker handles cancellation
-			// cooperatively and returns null; this avoids Task.Run's canceled-task path.
-			Task<ChunkBuildResult?> task = Task.Run(
-				() => BuildDetailedChunkData(coordinate, lodCenterX, lodCenterZ, cancellation.Token));
-
-			_buildingChunks.Add(
-				coordinate,
-				new PendingBuild(
-					task,
-					cancellation,
-					revision,
-					lodCenterX,
-					lodCenterZ));
-		}
-		catch
-		{
-			cancellation.Dispose();
-			throw;
-		}
-	}
-
-	private void ProcessCompletedBuilds(DVector3 targetPosition)
-	{
-		_completedBuilds.Clear();
-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
-		{
-			if (pending.Task.IsCompleted)
-				_completedBuilds.Add(coordinate);
-		}
-
-		_completedBuilds.Sort((left, right) =>
-			GetChunkBuildPriority(left, targetPosition).CompareTo(
-				GetChunkBuildPriority(right, targetPosition)));
-
-		int committed = 0;
-		for (int i = 0; i < _completedBuilds.Count; i++)
-		{
-			ChunkCoordinate coordinate = _completedBuilds[i];
-			if (!_buildingChunks.Remove(coordinate, out PendingBuild? pending))
-				continue;
-
-			ChunkBuildResult? result = null;
-			bool canceled = pending.Cancellation.IsCancellationRequested || pending.Task.IsCanceled;
-
-			try
-			{
-				if (!canceled)
-					result = pending.Task.GetAwaiter().GetResult();
-			}
-			catch (OperationCanceledException) when (pending.Cancellation.IsCancellationRequested)
-			{
-				canceled = true;
-			}
-			catch (Exception exception)
-			{
-				throw new InvalidOperationException(
-					$"Asynchronous wheat chunk build ({coordinate.X}, {coordinate.Z}) failed.",
-					exception);
-			}
-			finally
-			{
-				pending.Cancellation.Dispose();
-			}
-
-			if (canceled || result is null)
-				continue;
-
-			if (!_desiredChunks.Contains(coordinate))
-				continue;
-
-			bool requiresRefresh =
-				pending.RequiresRefresh ||
-				pending.Revision != _lodRevision;
-
-			CommitChunkBuild(result, targetPosition, requiresRefresh);
-			committed++;
-			if (committed >= _settings.MaximumChunkCommitsPerFrame)
-				break;
-		}
-	}
-
-	private void CommitChunkBuild(
-		ChunkBuildResult result,
-		DVector3 targetPosition,
-		bool requiresRefresh)
-	{
-		ChunkCoordinate coordinate = result.Coordinate;
-		if (result.PlantCount == 0)
-		{
-			if (requiresRefresh)
-			{
-				// Keep the previous geometry until the current build is ready.
-				_chunksToRebuild.Add(coordinate);
-				_blockedChunks.Remove(coordinate);
-			}
-			else
-			{
-				RemoveLoadedChunk(coordinate);
-				_chunksToRebuild.Remove(coordinate);
-				_blockedChunks.Remove(coordinate);
-			}
-
-			return;
-		}
-
-		if (!EnsureDetailedGeometryBudget(coordinate, result.VertexCount, result.TriangleCount, targetPosition))
-		{
-			_blockedChunks.Add(coordinate);
-			return;
-		}
-
-		List<LoadedLodPart> parts = new(result.LodBuilds.Length);
-		try
-		{
-			for (int lodIndex = 0; lodIndex < result.LodBuilds.Length; lodIndex++)
-			{
-				ChunkBuild? build = result.LodBuilds[lodIndex];
-				if (build is null)
-					continue;
-
-				LodDefinition lod = _lods[lodIndex];
-				Mesh mesh = new(
-					$"WheatField_{lod.Name}_{coordinate.X}_{coordinate.Z}",
-					new MeshData(build.Positions, build.Indices, build.Normals, build.UVs));
-				Entity entity = CreateDetailedChunkEntity(coordinate, lod, mesh);
-				parts.Add(new LoadedLodPart(entity, lodIndex));
-			}
-		}
-		catch
-		{
-			for (int i = 0; i < parts.Count; i++)
-				_scene.Remove(parts[i].Entity);
-			throw;
-		}
-
-		if (_loadedChunks.Remove(coordinate, out LoadedChunk? previous))
-		{
-			RemoveLoadedChunkCounters(previous);
-			RemoveLoadedChunkEntities(previous);
-		}
-
-		LoadedChunk loaded = new(
-			parts,
-			result.PlantCounts,
-			result.PlantCount,
-			result.VertexCount,
-			result.TriangleCount,
-			result.CpuBytes,
-			result.GpuBytes);
-		_loadedChunks.Add(coordinate, loaded);
-		AddLoadedChunkCounters(loaded);
-		if (requiresRefresh)
-			_chunksToRebuild.Add(coordinate);
-		else
-			_chunksToRebuild.Remove(coordinate);
-
-		_blockedChunks.Remove(coordinate);
-	}
-
-	// -------------------------------------------------------------------------
-	// Worker-thread geometry generation (no Scene or Entity access in this section)
-	// -------------------------------------------------------------------------
-
-	private ChunkBuildResult? BuildDetailedChunkData(
-		ChunkCoordinate coordinate,
-		double lodCenterX,
-		double lodCenterZ,
-		CancellationToken cancellationToken)
-	{
-		int[] plantCounts = new int[_lods.Length];
-		int totalPlants = 0;
-
-		for (int z = 0; z < _cellsPerChunk; z++)
-		{
-			if (cancellationToken.IsCancellationRequested)
-				return null;
-
-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
-			for (int x = 0; x < _cellsPerChunk; x++)
-			{
-				if ((x & 31) == 0 && cancellationToken.IsCancellationRequested)
-					return null;
-
-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
-				if (!TryGetPlantPlacement(coordinate, x, z, globalX, globalZ, lodCenterX, lodCenterZ, out PlantPlacement placement))
-					continue;
-
-				plantCounts[placement.LodIndex]++;
-				totalPlants++;
-			}
-		}
-
-		if (cancellationToken.IsCancellationRequested)
-			return null;
-
-		if (totalPlants > _settings.MaximumPlantsPerChunk)
-		{
-			throw new InvalidOperationException(
-				$"Wheat chunk ({coordinate.X}, {coordinate.Z}) requires {totalPlants:N0} plants. " +
-				$"MaximumPlantsPerChunk is {_settings.MaximumPlantsPerChunk:N0}.");
-		}
-
-		if (totalPlants == 0)
-			return new ChunkBuildResult(coordinate, plantCounts, Array.Empty<ChunkBuild?>(), 0, 0, 0, 0, 0);
-
-		ChunkBuild?[] lodBuilds = new ChunkBuild?[_lods.Length];
-		long totalVertices = 0;
-		long totalIndices = 0;
-		long cpuBytes = 0;
-		long gpuBytes = 0;
-
-		for (int lodIndex = 0; lodIndex < _lods.Length; lodIndex++)
-		{
-			if (cancellationToken.IsCancellationRequested)
-				return null;
-
-			int count = plantCounts[lodIndex];
-			if (count == 0)
-				continue;
-
-			LodDefinition lod = _lods[lodIndex];
-			long vertexCount = checked((long)count * lod.VerticesPerPlant);
-			long indexCount = checked((long)count * lod.IndexCountPerPlant);
-
-			if (vertexCount > lod.MaximumVerticesPerChunk || vertexCount > int.MaxValue || indexCount > int.MaxValue)
-			{
-				throw new InvalidOperationException(
-					$"Wheat chunk ({coordinate.X}, {coordinate.Z}) at LOD '{lod.Name}' exceeds its geometry budget. " +
-					$"Plants: {count:N0}, Vertices: {vertexCount:N0}/{lod.MaximumVerticesPerChunk:N0}, " +
-					$"Indices: {indexCount:N0}/{int.MaxValue:N0}, " +
-					$"Vertices per plant: {lod.VerticesPerPlant:N0}, Indices per plant: {lod.IndexCountPerPlant:N0}.");
-			}
-
-			totalVertices = checked(totalVertices + vertexCount);
-			totalIndices = checked(totalIndices + indexCount);
-			cpuBytes = checked(cpuBytes + EstimateCpuBytes((int)vertexCount, lod.HasUvs, (int)indexCount));
-			gpuBytes = checked(gpuBytes + EstimateGpuBytes((int)vertexCount, lod.HasUvs, (int)indexCount));
-			lodBuilds[lodIndex] = new ChunkBuild(
-				new DVector3[(int)vertexCount],
-				new DVector3[(int)vertexCount],
-				lod.HasUvs ? new DVector2[(int)vertexCount] : null,
-				new uint[(int)indexCount]);
-		}
-
-		if (totalVertices > HardMaximumVerticesPerChunk)
-		{
-			throw new InvalidOperationException(
-				$"Wheat chunk ({coordinate.X}, {coordinate.Z}) requires {totalVertices:N0} total vertices across its radial LOD meshes. " +
-				$"The hard per-chunk limit is {HardMaximumVerticesPerChunk:N0}. Increase chunk size or use simpler LOD meshes.");
-		}
-
-		double originX = _settings.CenterX + coordinate.X * _settings.ChunkSize;
-		double originZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize;
-
-		for (int z = 0; z < _cellsPerChunk; z++)
-		{
-			if (cancellationToken.IsCancellationRequested)
-				return null;
-
-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
-			for (int x = 0; x < _cellsPerChunk; x++)
-			{
-				if ((x & 31) == 0 && cancellationToken.IsCancellationRequested)
-					return null;
-
-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
-				if (!TryGetPlantPlacement(coordinate, x, z, globalX, globalZ, lodCenterX, lodCenterZ, out PlantPlacement placement))
-					continue;
-
-				LodDefinition lod = _lods[placement.LodIndex];
-				ChunkBuild build = lodBuilds[placement.LodIndex]!;
-				double groundY = _terrain.GetHeight(placement.WorldX, placement.WorldZ);
-				double scale = Lerp(
-					_settings.MinimumScale,
-					_settings.MaximumScale,
-					Hash01(globalX, globalZ, ScaleSalt));
-				double yaw = Lerp(
-					_settings.MinimumYaw,
-					_settings.MaximumYaw,
-					Hash01(globalX, globalZ, RotationSalt));
-				double radians = yaw * DegreesToRadians;
-
-				bool appended = AppendPlant(
-					build,
-					lod,
-					placement.WorldX - _settings.CenterX,
-					groundY,
-					placement.WorldZ - _settings.CenterZ,
-					scale,
-					Math.Sin(radians),
-					Math.Cos(radians),
-					cancellationToken);
-
-				if (!appended)
-					return null;
-			}
-		}
-
-		if (cancellationToken.IsCancellationRequested)
-			return null;
-
-		for (int i = 0; i < lodBuilds.Length; i++)
-		{
-			ChunkBuild? build = lodBuilds[i];
-			if (build is null)
-				continue;
-			if (build.VertexWriteOffset != build.Positions.Length || build.IndexWriteOffset != build.Indices.Length)
-				throw new InvalidOperationException($"Wheat chunk ({coordinate.X}, {coordinate.Z}) was not completely generated.");
-		}
-
-		return new ChunkBuildResult(
-			coordinate,
-			plantCounts,
-			lodBuilds,
-			totalPlants,
-			checked((int)totalVertices),
-			totalIndices / 3L,
-			cpuBytes,
-			gpuBytes);
-	}
-
-	private bool TryGetPlantPlacement(
-		ChunkCoordinate coordinate,
-		int cellX,
-		int cellZ,
-		long globalX,
-		long globalZ,
-		double lodCenterX,
-		double lodCenterZ,
-		out PlantPlacement placement)
-	{
-		placement = default;
-
-		if (Hash01(globalX, globalZ, EmptyCellSalt) < _settings.EmptyCellProbability)
-			return false;
-
-		double jitterX = (Hash01(globalX, globalZ, PositionXSalt) - 0.5) * _settings.Jitter;
-		double jitterZ = (Hash01(globalX, globalZ, PositionZSalt) - 0.5) * _settings.Jitter;
-		double worldX = _settings.CenterX + coordinate.X * _settings.ChunkSize + (cellX + 0.5 + jitterX) * _cellSize;
-		double worldZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize + (cellZ + 0.5 + jitterZ) * _cellSize;
-
-		double dx = worldX - lodCenterX;
-		double dz = worldZ - lodCenterZ;
-		int lodIndex = FindPlantLod(dx * dx + dz * dz);
-		if (Hash01(globalX, globalZ, LodDensitySalt) >= _lods[lodIndex].Density)
-			return false;
-
-		placement = new PlantPlacement(worldX, worldZ, lodIndex);
-		return true;
-	}
-
-	private int FindPlantLod(double distanceSquared)
-	{
-		int result = 0;
-		for (int i = 1; i < _lods.Length; i++)
-		{
-			double boundary = _lods[i].StartDistance;
-			if (distanceSquared < boundary * boundary)
-				break;
-			result = i;
-		}
-		return result;
-	}
-
-	private static bool AppendPlant(
-		ChunkBuild chunk,
-		LodDefinition lod,
-		double localX,
-		double groundY,
-		double localZ,
-		double scale,
-		double sinYaw,
-		double cosYaw,
-		CancellationToken cancellationToken)
-	{
-		for (int meshIndex = 0; meshIndex < lod.Meshes.Length; meshIndex++)
-		{
-			if (cancellationToken.IsCancellationRequested)
-				return false;
-
-			MeshData source = lod.Meshes[meshIndex].Data;
-			int vertexStart = chunk.VertexWriteOffset;
-			int indexStart = chunk.IndexWriteOffset;
-
-			for (int i = 0; i < source.VertexCount; i++)
-			{
-				if ((i & 255) == 0 && cancellationToken.IsCancellationRequested)
-					return false;
-
-				DVector3 sourcePosition = source.Positions[i];
-				DVector3 sourceNormal = source.Normals[i];
-				double scaledX = sourcePosition.X * scale;
-				double scaledZ = sourcePosition.Z * scale;
-
-				chunk.Positions[vertexStart + i] = new DVector3(
-					localX + scaledX * cosYaw + scaledZ * sinYaw,
-					groundY + (sourcePosition.Y - lod.MinimumModelY) * scale,
-					localZ - scaledX * sinYaw + scaledZ * cosYaw);
-
-				double inverseNormalLength = 1.0 / Math.Sqrt(
-					sourceNormal.X * sourceNormal.X +
-					sourceNormal.Y * sourceNormal.Y +
-					sourceNormal.Z * sourceNormal.Z);
-
-				// Preserve the height encoding consumed by the existing Wheat vertex shader.
-				double heightWeight = Math.Clamp(sourcePosition.Y + 0.5, 0.0, 1.0);
-				double encodedNormalScale = 1.0 + heightWeight;
-				chunk.Normals[vertexStart + i] = new DVector3(
-					(sourceNormal.X * cosYaw + sourceNormal.Z * sinYaw) * inverseNormalLength * encodedNormalScale,
-					sourceNormal.Y * inverseNormalLength * encodedNormalScale,
-					(-sourceNormal.X * sinYaw + sourceNormal.Z * cosYaw) * inverseNormalLength * encodedNormalScale);
-			}
-
-			if (chunk.UVs is not null && source.HasUVs)
-				Array.Copy(source.UVs, 0, chunk.UVs, vertexStart, source.VertexCount);
-
-			for (int i = 0; i < source.IndexCount; i++)
-			{
-				if ((i & 255) == 0 && cancellationToken.IsCancellationRequested)
-					return false;
-
-				chunk.Indices[indexStart + i] = checked((uint)vertexStart + source.Indices[i]);
-			}
-
-			chunk.VertexWriteOffset += source.VertexCount;
-			chunk.IndexWriteOffset += source.IndexCount;
-		}
-
-		return true;
-	}
-
-	private Entity CreateDetailedChunkEntity(
-		ChunkCoordinate coordinate,
-		LodDefinition lod,
-		Mesh mesh)
-	{
-		// A chunk can be rebuilt while its previous entity is still alive.
-		// Use a unique generation suffix because CommitChunkBuild creates the
-		// replacement before removing the old entity (transactional replacement).
-		Entity entity = _scene.Add(
-			$"{_entityPrefix}_{lod.Name}_{coordinate.X}_{coordinate.Z}_{Guid.NewGuid():N}");
-		try
-		{
-			Transform transform = entity.Add<Transform>();
-			// Geometry is field-relative, so all LOD parts share one stable field origin.
-			transform.Position = new DVector3(_settings.CenterX, 0.0, _settings.CenterZ);
-			transform.Rotation = new DVector3(0.0, 0.0, 0.0);
-			transform.Scale = new DVector3(1.0, 1.0, 1.0);
-
-			MeshRenderer renderer = entity.Add<MeshRenderer>();
-			renderer.Mesh = mesh;
-			renderer.Material = lod.Material;
-			renderer.Visible = true;
-			return entity;
-		}
-		catch
-		{
-			_scene.Remove(entity);
-			throw;
-		}
-	}
-
-	// -------------------------------------------------------------------------
-	// Geometry budgets and loaded chunk accounting
-	// -------------------------------------------------------------------------
-
-	private bool EnsureDetailedGeometryBudget(
-		ChunkCoordinate replacingCoordinate,
-		int requiredVertices,
-		long requiredTriangles,
-		DVector3 targetPosition)
-	{
-		if (requiredVertices > _settings.MaximumTotalVertexCount ||
-			requiredTriangles > _settings.MaximumTotalTriangleCount)
-		{
-			throw new InvalidOperationException(
-				$"Wheat chunk ({replacingCoordinate.X}, {replacingCoordinate.Z}) alone exceeds the total field geometry budget.");
-		}
-
-		bool replacing = _loadedChunks.ContainsKey(replacingCoordinate);
-		double candidateDistance = GetChunkDistance(replacingCoordinate, targetPosition);
-
-		while (true)
-		{
-			_loadedChunks.TryGetValue(replacingCoordinate, out LoadedChunk? oldChunk);
-			long oldVertices = oldChunk?.VertexCount ?? 0L;
-			long oldTriangles = oldChunk?.TriangleCount ?? 0L;
-			long projectedVertices = _loadedVertices - oldVertices + requiredVertices;
-			long projectedTriangles = _loadedTriangles - oldTriangles + requiredTriangles;
-			int projectedChunkCount = _loadedChunks.Count + (replacing ? 0 : 1);
-
-			if (projectedChunkCount <= _settings.MaximumLoadedChunkCount &&
-				projectedVertices <= _settings.MaximumTotalVertexCount &&
-				projectedTriangles <= _settings.MaximumTotalTriangleCount)
-			{
-				return true;
-			}
-
-			if (!TryFindFarthestDetailedChunk(replacingCoordinate, targetPosition, out ChunkCoordinate farthestCoordinate, out double farthestDistance) ||
-				farthestDistance <= candidateDistance)
-			{
-				return false;
-			}
-
-			RemoveLoadedChunk(farthestCoordinate);
-		}
-	}
-
-	private bool TryFindFarthestDetailedChunk(
-		ChunkCoordinate? excluded,
-		DVector3 targetPosition,
-		out ChunkCoordinate farthestCoordinate,
-		out double farthestDistance)
-	{
-		farthestCoordinate = default;
-		farthestDistance = double.NegativeInfinity;
-		bool found = false;
-
-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
-		{
-			if (excluded.HasValue && coordinate == excluded.Value)
-				continue;
-
-			double distance = GetChunkDistance(coordinate, targetPosition);
-			if (distance <= farthestDistance)
-				continue;
-
-			farthestDistance = distance;
-			farthestCoordinate = coordinate;
-			found = true;
-		}
-
-		return found;
-	}
-
-	private double GetChunkDistance(ChunkCoordinate coordinate, DVector3 targetPosition)
-	{
-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
-		return DistanceToBounds(targetPosition.X, targetPosition.Z, minX, maxX, minZ, maxZ);
-	}
-
-	private double GetChunkBuildPriority(ChunkCoordinate coordinate, DVector3 targetPosition)
-	{
-		double distance = GetChunkDistance(coordinate, targetPosition);
-		if (!_chunksToRebuild.Contains(coordinate))
-			return distance;
-
-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
-		double chunkCenterX = (minX + maxX) * 0.5;
-		double chunkCenterZ = (minZ + maxZ) * 0.5;
-		double fromLodCenterX = chunkCenterX - _lodCenterX;
-		double fromLodCenterZ = chunkCenterZ - _lodCenterZ;
-		double radialLength = Math.Sqrt(fromLodCenterX * fromLodCenterX + fromLodCenterZ * fromLodCenterZ);
-		double forward = radialLength > 1e-6
-			? (fromLodCenterX * _lodDirectionX + fromLodCenterZ * _lodDirectionZ) / radialLength
-			: 0.0;
-
-		// All radial-LOD refreshes are scheduled before new distant chunks.
-		// The leading side of each circle receives priority so upgrades are ready
-		// before the player reaches the affected plants.
-		return distance - _settings.LoadDistance - _settings.ChunkSize - forward * _settings.ChunkSize;
-	}
-
-	private void GetChunkBounds(
-		ChunkCoordinate coordinate,
-		out double minX,
-		out double maxX,
-		out double minZ,
-		out double maxZ)
-	{
-		minX = _settings.CenterX + coordinate.X * _settings.ChunkSize;
-		maxX = minX + _settings.ChunkSize;
-		minZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize;
-		maxZ = minZ + _settings.ChunkSize;
-	}
-
-	private void RemoveLoadedChunk(ChunkCoordinate coordinate)
-	{
-		if (!_loadedChunks.Remove(coordinate, out LoadedChunk? loaded))
-			return;
-
-		RemoveLoadedChunkEntities(loaded);
-		RemoveLoadedChunkCounters(loaded);
-		_chunksToRebuild.Remove(coordinate);
-		_blockedChunks.Remove(coordinate);
-	}
-
-	private void RemoveLoadedChunkEntities(LoadedChunk loaded)
-	{
-		for (int i = 0; i < loaded.Parts.Count; i++)
-			_scene.Remove(loaded.Parts[i].Entity);
-	}
-
-	private void AddLoadedChunkCounters(LoadedChunk loaded)
-	{
-		_loadedPlants += loaded.PlantCount;
-		for (int i = 0; i < loaded.PlantCounts.Length; i++)
-			_lodPlantCounts[i] = checked(_lodPlantCounts[i] + loaded.PlantCounts[i]);
-		_loadedVertices += loaded.VertexCount;
-		_loadedTriangles += loaded.TriangleCount;
-		_loadedCpuBytes += loaded.CpuBytes;
-		_loadedGpuBytes += loaded.GpuBytes;
-	}
-
-	private void RemoveLoadedChunkCounters(LoadedChunk loaded)
-	{
-		_loadedPlants -= loaded.PlantCount;
-		for (int i = 0; i < loaded.PlantCounts.Length; i++)
-			_lodPlantCounts[i] -= loaded.PlantCounts[i];
-		_loadedVertices -= loaded.VertexCount;
-		_loadedTriangles -= loaded.TriangleCount;
-		_loadedCpuBytes -= loaded.CpuBytes;
-		_loadedGpuBytes -= loaded.GpuBytes;
-	}
-
-	// -------------------------------------------------------------------------
-	// Deterministic placement and basic helpers
-	// -------------------------------------------------------------------------
-
-	private double Hash01(long x, long z, ulong salt)
-	{
-		unchecked
-		{
-			ulong value = (ulong)x * 0x9E3779B185EBCA87UL;
-			value ^= (ulong)z * 0xC2B2AE3D27D4EB4FUL;
-			value ^= _settings.Seed;
-			value ^= salt;
-			value ^= value >> 30;
-			value *= 0xBF58476D1CE4E5B9UL;
-			value ^= value >> 27;
-			value *= 0x94D049BB133111EBUL;
-			value ^= value >> 31;
-			return (value >> 11) * (1.0 / 9007199254740992.0);
-		}
-	}
-
-	private static long ToChunkCoordinate(double worldCoordinate, double chunkSize)
-	{
-		return checked((long)Math.Floor(worldCoordinate / chunkSize));
-	}
-
-	private static double DistanceToBounds(
-		double x,
-		double z,
-		double minX,
-		double maxX,
-		double minZ,
-		double maxZ)
-	{
-		double dx = x < minX ? minX - x : x > maxX ? x - maxX : 0.0;
-		double dz = z < minZ ? minZ - z : z > maxZ ? z - maxZ : 0.0;
-		return Math.Sqrt(dx * dx + dz * dz);
-	}
-
-	private static double Lerp(double minimum, double maximum, double amount)
-	{
-		return minimum + (maximum - minimum) * amount;
-	}
-
-	private static long EstimateCpuBytes(int vertexCount, bool hasUvs, int indexCount)
-	{
-		return checked(
-			(long)vertexCount * sizeof(double) * 6L +
-			(hasUvs ? (long)vertexCount * sizeof(double) * 2L : 0L) +
-			(long)indexCount * sizeof(uint));
-	}
-
-	private static long EstimateGpuBytes(int vertexCount, bool hasUvs, int indexCount)
-	{
-		return checked(
-			(long)vertexCount * sizeof(float) * 6L +
-			(hasUvs ? (long)vertexCount * sizeof(float) * 2L : 0L) +
-			(long)indexCount * sizeof(uint));
-	}
-
-	// -------------------------------------------------------------------------
-	// LOD source validation and settings validation
+	// Source mesh preparation and validation
 	// -------------------------------------------------------------------------
 
 	private static LodDefinition[] CreateLodDefinitions(
 		IReadOnlyList<Mesh> baseMeshes,
 		Material baseMaterial,
-		WheatFieldSettings settings)
+		WheatFieldSettings settings,
+		out long sourceCpuBytes,
+		out long sourceGpuBytes)
 	{
-		Mesh[] highMeshes = CopyMeshes(baseMeshes);
-		ValidateAndMeasureMeshes(highMeshes, out int highVertices, out int highIndices, out bool highHasUvs, out double highMinimumY);
+		Dictionary<Guid, Mesh> preparedMeshes = new();
+		HashSet<Guid> measuredMeshes = [];
+		List<LodDefinition> definitions = new(settings.Lods.Count + 1);
+		sourceCpuBytes = 0;
+		sourceGpuBytes = 0;
 
-		LodDefinition[] result = new LodDefinition[settings.Lods.Count + 1];
-		result[0] = new LodDefinition(
-			"High", 0.0, 1.0, highMeshes, baseMaterial,
-			settings.MaximumVerticesPerChunk, highVertices, highIndices, highHasUvs, highMinimumY);
+		Mesh[] highOriginals = CopyMeshes(baseMeshes);
+		Mesh[] highMeshes = PrepareMeshes(highOriginals, preparedMeshes, measuredMeshes, ref sourceCpuBytes, ref sourceGpuBytes,
+			out int highVertices, out int highIndices, out int highTriangles, out double highMinimumY);
+		definitions.Add(new LodDefinition(
+			"High", 0.0, 1.0, highMeshes, baseMaterial, highVertices, highIndices, highTriangles, highMinimumY));
 
 		for (int i = 0; i < settings.Lods.Count; i++)
 		{
 			WheatFieldLodSettings lodSettings = settings.Lods[i];
-			Mesh[] lodMeshes = lodSettings.Meshes is { Count: > 0 }
+			Mesh[] originals = lodSettings.Meshes is { Count: > 0 }
 				? CopyMeshes(lodSettings.Meshes)
-				: highMeshes;
-			ValidateAndMeasureMeshes(lodMeshes, out int vertices, out int indices, out bool hasUvs, out double minimumY);
-
-			result[i + 1] = new LodDefinition(
+				: highOriginals;
+			Mesh[] prepared = PrepareMeshes(originals, preparedMeshes, measuredMeshes, ref sourceCpuBytes, ref sourceGpuBytes,
+				out int vertices, out int indices, out int triangles, out double minimumY);
+			definitions.Add(new LodDefinition(
 				lodSettings.Name,
 				lodSettings.StartDistance,
 				lodSettings.Density,
-				lodMeshes,
+				prepared,
 				lodSettings.Material ?? baseMaterial,
-				lodSettings.MaximumVerticesPerChunk ?? settings.MaximumVerticesPerChunk,
 				vertices,
 				indices,
-				hasUvs,
-				minimumY);
+				triangles,
+				minimumY));
 		}
 
-		return result;
+		return definitions.ToArray();
+	}
+
+	private static Mesh[] PrepareMeshes(
+		IReadOnlyList<Mesh> originals,
+		Dictionary<Guid, Mesh> preparedCache,
+		HashSet<Guid> measured,
+		ref long sourceCpuBytes,
+		ref long sourceGpuBytes,
+		out int totalVertices,
+		out int totalIndices,
+		out int totalTriangles,
+		out double minimumY)
+	{
+		long vertices = 0;
+		long indices = 0;
+		minimumY = double.PositiveInfinity;
+		Mesh[] prepared = new Mesh[originals.Count];
+
+		for (int meshIndex = 0; meshIndex < originals.Count; meshIndex++)
+		{
+			Mesh source = originals[meshIndex];
+			MeshData data = source.Data;
+			ValidateMesh(source);
+			minimumY = Math.Min(minimumY, GetMinimumY(data));
+			vertices = checked(vertices + data.VertexCount);
+			indices = checked(indices + data.IndexCount);
+
+			if (!preparedCache.TryGetValue(source.Id, out Mesh? preparedMesh))
+			{
+				preparedMesh = PrepareWheatMesh(source);
+				preparedCache.Add(source.Id, preparedMesh);
+			}
+			prepared[meshIndex] = preparedMesh;
+
+			if (measured.Add(preparedMesh.Id))
+			{
+				MeshData preparedData = preparedMesh.Data;
+				sourceCpuBytes = checked(sourceCpuBytes +
+					(long)preparedData.VertexCount * sizeof(double) *
+					(preparedData.HasUVs ? 8L : 6L) +
+					(long)preparedData.IndexCount * sizeof(uint));
+				sourceGpuBytes = checked(sourceGpuBytes +
+					(long)preparedData.VertexCount * sizeof(float) * 8L +
+					(long)preparedData.IndexCount * sizeof(uint));
+			}
+		}
+
+		if (vertices <= 0 || vertices > int.MaxValue || indices <= 0 || indices > int.MaxValue || !double.IsFinite(minimumY))
+			throw new ArgumentOutOfRangeException(nameof(originals), "The combined wheat source mesh exceeds the supported range.");
+
+		totalVertices = (int)vertices;
+		totalIndices = (int)indices;
+		totalTriangles = checked(totalIndices / 3);
+		return prepared;
+	}
+
+	private static Mesh PrepareWheatMesh(Mesh source)
+	{
+		MeshData data = source.Data;
+		DVector3[] encodedNormals = new DVector3[data.VertexCount];
+		for (int i = 0; i < data.VertexCount; i++)
+		{
+			DVector3 normal = data.Normals[i];
+			double inverseLength = 1.0 / Math.Sqrt(
+				normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z);
+			double heightWeight = Math.Clamp(data.Positions[i].Y + 0.5, 0.0, 1.0);
+			double encodedScale = 1.0 + heightWeight;
+			encodedNormals[i] = new DVector3(
+				normal.X * inverseLength * encodedScale,
+				normal.Y * inverseLength * encodedScale,
+				normal.Z * inverseLength * encodedScale);
+		}
+
+		// Only the normal stream is derived. Position/index/UV arrays remain shared with the source.
+		return new Mesh(
+			$"{source.Name}_WheatInstance",
+			new MeshData(data.Positions, data.Indices, encodedNormals, data.UVs));
+	}
+
+	private static void ValidateMesh(Mesh mesh)
+	{
+		MeshData data = mesh.Data;
+		if (!data.HasNormals || data.VertexCount <= 0 || data.Positions.Length != data.VertexCount || data.Normals.Length != data.VertexCount)
+			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has invalid positions or normals.", nameof(mesh));
+		if (data.IndexCount <= 0 || data.IndexCount % 3 != 0)
+			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid index count.", nameof(mesh));
+		if (data.HasUVs && data.UVs.Length != data.VertexCount)
+			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid UV array.", nameof(mesh));
+
+		for (int i = 0; i < data.VertexCount; i++)
+		{
+			DVector3 position = data.Positions[i];
+			DVector3 normal = data.Normals[i];
+			if (!double.IsFinite(position.X) || !double.IsFinite(position.Y) || !double.IsFinite(position.Z) ||
+				!double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
+				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains non-finite vertex data.", nameof(mesh));
+			if (normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z <= 1e-20)
+				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a zero-length normal.", nameof(mesh));
+			if (data.HasUVs && (!double.IsFinite(data.UVs[i].X) || !double.IsFinite(data.UVs[i].Y)))
+				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a non-finite UV.", nameof(mesh));
+		}
+
+		for (int i = 0; i < data.IndexCount; i++)
+		{
+			if (data.Indices[i] >= data.VertexCount)
+				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains an invalid index.", nameof(mesh));
+		}
+	}
+
+	private static double GetMinimumY(MeshData data)
+	{
+		double minimum = double.PositiveInfinity;
+		for (int i = 0; i < data.VertexCount; i++)
+			minimum = Math.Min(minimum, data.Positions[i].Y);
+		return minimum;
 	}
 
 	private static Mesh[] CopyMeshes(IReadOnlyList<Mesh> meshes)
@@ -1723,81 +1531,19 @@ public sealed class WheatField : IDisposable
 		return result;
 	}
 
-	private static void ValidateAndMeasureMeshes(
-		IReadOnlyList<Mesh> meshes,
-		out int totalVertexCount,
-		out int totalIndexCount,
-		out bool hasUvs,
-		out double minimumY)
-	{
-		long vertices = 0;
-		long indices = 0;
-		hasUvs = false;
-		minimumY = double.PositiveInfinity;
-
-		for (int meshIndex = 0; meshIndex < meshes.Count; meshIndex++)
-		{
-			Mesh mesh = meshes[meshIndex] ?? throw new ArgumentException($"Mesh at index {meshIndex} is null.", nameof(meshes));
-			MeshData data = mesh.Data;
-			if (!data.HasNormals || data.VertexCount <= 0 || data.Positions.Length != data.VertexCount || data.Normals.Length != data.VertexCount)
-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has invalid positions or normals.", nameof(meshes));
-			if (data.IndexCount <= 0 || data.IndexCount % 3 != 0)
-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid index count.", nameof(meshes));
-			if (data.HasUVs && data.UVs.Length != data.VertexCount)
-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid UV array.", nameof(meshes));
-
-			for (int i = 0; i < data.VertexCount; i++)
-			{
-				DVector3 position = data.Positions[i];
-				DVector3 normal = data.Normals[i];
-				if (!double.IsFinite(position.X) || !double.IsFinite(position.Y) || !double.IsFinite(position.Z) ||
-					!double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains non-finite vertex data.", nameof(meshes));
-
-				double normalLengthSquared = normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z;
-				if (normalLengthSquared <= 1e-20)
-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a zero-length normal.", nameof(meshes));
-
-				if (data.HasUVs)
-				{
-					DVector2 uv = data.UVs[i];
-					if (!double.IsFinite(uv.X) || !double.IsFinite(uv.Y))
-						throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a non-finite UV.", nameof(meshes));
-				}
-				minimumY = Math.Min(minimumY, position.Y);
-			}
-
-			for (int i = 0; i < data.IndexCount; i++)
-			{
-				if (data.Indices[i] >= data.VertexCount)
-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains an invalid index.", nameof(meshes));
-			}
-
-			vertices = checked(vertices + data.VertexCount);
-			indices = checked(indices + data.IndexCount);
-			hasUvs |= data.HasUVs;
-		}
-
-		if (vertices <= 0 || vertices > int.MaxValue || indices <= 0 || indices > int.MaxValue || !double.IsFinite(minimumY))
-			throw new ArgumentOutOfRangeException(nameof(meshes), "The combined wheat source mesh exceeds the supported range.");
-
-		totalVertexCount = (int)vertices;
-		totalIndexCount = (int)indices;
-	}
+	// -------------------------------------------------------------------------
+	// Settings validation and internal data
+	// -------------------------------------------------------------------------
 
 	private static void ValidateSettings(WheatFieldSettings settings)
 	{
 		ValidateFinite(settings.CenterX, nameof(settings.CenterX));
 		ValidateFinite(settings.CenterZ, nameof(settings.CenterZ));
-		ValidatePositiveFinite(settings.ChunkSize, nameof(settings.ChunkSize));
 		ValidatePositiveFinite(settings.Spacing, nameof(settings.Spacing));
-		if (settings.ChunkSize < settings.Spacing)
-			throw new ArgumentOutOfRangeException(nameof(settings.ChunkSize));
 		ValidatePositiveFinite(settings.LoadDistance, nameof(settings.LoadDistance));
 		ValidatePositiveFinite(settings.UnloadDistance, nameof(settings.UnloadDistance));
 		if (settings.UnloadDistance < settings.LoadDistance)
 			throw new ArgumentOutOfRangeException(nameof(settings.UnloadDistance), "UnloadDistance must be greater than or equal to LoadDistance.");
-
 		if (!double.IsFinite(settings.Jitter) || settings.Jitter < 0.0 || settings.Jitter > 0.95)
 			throw new ArgumentOutOfRangeException(nameof(settings.Jitter));
 		if (!double.IsFinite(settings.EmptyCellProbability) || settings.EmptyCellProbability < 0.0 || settings.EmptyCellProbability >= 1.0)
@@ -1812,26 +1558,12 @@ public sealed class WheatField : IDisposable
 		if (settings.MaximumYaw < settings.MinimumYaw)
 			throw new ArgumentOutOfRangeException(nameof(settings.MaximumYaw));
 
-		if (settings.MaximumChunkBuildsPerFrame < 1 || settings.MaximumChunkBuildsPerFrame > 8)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumChunkBuildsPerFrame));
-		if (settings.MaximumConcurrentChunkBuilds < 1 || settings.MaximumConcurrentChunkBuilds > 8)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumConcurrentChunkBuilds));
-		if (settings.MaximumChunkCommitsPerFrame < 1 || settings.MaximumChunkCommitsPerFrame > 8)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumChunkCommitsPerFrame));
-		if (settings.MaximumLoadedChunkCount < 1)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumLoadedChunkCount));
-		if (settings.MaximumPlantsPerChunk < 1 || settings.MaximumPlantsPerChunk > HardMaximumPlantCountPerChunk)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantsPerChunk));
-		ValidateVertexLimit(settings.MaximumVerticesPerChunk, nameof(settings.MaximumVerticesPerChunk));
-
-		if (settings.MaximumTotalVertexCount < 1 || settings.MaximumTotalVertexCount > HardMaximumTotalVertexCount)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumTotalVertexCount));
-		if (settings.MaximumTotalTriangleCount < 1 || settings.MaximumTotalTriangleCount > HardMaximumTotalTriangleCount)
-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumTotalTriangleCount));
-
+		ValidatePositiveFinite(settings.StreamingUpdateDistance, nameof(settings.StreamingUpdateDistance));
 		ValidatePositiveFinite(settings.LodUpdateDistance, nameof(settings.LodUpdateDistance));
-		if (!double.IsFinite(settings.TransitionHysteresis) || settings.TransitionHysteresis < 0.0)
-			throw new ArgumentOutOfRangeException(nameof(settings.TransitionHysteresis));
+		if (settings.MaximumPlantAddsPerFrame < 1 || settings.MaximumPlantAddsPerFrame > 100_000)
+			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantAddsPerFrame));
+		if (settings.MaximumPlantCount < 1 || settings.MaximumPlantCount > HardMaximumPlantCount)
+			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantCount));
 
 		if (settings.Lods is null)
 			throw new ArgumentNullException(nameof(settings.Lods));
@@ -1849,12 +1581,9 @@ public sealed class WheatField : IDisposable
 				throw new ArgumentOutOfRangeException(nameof(lod.StartDistance), "LOD distances must be finite and strictly increasing.");
 			if (!double.IsFinite(lod.Density) || lod.Density <= 0.0 || lod.Density > previousDensity)
 				throw new ArgumentOutOfRangeException(nameof(lod.Density), "LOD density must be greater than zero and cannot increase at farther LODs.");
-			if (lod.MaximumVerticesPerChunk.HasValue)
-				ValidateVertexLimit(lod.MaximumVerticesPerChunk.Value, nameof(lod.MaximumVerticesPerChunk));
 			previousDistance = lod.StartDistance;
 			previousDensity = lod.Density;
 		}
-
 		if (settings.LoadDistance < previousDistance)
 			throw new ArgumentOutOfRangeException(nameof(settings.LoadDistance), "LoadDistance must reach at least the last detailed LOD boundary.");
 
@@ -1872,12 +1601,6 @@ public sealed class WheatField : IDisposable
 		}
 	}
 
-	private static void ValidateVertexLimit(int value, string parameterName)
-	{
-		if (value < 1 || value > HardMaximumVerticesPerChunk)
-			throw new ArgumentOutOfRangeException(parameterName, $"The vertex limit must be between 1 and {HardMaximumVerticesPerChunk:N0}.");
-	}
-
 	private static void ValidateFinite(double value, string parameterName)
 	{
 		if (!double.IsFinite(value))
@@ -1890,10 +1613,6 @@ public sealed class WheatField : IDisposable
 			throw new ArgumentOutOfRangeException(parameterName);
 	}
 
-	// -------------------------------------------------------------------------
-	// Internal data types
-	// -------------------------------------------------------------------------
-
 	private sealed class LodDefinition
 	{
 		public string Name { get; }
@@ -1901,12 +1620,11 @@ public sealed class WheatField : IDisposable
 		public double Density { get; }
 		public Mesh[] Meshes { get; }
 		public Material Material { get; }
-		public int MaximumVerticesPerChunk { get; }
 		public int VerticesPerPlant { get; }
-		public int IndexCountPerPlant { get; }
-		public long TrianglesPerPlant => IndexCountPerPlant / 3L;
-		public bool HasUvs { get; }
+		public int IndicesPerPlant { get; }
+		public int TrianglesPerPlant { get; }
 		public double MinimumModelY { get; }
+		public MultiMeshBatch[] Batches { get; set; } = [];
 
 		public LodDefinition(
 			string name,
@@ -1914,10 +1632,9 @@ public sealed class WheatField : IDisposable
 			double density,
 			Mesh[] meshes,
 			Material material,
-			int maximumVerticesPerChunk,
 			int verticesPerPlant,
-			int indexCountPerPlant,
-			bool hasUvs,
+			int indicesPerPlant,
+			int trianglesPerPlant,
 			double minimumModelY)
 		{
 			Name = name;
@@ -1925,26 +1642,43 @@ public sealed class WheatField : IDisposable
 			Density = density;
 			Meshes = meshes;
 			Material = material;
-			MaximumVerticesPerChunk = maximumVerticesPerChunk;
 			VerticesPerPlant = verticesPerPlant;
-			IndexCountPerPlant = indexCountPerPlant;
-			HasUvs = hasUvs;
+			IndicesPerPlant = indicesPerPlant;
+			TrianglesPerPlant = trianglesPerPlant;
 			MinimumModelY = minimumModelY;
 		}
 	}
 
-	private readonly record struct ChunkCoordinate(long X, long Z);
-	private readonly record struct PlantPlacement(double WorldX, double WorldZ, int LodIndex);
-	private sealed record LoadedLodPart(Entity Entity, int LodIndex);
+	private readonly record struct CellCoordinate(long X, long Z);
+	private readonly record struct PlantRecord(int LodIndex, int InstanceIndex);
+	private readonly record struct PlantSeed(
+		CellCoordinate Cell,
+		double WorldX,
+		double WorldZ,
+		double GroundY,
+		float Scale,
+		float YawRadians);
 
-	private sealed record LoadedChunk(
-		List<LoadedLodPart> Parts,
-		int[] PlantCounts,
-		int PlantCount,
-		int VertexCount,
-		long TriangleCount,
-		long CpuBytes,
-		long GpuBytes);
+	private sealed class PlantSeedDistanceComparer : IComparer<PlantSeed>
+	{
+		private readonly double _centerX;
+		private readonly double _centerZ;
+
+		public PlantSeedDistanceComparer(double centerX, double centerZ)
+		{
+			_centerX = centerX;
+			_centerZ = centerZ;
+		}
+
+		public int Compare(PlantSeed left, PlantSeed right)
+		{
+			double leftX = left.WorldX - _centerX;
+			double leftZ = left.WorldZ - _centerZ;
+			double rightX = right.WorldX - _centerX;
+			double rightZ = right.WorldZ - _centerZ;
+			return (leftX * leftX + leftZ * leftZ).CompareTo(rightX * rightX + rightZ * rightZ);
+		}
+	}
 
 	private sealed record FarCoverGeometry(
 		DVector3[] Positions,
@@ -1958,61 +1692,6 @@ public sealed class WheatField : IDisposable
 		long CenterZ,
 		double OriginX,
 		double OriginZ,
-		int VertexCount,
-		long TriangleCount,
-		long CpuBytes,
-		long GpuBytes);
-
-	private sealed class PendingBuild
-	{
-		public Task<ChunkBuildResult?> Task { get; }
-		public CancellationTokenSource Cancellation { get; }
-
-		public int Revision { get; set; }
-
-		public double LodCenterX { get; set; }
-		public double LodCenterZ { get; set; }
-
-		public bool RequiresRefresh { get; set; }
-
-		public PendingBuild(
-			Task<ChunkBuildResult?> task,
-			CancellationTokenSource cancellation,
-			int revision,
-			double lodCenterX,
-			double lodCenterZ)
-		{
-			Task = task;
-			Cancellation = cancellation;
-			Revision = revision;
-			LodCenterX = lodCenterX;
-			LodCenterZ = lodCenterZ;
-		}
-	}
-
-	private sealed class ChunkBuild
-	{
-		public DVector3[] Positions { get; }
-		public DVector3[] Normals { get; }
-		public DVector2[]? UVs { get; }
-		public uint[] Indices { get; }
-		public int VertexWriteOffset { get; set; }
-		public int IndexWriteOffset { get; set; }
-
-		public ChunkBuild(DVector3[] positions, DVector3[] normals, DVector2[]? uvs, uint[] indices)
-		{
-			Positions = positions;
-			Normals = normals;
-			UVs = uvs;
-			Indices = indices;
-		}
-	}
-
-	private sealed record ChunkBuildResult(
-		ChunkCoordinate Coordinate,
-		int[] PlantCounts,
-		ChunkBuild?[] LodBuilds,
-		int PlantCount,
 		int VertexCount,
 		long TriangleCount,
 		long CpuBytes,

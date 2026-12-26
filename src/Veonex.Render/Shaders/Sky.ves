@@ -1,4 +1,3 @@
-
 ###VERT
 #version 450
 
@@ -30,381 +29,185 @@ layout(set = 0, binding = 0) uniform SkyBuffer
 layout(location = 0) in vec2 FragUV;
 layout(location = 0) out vec4 OutColor;
 
-vec3 mod289(vec3 x)
+float hash13(vec3 p3)
 {
-    return x - floor(x * (1.0 / 289.0)) * 289.0;
+    p3 = fract(p3 * 0.1031);
+    p3 += dot(p3, p3.zyx + 31.32);
+    return fract((p3.x + p3.y) * p3.z);
 }
 
-vec2 mod289(vec2 x)
+float valueNoise3D(vec3 x)
 {
-    return x - floor(x * (1.0 / 289.0)) * 289.0;
+    vec3 i = floor(x);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+
+    vec4 v0 = vec4(
+        hash13(i),
+        hash13(i + vec3(1.0, 0.0, 0.0)),
+        hash13(i + vec3(0.0, 1.0, 0.0)),
+        hash13(i + vec3(1.0, 1.0, 0.0))
+    );
+    vec4 v1 = vec4(
+        hash13(i + vec3(0.0, 0.0, 1.0)),
+        hash13(i + vec3(1.0, 0.0, 1.0)),
+        hash13(i + vec3(0.0, 1.0, 1.0)),
+        hash13(i + vec3(1.0, 1.0, 1.0))
+    );
+
+    vec4 m = mix(v0, v1, f.z);
+    vec2 m2 = mix(m.xy, m.zw, f.y);
+    return mix(m2.x, m2.y, f.x);
 }
 
-vec3 permute(vec3 x)
+// Всего 2 октавы вместо 3 (экономия ~35% ALU на каждую точку)
+float cloudNoiseFast(vec3 p)
 {
-    return mod289(((x * 34.0) + 1.0) * x);
+    float n1 = valueNoise3D(p);
+    float n2 = valueNoise3D(p * 2.18 + vec3(13.1, 7.4, 5.2));
+    return n1 * 0.68 + n2 * 0.32;
 }
 
-float simplexNoise(vec2 v)
+float sampleCloudDensity(vec3 pos, float heightFraction, vec3 wind)
 {
-    const vec4 C = vec4(
-        0.2113248654,
-        0.3660254038,
-       -0.5773502692,
-        0.0243902439
-    );
+    vec3 p = pos * 0.46 + wind;
 
-    vec2 i = floor(v + dot(v, C.yy));
+    float baseNoise = cloudNoiseFast(p);
 
-    vec2 x0 = v - i + dot(i, C.xx);
+    // Простой параболический профиль вместо двух smoothstep
+    float heightProfile = 4.0 * heightFraction * (1.0 - heightFraction);
+    heightProfile = smoothstep(0.15, 0.85, heightProfile);
 
-    vec2 i1 = x0.x > x0.y
-        ? vec2(1.0, 0.0)
-        : vec2(0.0, 1.0);
-
-    vec4 x12 = x0.xyxy + C.xxzz;
-    x12.xy -= i1;
-
-    i = mod289(i);
-
-    vec3 p = permute(
-        permute(
-            i.y + vec3(0.0, i1.y, 1.0)
-        ) +
-        i.x + vec3(0.0, i1.x, 1.0)
-    );
-
-    vec3 m = max(
-        0.5 - vec3(
-            dot(x0, x0),
-            dot(x12.xy, x12.xy),
-            dot(x12.zw, x12.zw)
-        ),
-        0.0
-    );
-
-    m = m * m;
-    m = m * m;
-
-    vec3 x = 2.0 * fract(p * C.www) - 1.0;
-    vec3 h = abs(x) - 0.5;
-    vec3 ox = floor(x + 0.5);
-    vec3 a0 = x - ox;
-
-    m *= 1.79284291400159 -
-         0.85373472095314 * (a0 * a0 + h * h);
-
-    vec3 g;
-
-    g.x = a0.x * x0.x + h.x * x0.y;
-    g.yz = a0.yz * x12.xz + h.yz * x12.yw;
-
-    return 130.0 * dot(m, g);
-}
-
-float cloudFbm(vec2 p)
-{
-    float value = 0.0;
-    float amplitude = 0.5;
-
-    mat2 transform = mat2(
-        1.6, 1.2,
-       -1.2, 1.6
-    );
-
-    for (int i = 0; i < 3; i++)
-    {
-        value += simplexNoise(p) * amplitude;
-
-        p = transform * p + vec2(17.1, 9.2);
-
-        amplitude *= 0.5;
-    }
-
-    return value / 0.875;
+    float density = baseNoise * heightProfile;
+    return smoothstep(0.32, 0.65, density);
 }
 
 void main()
 {
     float time = Parameters.x;
-
     vec2 ndc = FragUV * 2.0 - 1.0;
 
-    vec4 nearPoint =
-        InverseViewProjection *
-        vec4(ndc, 0.0, 1.0);
-
-    vec4 farPoint =
-        InverseViewProjection *
-        vec4(ndc, 1.0, 1.0);
+    vec4 nearPoint = InverseViewProjection * vec4(ndc, 0.0, 1.0);
+    vec4 farPoint = InverseViewProjection * vec4(ndc, 1.0, 1.0);
 
     nearPoint /= nearPoint.w;
     farPoint /= farPoint.w;
 
-    vec3 direction = normalize(
-        farPoint.xyz - nearPoint.xyz
-    );
-
+    vec3 direction = normalize(farPoint.xyz - nearPoint.xyz);
     float height = direction.y;
 
-    vec3 horizonColor = vec3(
-        0.94,
-        0.68,
-        0.47
-    );
+    vec3 sunDirection = normalize(vec3(-0.62, 0.22, -0.74));
 
-    vec3 middleColor = vec3(
-        0.52,
-        0.72,
-        0.88
-    );
-
-    vec3 zenithColor = vec3(
-        0.15,
-        0.39,
-        0.70
-    );
+    vec3 horizonColor = vec3(0.96, 0.66, 0.43);
+    vec3 middleColor = vec3(0.50, 0.71, 0.88);
+    vec3 zenithColor = vec3(0.14, 0.37, 0.68);
 
     float skyHeight = clamp(height, 0.0, 1.0);
 
-    float horizonBlend = smoothstep(
-        0.0,
-        0.48,
-        skyHeight
-    );
+    vec3 color = mix(horizonColor, middleColor, smoothstep(0.0, 0.46, skyHeight));
+    color = mix(color, zenithColor, smoothstep(0.32, 0.96, skyHeight) * 0.92);
 
-    vec3 color = mix(
-        horizonColor,
-        middleColor,
-        horizonBlend
-    );
-
-    float zenithBlend = smoothstep(
-        0.35,
-        0.98,
-        skyHeight
-    );
-
-    color = mix(
-        color,
-        zenithColor,
-        zenithBlend * 0.92
-    );
-
-    float horizonHaze = 1.0 - smoothstep(
-        0.015,
-        0.32,
-        max(height, 0.0)
-    );
-
-    color = mix(
-        color,
-        vec3(0.99, 0.83, 0.68),
-        horizonHaze * 0.17
-    );
-
-    vec3 sunDirection = normalize(
-        vec3(-0.62, 0.26, -0.74)
-    );
-
-    float sunDot = max(
-        dot(direction, sunDirection),
-        0.0
-    );
-
+    float sunDot = max(dot(direction, sunDirection), 0.0);
     float sunGlow = pow(sunDot, 8.0);
     float wideGlow = sunDot * sunDot;
 
-    color +=
-        vec3(1.0, 0.70, 0.43) *
-        (wideGlow * 0.035 + sunGlow * 0.15);
+    color += vec3(1.0, 0.68, 0.40) * (wideGlow * 0.05 + sunGlow * 0.18);
 
-    float sunDisk = smoothstep(
-        0.99955,
-        0.99982,
-        sunDot
-    );
+    float sunDisk = smoothstep(0.99955, 0.99982, sunDot);
+    color = mix(color, vec3(1.0, 0.95, 0.84), sunDisk);
 
-    color = mix(
-        color,
-        vec3(1.0, 0.95, 0.84),
-        sunDisk
-    );
-
-    if (height > 0.025 && height < 0.94)
+    if (height > 0.035)
     {
-        vec2 cloudUV =
-            direction.xz *
-            (0.22 / max(height, 0.09));
+        float cloudBottom = 1.45;
+        float cloudTop = 2.45;
+        // Повысили safeY, чтобы шаг луча у горизонта не растягивался и не полосил
+        float safeY = max(height, 0.12);
 
-        cloudUV *= 3.2;
+        float tStart = cloudBottom / safeY;
+        float tEnd = cloudTop / safeY;
 
-        cloudUV += vec2(
-            time * 0.0038,
-            time * 0.0012
-        );
+        // 5 шагов вместо 10 — двукратный прирост скорости
+        const int STEPS = 5;
+        float stepSize = (tEnd - tStart) * 0.2;
 
-        vec2 warpPosition = cloudUV * 0.30;
+        float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+        float t = tStart + jitter * stepSize;
 
-        vec2 warp = vec2(
-            simplexNoise(
-                warpPosition + vec2(2.7, 1.9)
-            ),
-            simplexNoise(
-                warpPosition + vec2(8.2, 5.4)
-            )
-        );
+        vec3 wind = vec3(time * 0.045, 0.0, time * 0.018);
 
-        cloudUV += warp * 0.48;
+        float transmittance = 1.0;
+        vec3 scatteredLight = vec3(0.0);
 
-        float broad = cloudFbm(
-            cloudUV * 0.72
-        );
+        float hgPhase = 0.35 + 0.65 * pow(sunDot, 4.0);
+        // Направленный фактор света без второго луча
+        float sunSide = clamp(dot(direction.xz, sunDirection.xz) * 0.5 + 0.5, 0.0, 1.0);
 
-        float billowNoise = simplexNoise(
-            cloudUV * 1.25 +
-            vec2(7.1, 3.8)
-        );
+        vec3 ambientShadow = vec3(0.50, 0.55, 0.65);
+        vec3 ambientTop = vec3(0.89, 0.91, 0.96);
+        vec3 directGolden = vec3(1.0, 0.80, 0.56) * (1.1 + hgPhase * 0.65);
 
-        float detail = simplexNoise(
-            cloudUV * 2.55 +
-            vec2(13.2, 8.4)
-        );
+        for (int i = 0; i < STEPS; i++)
+        {
+            if (transmittance < 0.03) break;
 
-        float billow = 1.0 - abs(billowNoise);
+            vec3 samplePos = direction * t;
+            float hFrac = samplePos.y - cloudBottom; // т.к. cloudTop - cloudBottom == 1.0
 
-        float cloudField =
-            broad * 0.75 +
-            (billow - 0.5) * 0.30 +
-            detail * 0.035;
+            float density = sampleCloudDensity(samplePos, hFrac, wind);
 
-        float cloudMask = smoothstep(
-            0.075,
-            0.31,
-            cloudField
-        );
+            if (density > 0.005)
+            {
+                // Аналитическое самозатенение: верх и тонкие края получают больше солнца, низ и центр — меньше
+                float lightEnergy = clamp(hFrac * 1.15 - density * 0.45 + sunSide * 0.25, 0.0, 1.0);
+                float powder = 1.0 - exp(-density * 3.2);
 
-        float lowerFade = smoothstep(
-            0.035,
-            0.13,
-            height
-        );
+                vec3 ambient = mix(ambientShadow, ambientTop, hFrac);
+                vec3 stepLight = ambient + directGolden * lightEnergy * (0.45 + 0.55 * powder);
 
-        float upperFade = 1.0 - smoothstep(
-            0.75,
-            0.93,
-            height
-        );
+                float sigma = density * 1.45;
+                float stepTransmittance = exp(-sigma * stepSize);
 
-        float cloudAlpha =
-            cloudMask *
-            lowerFade *
-            upperFade *
-            0.96;
+                scatteredLight += transmittance * stepLight * (1.0 - stepTransmittance);
+                transmittance *= stepTransmittance;
+            }
 
-        float cloudCore = smoothstep(
-            0.20,
-            0.43,
-            cloudField
-        );
+            t += stepSize;
+        }
 
-        float cloudLight = clamp(
-            0.48 +
-            broad * 0.27 +
-            billow * 0.19 +
-            detail * 0.06,
-            0.0,
-            1.0
-        );
+        float horizonCloudFade = smoothstep(0.035, 0.20, height);
+        float cloudAlpha = (1.0 - transmittance) * horizonCloudFade;
 
-        vec3 cloudShadow = vec3(
-            0.37,
-            0.43,
-            0.53
-        );
-
-        vec3 cloudMiddle = vec3(
-            0.77,
-            0.82,
-            0.88
-        );
-
-        vec3 cloudTop = vec3(
-            1.0,
-            0.98,
-            0.94
-        );
-
-        vec3 cloudColor = mix(
-            cloudShadow,
-            cloudMiddle,
-            cloudLight
-        );
-
-        cloudColor = mix(
-            cloudColor,
-            cloudTop,
-            cloudCore * 0.75
-        );
-
-        float goldenLighting =
-            (1.0 - smoothstep(0.20, 0.65, height)) *
-            0.24;
-
-        cloudColor = mix(
-            cloudColor,
-            vec3(1.0, 0.82, 0.65),
-            goldenLighting * (0.45 + cloudCore * 0.35)
-        );
-
-        color = mix(
-            color,
-            cloudColor,
-            cloudAlpha
-        );
+        color = color * (1.0 - cloudAlpha) + scatteredLight * horizonCloudFade;
     }
 
-    vec3 groundBottomColor = vec3(
-        0.27,
-        0.29,
-        0.31
-    );
+    float hazeHeight = max(height, 0.0);
+    float hazeDensity = exp(-hazeHeight * 7.5);
+    float hazeFade = 1.0 - smoothstep(0.18, 0.58, hazeHeight);
 
-    vec3 groundHorizonColor = vec3(
-        0.61,
-        0.61,
-        0.58
-    );
+    vec2 horizonDirection = normalize(direction.xz + vec2(0.00001));
+    vec2 hazeSunDirection = normalize(sunDirection.xz);
 
-    float groundGradient = smoothstep(
-        -0.92,
-        0.035,
-        height
-    );
+    float sunAlignment = max(dot(horizonDirection, hazeSunDirection), 0.0);
+    float warmHaze = pow(sunAlignment, 4.0);
 
-    vec3 groundColor = mix(
-        groundBottomColor,
-        groundHorizonColor,
-        groundGradient
-    );
+    vec3 coolHazeColor = vec3(0.73, 0.81, 0.89);
+    vec3 warmHazeColor = vec3(1.0, 0.77, 0.56);
 
-    groundColor += vec3(
-        0.055,
-        0.035,
-        0.018
-    ) * groundGradient;
+    vec3 hazeColor = mix(coolHazeColor, warmHazeColor, warmHaze);
+    float hazeStrength = hazeDensity * hazeFade * 0.40;
 
-    float groundMask = 1.0 - smoothstep(
-        -0.028,
-        0.030,
-        height
-    );
+    color = mix(color, hazeColor, hazeStrength);
 
-    color = mix(
-        color,
-        groundColor,
-        groundMask
-    );
+    vec3 groundBottomColor = vec3(0.27, 0.29, 0.31);
+    vec3 groundHorizonColor = vec3(0.66, 0.64, 0.60);
+
+    float groundGradient = smoothstep(-0.92, 0.035, height);
+    vec3 groundColor = mix(groundBottomColor, groundHorizonColor, groundGradient);
+    groundColor += vec3(0.06, 0.038, 0.02) * groundGradient;
+
+    float groundMask = 1.0 - smoothstep(-0.028, 0.030, height);
+    color = mix(color, groundColor, groundMask);
 
     OutColor = vec4(color, 1.0);
 }
+

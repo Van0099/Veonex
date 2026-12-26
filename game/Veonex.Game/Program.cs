@@ -1,4 +1,9 @@
-﻿using SDL;
+﻿
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using SDL;
 using Veonex.Assets;
 using Veonex.Core;
 using Veonex.Core.Logging;
@@ -7,14 +12,12 @@ using Veonex.Input;
 using Veonex.Mathematics;
 using Veonex.Physics;
 using Veonex.Render;
-using Veonex.UI;
 
 // (temp) for dotnet run
 Directory.SetCurrentDirectory(AppContext.BaseDirectory);
 
-
 /// <summary>
-/// test sandbox project
+/// Test sandbox project.
 /// </summary>
 WindowParameters parameters = new()
 {
@@ -43,53 +46,7 @@ try
 
 	const string fontPath = "assets/fonts/Roboto-Regular.ttf";
 
-	UIDocument uiDocument = new()
-	{
-		Name = "HUD"
-	};
-
-	Element counter = TextPrefab.Create(
-		name: "Counter",
-		content: "60 FPS",
-		fontPath: fontPath,
-		fontSize: 12.0,
-		position: new DVector2(6.0, 6.0),
-		size: new DVector2(296.0, 24.0));
-
-	Element renderStatsLabel = TextPrefab.Create(
-		name: "RenderStats",
-		content: string.Empty,
-		fontPath: fontPath,
-		fontSize: 12.0,
-		position: new DVector2(6.0, 36.0),
-		size: new DVector2(900.0, 48.0));
-
-	Element positionLabel = TextPrefab.Create(
-		name: "PositionStats",
-		content: string.Empty,
-		fontPath: fontPath,
-		fontSize: 12.0,
-		position: new DVector2(6.0, 72.0),
-		size: new DVector2(196.0, 48.0));
-
-	Element consoleLabel = TextPrefab.Create(
-		name: "Console",
-		content: "Veonex Console",
-		fontPath: fontPath,
-		fontSize: 12.0,
-		position: DVector2.Zero,
-		size: new DVector2(600.0, 300.0),
-		layout: new Layout
-		{
-			HorizontalAlignment = HorizontalAlignment.Left,
-			VerticalAlignment = VerticalAlignment.Bottom,
-			Margin = new Thickness(6.0)
-		});
-
-	uiDocument.Root.AddChild(counter);
-	uiDocument.Root.AddChild(renderStatsLabel);
-	uiDocument.Root.AddChild(positionLabel);
-	uiDocument.Root.AddChild(consoleLabel);
+	Hud hud = new(fontPath);
 
 	Scene scene = new();
 
@@ -106,15 +63,19 @@ try
 	physics.Gravity = new DVector3(0.0, -9.81, 0.0);
 
 	Mesh cubeMesh = CubeMeshTemplate.Create();
+
 	var loadedMeshes = ModelLoader.Load("assets/models/object.glb")
 		.Concat(ModelLoader.Load("assets/models/suzanne.glb"))
 		.ToList();
+
 	Mesh modelMesh = loadedMeshes[0];
 
 	const string texBasic = "assets/textures/ground.png";
 
-	Material basicMat = new("Basic", "Basic",
-		new DVector4(1, 1, 1, 1),
+	Material basicMat = new(
+		"Basic",
+		"Basic",
+		new DVector4(0.35, 0.35, 0.35, 1.0),
 		texBasic,
 		textureTiling: true,
 		tiling: new DVector2(10.0, 10.0));
@@ -127,28 +88,21 @@ try
 		renderDistance: 6,
 		textureRepeat: 12.0);
 
-	const string wheatHighModelPath =
-		"assets/models/wheat_a.glb";
+	const string wheatHighModelPath = "assets/models/wheat_a.glb";
+	const string wheatLod1ModelPath = "assets/models/lods/wheat_lod1.glb";
+	const string wheatLod2ModelPath = "assets/models/lods/wheat_lod2.glb";
+	const string wheatLod3ModelPath = "assets/models/lods/wheat_lod3.glb";
 
-	const string wheatMediumModelPath =
-		"assets/models/lods/wheat_lod1.glb";
-
-	const string wheatLowModelPath =
-		"assets/models/lods/wheat_lod2.glb";
-
-	IReadOnlyList<Mesh> wheatHighMeshes =
-		ModelLoader.Load(wheatHighModelPath);
-
-	IReadOnlyList<Mesh> wheatMediumMeshes =
-		ModelLoader.Load(wheatMediumModelPath);
-
-	IReadOnlyList<Mesh> wheatLowMeshes =
-		ModelLoader.Load(wheatLowModelPath);
+	IReadOnlyList<Mesh> wheatHighMeshes = ModelLoader.Load(wheatHighModelPath);
+	IReadOnlyList<Mesh> wheatLod1Meshes = ModelLoader.Load(wheatLod1ModelPath);
+	IReadOnlyList<Mesh> wheatLod2Meshes = ModelLoader.Load(wheatLod2ModelPath);
+	IReadOnlyList<Mesh> wheatLod3Meshes = ModelLoader.Load(wheatLod3ModelPath);
 
 	Material wheatMaterial = new(
 		"WheatMaterial",
 		"Wheat",
-		new DVector4(0.96, 0.87, 0.70, 1.0));
+		new DVector4(0.96, 0.87, 0.70, 1.0),
+		"assets/textures/wheat.png");
 
 	using WheatField wheatField = new(
 		scene,
@@ -160,10 +114,8 @@ try
 			CenterX = 0.0,
 			CenterZ = 0.0,
 
-			ChunkSize = 32.0,
-
-			Spacing = 0.55,
-			Jitter = 0.35,
+			Spacing = 0.3,
+			Jitter = 0.25,
 			EmptyCellProbability = 0.04,
 
 			MinimumScale = 0.9,
@@ -175,17 +127,14 @@ try
 			LoadDistance = 192.0,
 			UnloadDistance = 224.0,
 
-			MaximumChunkBuildsPerFrame = 2,
-			MaximumConcurrentChunkBuilds = 1,
-			MaximumChunkCommitsPerFrame = 2,
-			MaximumLoadedChunkCount = 160,
-			MaximumPlantsPerChunk = 4_096,
+			// Streaming is incremental: only newly entered radial coverage is generated.
+			StreamingUpdateDistance = 8.0,
+			LodUpdateDistance = 2.0,
+			MaximumPlantAddsPerFrame = 8_192,
+			MaximumPlantCount = 180_000,
 
-			MaximumVerticesPerChunk = 3_000_000,
-			MaximumTotalVertexCount = 8_000_000,
-			MaximumTotalTriangleCount = 40_000_000,
-
-			TransitionHysteresis = 3.0,
+			// Keep vegetation out of the shadow pass on the target low-end hardware.
+			CastShadows = false,
 
 			EnableFarCover = true,
 			FarCoverResolution = 16,
@@ -203,28 +152,30 @@ try
 				new WheatFieldLodSettings
 				{
 					Name = "LOD1",
-					StartDistance = 25.0,
+					StartDistance = 12.0,
 					Density = 0.55,
-					Meshes = wheatMediumMeshes,
-					MaximumVerticesPerChunk = 250_000
+					Meshes = wheatLod1Meshes
 				},
 
 				new WheatFieldLodSettings
 				{
 					Name = "LOD2",
+					StartDistance = 40.0,
+					Density = 0.4,
+					Meshes = wheatLod2Meshes
+				},
+
+				new WheatFieldLodSettings
+				{
+					Name = "LOD3",
 					StartDistance = 96.0,
-					Density = 0.20,
-					Meshes = wheatLowMeshes,
-					MaximumVerticesPerChunk = 150_000
+					Density = 0.2,
+					Meshes = wheatLod3Meshes
 				}
 			],
 
 			Seed = 0xD1B54A32D192ED03UL
 		});
-
-	Console.WriteLine(
-		$"Wheat field generated: {wheatField.PlantCount} plants, " +
-		$"{wheatField.RenderObjectCount} render objects.");
 
 	Diagnostics activeDiagnostics = new(parameters, wheatField);
 	diagnostics = activeDiagnostics;
@@ -233,9 +184,9 @@ try
 
 	Material[] brickMaterials =
 	[
-		new("BrickRed",    "Basic", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickGreen",  "Basic", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
-		new("BrickBlue",   "Basic", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
+		new("BrickRed", "Basic", new DVector4(1.0, 0.2, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickGreen", "Basic", new DVector4(0.2, 1.0, 0.2, 1.0), "assets/textures/brick.png"),
+		new("BrickBlue", "Basic", new DVector4(0.2, 0.2, 1.0, 1.0), "assets/textures/brick.png"),
 		new("BrickYellow", "Basic", new DVector4(1.0, 1.0, 0.2, 1.0), "assets/textures/brick.png")
 	];
 
@@ -255,9 +206,9 @@ try
 
 	DVector3[] corners =
 	[
-		new( diag, 0,  diag),
-		new(-diag, 0,  diag),
-		new( diag, 0, -diag),
+		new(diag, 0, diag),
+		new(-diag, 0, diag),
+		new(diag, 0, -diag),
 		new(-diag, 0, -diag),
 	];
 
@@ -329,10 +280,12 @@ try
 	camera.AspectRatio = (double)parameters.Width / parameters.Height;
 
 	terrain.Update(playerTransform.Position);
-
 	physics.Update(scene, 0.0);
-
 	wheatField.UpdateStreaming(playerTransform.Position);
+
+	Console.WriteLine(
+		$"Wheat field streaming started: {wheatField.PlantCount} plants committed, " +
+		$"{wheatField.RenderObjectCount} render objects, {wheatField.LodCount} LOD levels.");
 
 	PhysicsPlayerController playerController = new(
 		playerEntity,
@@ -342,7 +295,7 @@ try
 		physics,
 		lookTarget: new DVector3(0.0, 2.0, -100.0),
 		moveSpeed: 6.0,
-		jumpSpeed: 7.0,
+		jumpSpeed: 4.0,
 		mouseSensitivity: 0.15,
 		eyeHeight: 0.62);
 
@@ -355,9 +308,6 @@ try
 
 	double fpsTimer = 0.0;
 	int fpsFrames = 0;
-
-	List<string> consoleLines = [];
-	const int MaxConsoleLines = 32;
 
 	void SpawnBox(string name, DVector3 position, Material material)
 	{
@@ -397,12 +347,12 @@ try
 		if (fpsTimer >= 1.0)
 		{
 			int currentFps = (int)Math.Round(fpsFrames / fpsTimer);
-
-			counter.Get<Text>().Content = $"{currentFps} FPS";
+			hud.SetFPS(currentFps);
 
 			if (activeDiagnostics.TryFormatOverlay(renderer, out string renderStats))
 			{
-				renderStatsLabel.Get<Text>().Content = renderStats;
+				hud.SetDrawCalls(renderStats);
+				hud.SetInstances(renderStats);
 			}
 
 			fpsTimer = 0.0;
@@ -411,77 +361,42 @@ try
 
 		foreach (LogEntry entry in Logger.DrainPending())
 		{
-			if (entry.Category == "RenderStats")
+			if (entry.Category == "RenderStats" && !activeDiagnostics.IsEnabled)
 			{
-				if (!activeDiagnostics.IsEnabled)
-				{
-					renderStatsLabel.Get<Text>().Content = entry.Message;
-				}
-
-				continue;
+				hud.SetDrawCalls(entry.Message);
+				hud.SetInstances(entry.Message);
 			}
-
-			string line =
-				$"[{entry.Timestamp:HH:mm:ss}] " +
-				$"[{entry.Level}] " +
-				$"[{entry.Category}] " +
-				entry.Message;
-
-			if (entry.Exception is not null)
-				line += $"\n{entry.Exception}";
-
-			consoleLines.Add(line);
-
-			if (consoleLines.Count > MaxConsoleLines)
-				consoleLines.RemoveAt(0);
 		}
 
-		positionLabel.Get<Text>().Content = playerTransform.Position.ToString();
-
-		consoleLabel.Get<Text>().Content = consoleLines.Count == 0
-			? "Veonex Console"
-			: string.Join("\n", consoleLines);
-
 		input.Update();
-
 		if (input.QuitRequested)
 			break;
 
-		uiDocument.Update(deltaTime);
-
+		hud.Update(deltaTime);
 		playerController.UpdateInput(deltaTime);
 
 		if (input.WindowSizeChanged)
 		{
-			renderer.ResizeRenderTarget(
-				input.WindowWidth,
-				input.WindowHeight);
+			renderer.ResizeRenderTarget(input.WindowWidth, input.WindowHeight);
 
 			if (input.WindowHeight > 0)
-			{
-				camera.AspectRatio =
-					(double)input.WindowWidth / input.WindowHeight;
-			}
+				camera.AspectRatio = (double)input.WindowWidth / input.WindowHeight;
 		}
 
 		if (input.IsKeyPressed(SDL_Scancode.SDL_SCANCODE_F11))
 			renderer.ToggleFullscreen();
 
 		scene.Update(deltaTime);
-
 		physics.Update(scene, deltaTime);
-
 		terrain.Update(playerTransform.Position);
-
 		wheatField.UpdateStreaming(playerTransform.Position);
-
 		playerController.UpdateCamera();
 
 		renderer.RenderFrame(
 			scene,
 			camera,
 			currentTime,
-			uiDocument);
+			hud.Document);
 
 		activeDiagnostics.Record(renderer);
 	}

@@ -43,6 +43,7 @@ void main()
     float bladeWeight = pow(heightWeight, 1.35);
 
     vec3 baseNormal = Normal / encodedNormalLength;
+
     vec4 baseWorldPosition = model * vec4(Position, 1.0);
     vec3 worldPosition = baseWorldPosition.xyz;
 
@@ -52,71 +53,90 @@ void main()
     float alongWind = dot(worldPosition.xz, windDirection);
     float acrossWind = dot(worldPosition.xz, crossDirection);
 
-    float localPhase = sin(
-        worldPosition.x * 0.13 +
-        worldPosition.z * 0.17) * 0.35;
+    float localVariation = sin(
+        worldPosition.x * 0.71 +
+        worldPosition.z * 0.53) * 0.35;
 
-    float phaseA =
-        alongWind * 0.17 +
-        acrossWind * 0.045 -
-        time * 0.95 +
-        sin(acrossWind * 0.07 - time * 0.20) * 0.35 +
-        localPhase;
+    float broadPhase =
+        alongWind * 0.15 +
+        acrossWind * 0.025 -
+        time * 0.78 +
+        sin(acrossWind * 0.025 - time * 0.11) * 0.65 +
+        localVariation;
 
-    float phaseB =
-        alongWind * 0.36 -
-        acrossWind * 0.105 -
-        time * 1.45 +
-        localPhase * 0.65;
+    float mediumPhase =
+        alongWind * 0.34 -
+        acrossWind * 0.075 -
+        time * 1.25 +
+        localVariation * 0.65;
 
-    float phaseC =
-        alongWind * 0.72 +
-        acrossWind * 0.22 -
-        time * 2.10 +
-        localPhase * 0.35;
+    float finePhase =
+        alongWind * 0.68 +
+        acrossWind * 0.16 -
+        time * 1.85 +
+        localVariation * 0.35;
+
+    float broadWave = sin(broadPhase);
+    float mediumWave = sin(mediumPhase);
+    float fineWave = sin(finePhase);
+
+    float waveSignal =
+        broadWave * 0.65 +
+        mediumWave * 0.25 +
+        fineWave * 0.10;
 
     float gustPhase =
-        alongWind * 0.075 +
-        acrossWind * 0.035 -
-        time * 0.32;
+        alongWind * 0.055 -
+        time * 0.22 +
+        sin(acrossWind * 0.018 - time * 0.12) * 0.8;
 
-    float gust = 0.68 + 0.32 * (0.5 + 0.5 * sin(gustPhase));
+    float gustFront = sin(gustPhase);
 
-    float waveA = sin(phaseA);
-    float waveB = sin(phaseB);
-    float waveC = sin(phaseC);
-
-    float mainWave =
-        waveA * 0.26 +
-        waveB * 0.08 +
-        waveC * 0.02;
+    float gust = mix(
+        0.62,
+        1.28,
+        smoothstep(-0.35, 0.75, gustFront));
 
     float lateralWave =
-        sin(phaseA * 0.62 + acrossWind * 0.06 + time * 0.10) * 0.035 +
-        sin(phaseB * 0.75) * 0.012;
+        sin(broadPhase * 0.62 + acrossWind * 0.045) * 0.045 +
+        sin(mediumPhase * 0.75) * 0.018 +
+        sin(finePhase * 1.25) * 0.006;
 
-    float windStrength = 0.045 + mainWave * gust * 0.16;
-
-    vec2 windBend =
-        windDirection * windStrength +
-        crossDirection * lateralWave * gust;
+    float windStrength =
+        (0.13 + waveSignal * 0.10) * gust;
 
     float flutterPhase =
         alongWind * 1.7 +
         acrossWind * 0.9 -
         time * 4.4 +
-        localPhase;
+        localVariation;
 
-    windBend += windDirection * (sin(flutterPhase) * 0.005);
+    float flutter = sin(flutterPhase) * 0.009;
+
+    vec2 windBend =
+        windDirection * (windStrength + flutter) +
+        crossDirection * lateralWave * gust;
+
+    float verticalWave =
+        sin(broadPhase + 0.8) * 0.012 +
+        sin(mediumPhase * 0.7) * 0.006;
 
     vec3 deformedWorldPosition = worldPosition;
+
     deformedWorldPosition.xz += windBend * bladeWeight;
+    deformedWorldPosition.y += verticalWave * bladeWeight;
 
     gl_Position = ViewProjection * vec4(deformedWorldPosition, 1.0);
 
     vec3 worldNormal = normalize(normalMatrix * baseNormal);
-    vec3 normalBend = vec3(-windBend.x, 0.0, -windBend.y);
-    vec3 deformedNormal = worldNormal + normalBend * bladeWeight * 0.75;
+
+    vec3 normalBend = vec3(
+        -windBend.x,
+        verticalWave * 2.0,
+        -windBend.y);
+
+    vec3 deformedNormal =
+        worldNormal + normalBend * bladeWeight * 0.75;
 
     FragNormal = normalize(deformedNormal);
     FragUV = UV;
@@ -164,57 +184,114 @@ void main()
         uv);
 
     vec4 finalColor = textureColor * AlbedoColor;
+
     vec3 albedo = max(finalColor.rgb, vec3(0.0));
 
     vec3 normal = normalize(FragNormal);
     vec3 lightDirection = normalize(-LightDirection.xyz);
+
     vec3 lightRadiance =
         max(LightColorIntensity.rgb, vec3(0.0)) *
         max(LightColorIntensity.a, 0.0);
 
+    float bladeWeight = clamp(FragBladeWeight, 0.0, 1.0);
+
     float normalDotLight = dot(normal, lightDirection);
 
     float wrappedDiffuse = clamp(
-        (normalDotLight + 0.32) / 1.32,
+        (normalDotLight + 0.38) / 1.38,
         0.0,
         1.0);
 
-    float backLighting = max(dot(-normal, lightDirection), 0.0);
+    float directDiffuse = max(normalDotLight, 0.0);
+
+    float backLighting = max(
+        dot(-normal, lightDirection),
+        0.0);
+
     float bladeThickness = mix(
-        0.35,
-        1.0,
-        clamp(FragBladeWeight, 0.0, 1.0));
+        0.28,
+        0.90,
+        smoothstep(0.0, 1.0, bladeWeight));
 
-    float transmission =
-        pow(backLighting, 1.6) *
-        bladeThickness;
+    float transmission = pow(backLighting, 1.35);
 
-    float hemisphere = clamp(normal.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 groundAmbient = vec3(0.085, 0.075, 0.040);
-    vec3 skyAmbient = vec3(0.205, 0.255, 0.125);
-    vec3 ambient = mix(groundAmbient, skyAmbient, hemisphere);
+    float subsurfaceScatter =
+        transmission * bladeThickness;
+
+    float grazingScatter = pow(
+        1.0 - abs(normalDotLight),
+        3.0);
+
+    float hemisphere = clamp(
+        normal.y * 0.5 + 0.5,
+        0.0,
+        1.0);
+
+    vec3 groundAmbient = vec3(
+        0.075,
+        0.065,
+        0.032);
+
+    vec3 skyAmbient = vec3(
+        0.205,
+        0.255,
+        0.125);
+
+    vec3 ambient = mix(
+        groundAmbient,
+        skyAmbient,
+        hemisphere);
 
     float baseOcclusion = mix(
-        0.78,
+        0.72,
         1.0,
-        smoothstep(0.0, 0.65, clamp(FragBladeWeight, 0.0, 1.0)));
+        smoothstep(0.0, 0.65, bladeWeight));
 
-    vec3 directLighting = lightRadiance * wrappedDiffuse * 0.82;
+    vec3 directLighting =
+        lightRadiance * wrappedDiffuse * 0.88;
 
-    vec3 transmissionColor = albedo * vec3(1.12, 0.90, 0.58);
+    vec3 transmissionTint = mix(
+        vec3(1.12, 0.68, 0.32),
+        vec3(1.20, 0.88, 0.48),
+        bladeWeight);
+
+    vec3 transmissionColor =
+        albedo * transmissionTint;
+
     vec3 subsurfaceLighting =
         transmissionColor *
         lightRadiance *
-        transmission *
-        0.42;
+        subsurfaceScatter *
+        0.72;
+
+    vec3 edgeScatter =
+        albedo *
+        lightRadiance *
+        transmissionTint *
+        grazingScatter *
+        bladeWeight *
+        0.12;
 
     vec3 color =
-        albedo * (ambient + directLighting) * baseOcclusion +
-        subsurfaceLighting;
+        albedo *
+        (ambient + directLighting) *
+        baseOcclusion;
 
-    float opacity = clamp(MaterialParameters.x, 0.0, 1.0);
-    float emissionStrength = max(MaterialParameters.y, 0.0);
-    vec3 emissive = EmissionColor.rgb * emissionStrength;
+    color += subsurfaceLighting;
+    color += edgeScatter;
+
+    float opacity = clamp(
+        MaterialParameters.x,
+        0.0,
+        1.0);
+
+    float emissionStrength = max(
+        MaterialParameters.y,
+        0.0);
+
+    vec3 emissive =
+        EmissionColor.rgb * emissionStrength;
 
     color += emissive;
 

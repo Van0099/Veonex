@@ -105,14 +105,16 @@ internal sealed class SceneDrawBatch
 		}
 	}
 
-	private void EnsureCapacity(int requiredCapacity)
+	internal void EnsureCapacity(int requiredCapacity)
 	{
+		if (requiredCapacity < 0)
+			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
 		if (requiredCapacity <= _instances.Length)
 			return;
 
-		int newCapacity = checked(_instances.Length * 2);
-		if (newCapacity < requiredCapacity)
-			newCapacity = requiredCapacity;
+		int newCapacity = Math.Max(InitialInstanceCapacity, _instances.Length);
+		while (newCapacity < requiredCapacity)
+			newCapacity = newCapacity > int.MaxValue / 2 ? requiredCapacity : newCapacity * 2;
 
 		Array.Resize(ref _instances, newCapacity);
 		Array.Resize(ref _occlusionInstances, newCapacity);
@@ -181,14 +183,16 @@ internal sealed class SceneTransparentBatch
 		Array.Copy(_instances, 0, destination, destinationStart, InstanceCount);
 	}
 
-	private void EnsureCapacity(int requiredCapacity)
+	internal void EnsureCapacity(int requiredCapacity)
 	{
+		if (requiredCapacity < 0)
+			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
 		if (requiredCapacity <= _instances.Length)
 			return;
 
-		int newCapacity = checked(_instances.Length * 2);
-		if (newCapacity < requiredCapacity)
-			newCapacity = requiredCapacity;
+		int newCapacity = Math.Max(InitialInstanceCapacity, _instances.Length);
+		while (newCapacity < requiredCapacity)
+			newCapacity = newCapacity > int.MaxValue / 2 ? requiredCapacity : newCapacity * 2;
 
 		Array.Resize(ref _instances, newCapacity);
 		Array.Resize(ref _viewDepths, newCapacity);
@@ -225,12 +229,22 @@ internal sealed class SceneShadowDrawBatch
 
 	public void AddInstance(RenderInstanceData instance)
 	{
-		if (InstanceCount == _instances.Length)
-		{
-			Array.Resize(ref _instances, checked(_instances.Length * 2));
-		}
-
+		EnsureCapacity(InstanceCount + 1);
 		_instances[InstanceCount++] = instance;
+	}
+
+	internal void EnsureCapacity(int requiredCapacity)
+	{
+		if (requiredCapacity < 0)
+			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
+		if (requiredCapacity <= _instances.Length)
+			return;
+
+		int capacity = Math.Max(InitialInstanceCapacity, _instances.Length);
+		while (capacity < requiredCapacity)
+			capacity = capacity > int.MaxValue / 2 ? requiredCapacity : capacity * 2;
+
+		Array.Resize(ref _instances, capacity);
 	}
 
 	public void CopyInstancesTo(
@@ -253,6 +267,8 @@ internal sealed class SceneCollector
 	private readonly Dictionary<Guid, SceneShadowDrawBatch> _shadowBatches = [];
 	private readonly Dictionary<Guid, MeshBoundsEntry> _meshBoundsCache = [];
 	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
+	private readonly Dictionary<MultiMeshBatch, MultiMeshBatchRenderCache> _multiMeshRenderCaches = new();
+	private readonly List<MultiMeshBatch> _disposedMultiMeshScratch = new(8);
 	private long _meshBoundsReleaseCount;
 
 	public IEnumerable<SceneDrawBatch> OpaqueBatches => _opaqueBatches.Values;
@@ -330,6 +346,20 @@ internal sealed class SceneCollector
 
 		foreach (Entity entity in scene.Entities)
 		{
+			if (entity.Has<MultiMeshRenderer>() && entity.Has<Transform>())
+			{
+				MultiMeshRenderer multiMeshRenderer = entity.Get<MultiMeshRenderer>();
+				if (multiMeshRenderer.Visible)
+					CollectMultiMeshInstances(
+						multiMeshRenderer,
+						entity.Get<Transform>(),
+						cameraX,
+						cameraY,
+						cameraZ,
+						cameraForward,
+						frustumPlanes);
+			}
+
 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
 				continue;
 
@@ -355,6 +385,184 @@ internal sealed class SceneCollector
 				worldRadius,
 				viewDepth);
 		}
+
+
+		PruneDisposedMultiMeshCaches();
+	}
+
+	private void CollectMultiMeshInstances(
+		MultiMeshRenderer renderer,
+		Transform rootTransform,
+		double cameraX,
+		double cameraY,
+		double cameraZ,
+		Vector3 cameraForward,
+		ReadOnlySpan<FrustumPlane> frustumPlanes)
+	{
+		MultiMeshRootTransform root = CreateMultiMeshRootTransform(
+			rootTransform,
+			cameraX,
+			cameraY,
+			cameraZ);
+
+		int batchCount = renderer.BatchCount;
+		for (int batchIndex = 0; batchIndex < batchCount; batchIndex++)
+		{
+			MultiMeshBatch sourceBatch = renderer.GetBatch(batchIndex);
+			int sourceCount = sourceBatch.Count;
+			if (sourceCount == 0)
+			{
+				sourceBatch.ClearDirtyIndices();
+				continue;
+			}
+
+			Mesh mesh = sourceBatch.Mesh;
+			Material material = sourceBatch.Material;
+			if (!IsValidRenderable(mesh, material))
+				continue;
+
+			bool transparent = IsTransparent(material);
+			SceneDrawBatch? opaqueBatch = null;
+			SceneTransparentBatch? transparentBatch = null;
+			BatchKey key = new(mesh.Id, material.Id);
+
+			if (transparent)
+			{
+				if (!_transparentBatches.TryGetValue(key, out transparentBatch))
+				{
+					transparentBatch = new SceneTransparentBatch(mesh, material);
+					_transparentBatches.Add(key, transparentBatch);
+				}
+
+				transparentBatch.EnsureCapacity(
+					checked(transparentBatch.InstanceCount + sourceCount));
+			}
+			else
+			{
+				if (!_opaqueBatches.TryGetValue(key, out opaqueBatch))
+				{
+					opaqueBatch = new SceneDrawBatch(mesh, material);
+					_opaqueBatches.Add(key, opaqueBatch);
+				}
+
+				opaqueBatch.EnsureCapacity(
+					checked(opaqueBatch.InstanceCount + sourceCount));
+			}
+
+			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
+			ReadOnlySpan<MultiMeshInstance> instances = sourceBatch.Instances;
+			MultiMeshBatchRenderCache cache = GetOrUpdateMultiMeshCache(
+				sourceBatch,
+				instances,
+				bounds,
+				root);
+
+			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
+			{
+				RenderInstanceData instance = cache.Instances[instanceIndex];
+				Matrix4x4 model = instance.Model;
+				model.M41 += root.Translation.X;
+				model.M42 += root.Translation.Y;
+				model.M43 += root.Translation.Z;
+				instance.Model = model;
+
+				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
+				float worldRadius = cache.WorldRadii[instanceIndex];
+				if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
+					continue;
+
+				if (transparentBatch is not null)
+				{
+					float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
+					transparentBatch.AddInstance(instance, viewDepth);
+				}
+				else
+				{
+					opaqueBatch!.AddInstance(instance, relativeCenter, worldRadius);
+				}
+			}
+		}
+	}
+
+	private MultiMeshBatchRenderCache GetOrUpdateMultiMeshCache(
+		MultiMeshBatch sourceBatch,
+		ReadOnlySpan<MultiMeshInstance> instances,
+		MeshBounds bounds,
+		in MultiMeshRootTransform root)
+	{
+		if (!_multiMeshRenderCaches.TryGetValue(
+			sourceBatch,
+			out MultiMeshBatchRenderCache? cache))
+		{
+			cache = new MultiMeshBatchRenderCache();
+			_multiMeshRenderCaches.Add(sourceBatch, cache);
+		}
+
+		cache.EnsureCapacity(instances.Length);
+
+		bool rebuildAll =
+			!cache.HasRootTransform ||
+			cache.RootScale != root.Scale ||
+			cache.RootRotation != root.Rotation;
+
+		if (rebuildAll)
+		{
+			cache.RootScale = root.Scale;
+			cache.RootRotation = root.Rotation;
+			cache.HasRootTransform = true;
+
+			for (int i = 0; i < instances.Length; i++)
+				UpdateCachedMultiMeshInstance(cache, i, instances[i], bounds, root);
+
+			sourceBatch.ClearDirtyIndices();
+			return cache;
+		}
+
+		List<int> dirtyIndices = sourceBatch.DirtyIndices;
+		for (int i = 0; i < dirtyIndices.Count; i++)
+		{
+			int instanceIndex = dirtyIndices[i];
+			if ((uint)instanceIndex >= (uint)instances.Length)
+				continue;
+
+			UpdateCachedMultiMeshInstance(
+				cache,
+				instanceIndex,
+				instances[instanceIndex],
+				bounds,
+				root);
+		}
+
+		sourceBatch.ClearDirtyIndices();
+		return cache;
+	}
+
+	private static void UpdateCachedMultiMeshInstance(
+		MultiMeshBatchRenderCache cache,
+		int instanceIndex,
+		in MultiMeshInstance sourceInstance,
+		MeshBounds bounds,
+		in MultiMeshRootTransform root)
+	{
+		RenderInstanceData instance = CreateLocalInstanceData(root, sourceInstance);
+		cache.Instances[instanceIndex] = instance;
+		cache.RelativeCenters[instanceIndex] =
+			Vector3.Transform(bounds.Center, instance.Model);
+		cache.WorldRadii[instanceIndex] =
+			ComputeWorldRadius(bounds, root, sourceInstance.Scale);
+	}
+
+	private void PruneDisposedMultiMeshCaches()
+	{
+		_disposedMultiMeshScratch.Clear();
+		foreach (MultiMeshBatch batch in _multiMeshRenderCaches.Keys)
+		{
+			if (batch.IsDisposed)
+				_disposedMultiMeshScratch.Add(batch);
+		}
+
+		for (int i = 0; i < _disposedMultiMeshScratch.Count; i++)
+			_multiMeshRenderCaches.Remove(_disposedMultiMeshScratch[i]);
 	}
 
 	public void SortTransparentBatches()
@@ -408,6 +616,19 @@ internal sealed class SceneCollector
 
 		foreach (Entity entity in scene.Entities)
 		{
+			if (entity.Has<MultiMeshRenderer>() && entity.Has<Transform>())
+			{
+				MultiMeshRenderer multiMeshRenderer = entity.Get<MultiMeshRenderer>();
+				if (multiMeshRenderer.Visible && multiMeshRenderer.CastShadows)
+					CollectMultiMeshShadowCasters(
+						multiMeshRenderer,
+						entity.Get<Transform>(),
+						cameraX,
+						cameraY,
+						cameraZ,
+						shadowPlanes);
+			}
+
 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
 				continue;
 
@@ -427,13 +648,7 @@ internal sealed class SceneCollector
 			if (!IsSphereVisible(relativeCenter, worldRadius, shadowPlanes))
 				continue;
 
-			if (!_shadowBatches.TryGetValue(mesh.Id, out SceneShadowDrawBatch? batch))
-			{
-				batch = new SceneShadowDrawBatch(mesh);
-				_shadowBatches.Add(mesh.Id, batch);
-			}
-
-			batch.AddInstance(instance);
+			GetOrCreateShadowBatch(mesh).AddInstance(instance);
 		}
 
 		int total = 0;
@@ -441,6 +656,72 @@ internal sealed class SceneCollector
 			total = checked(total + batch.InstanceCount);
 
 		return total;
+	}
+
+	private void CollectMultiMeshShadowCasters(
+		MultiMeshRenderer renderer,
+		Transform rootTransform,
+		double cameraX,
+		double cameraY,
+		double cameraZ,
+		ReadOnlySpan<FrustumPlane> shadowPlanes)
+	{
+		MultiMeshRootTransform root = CreateMultiMeshRootTransform(
+			rootTransform,
+			cameraX,
+			cameraY,
+			cameraZ);
+
+		for (int batchIndex = 0; batchIndex < renderer.BatchCount; batchIndex++)
+		{
+			MultiMeshBatch sourceBatch = renderer.GetBatch(batchIndex);
+			int sourceCount = sourceBatch.Count;
+			if (sourceCount == 0)
+			{
+				sourceBatch.ClearDirtyIndices();
+				continue;
+			}
+
+			Mesh mesh = sourceBatch.Mesh;
+			Material material = sourceBatch.Material;
+			if (!IsValidRenderable(mesh, material) || IsTransparent(material))
+				continue;
+
+			SceneShadowDrawBatch targetBatch = GetOrCreateShadowBatch(mesh);
+			targetBatch.EnsureCapacity(checked(targetBatch.InstanceCount + sourceCount));
+
+			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
+			ReadOnlySpan<MultiMeshInstance> instances = sourceBatch.Instances;
+			MultiMeshBatchRenderCache cache = GetOrUpdateMultiMeshCache(
+				sourceBatch,
+				instances,
+				bounds,
+				root);
+
+			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
+			{
+				RenderInstanceData instance = cache.Instances[instanceIndex];
+				Matrix4x4 model = instance.Model;
+				model.M41 += root.Translation.X;
+				model.M42 += root.Translation.Y;
+				model.M43 += root.Translation.Z;
+				instance.Model = model;
+
+				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
+				if (IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
+					targetBatch.AddInstance(instance);
+			}
+		}
+	}
+
+	private SceneShadowDrawBatch GetOrCreateShadowBatch(Mesh mesh)
+	{
+		if (_shadowBatches.TryGetValue(mesh.Id, out SceneShadowDrawBatch? batch))
+			return batch;
+
+		batch = new SceneShadowDrawBatch(mesh);
+		_shadowBatches.Add(mesh.Id, batch);
+		return batch;
 	}
 
 	public void ResetShadowCasters()
@@ -458,6 +739,8 @@ internal sealed class SceneCollector
 		_transparentBatches.Clear();
 		_sortedTransparentBatches.Clear();
 		_shadowBatches.Clear();
+		_multiMeshRenderCaches.Clear();
+		_disposedMultiMeshScratch.Clear();
 		_meshBoundsCache.Clear();
 		_releasedMeshes.Clear();
 
@@ -542,17 +825,23 @@ internal sealed class SceneCollector
 			return false;
 		}
 
-		MeshData data = renderer.Mesh.Data;
-		if (data.VertexCount <= 0 || data.IndexCount <= 0 || !data.HasNormals)
-			return false;
-
-		if (renderer.Material.Opacity <= 0.0 || renderer.Material.AlbedoColor.W <= 0.0)
+		if (!IsValidRenderable(renderer.Mesh, renderer.Material))
 			return false;
 
 		mesh = renderer.Mesh;
 		material = renderer.Material;
 		transform = entity.Get<Transform>();
 		return true;
+	}
+
+	private static bool IsValidRenderable(Mesh mesh, Material material)
+	{
+		MeshData data = mesh.Data;
+		return data.VertexCount > 0 &&
+			data.IndexCount > 0 &&
+			data.HasNormals &&
+			material.Opacity > 0.0 &&
+			material.AlbedoColor.W > 0.0;
 	}
 
 	private MeshBounds GetOrCreateMeshBounds(Mesh mesh)
@@ -659,6 +948,133 @@ internal sealed class SceneCollector
 			MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
 
 		return bounds.Radius * maxScale;
+	}
+
+	private static MultiMeshRootTransform CreateMultiMeshRootTransform(
+		Transform transform,
+		double cameraX,
+		double cameraY,
+		double cameraZ)
+	{
+		DVector3 positionD = transform.Position;
+		DVector3 scaleD = transform.Scale;
+		DQuaternion rotationD = transform.Quaternion;
+
+		Vector3 translation = new(
+			(float)(positionD.X - cameraX),
+			(float)(positionD.Y - cameraY),
+			(float)(positionD.Z - cameraZ));
+		Vector3 scale = new((float)scaleD.X, (float)scaleD.Y, (float)scaleD.Z);
+		Quaternion rotation = new(
+			(float)rotationD.X,
+			(float)rotationD.Y,
+			(float)rotationD.Z,
+			(float)rotationD.W);
+
+		Matrix4x4 rotationMatrix = Matrix4x4.CreateFromQuaternion(rotation);
+		Matrix4x4 model = Matrix4x4.CreateScale(scale) * rotationMatrix;
+
+		bool invertible =
+			MathF.Abs(scale.X) > 0.00000001f &&
+			MathF.Abs(scale.Y) > 0.00000001f &&
+			MathF.Abs(scale.Z) > 0.00000001f;
+
+		Matrix4x4 normal = Matrix4x4.Identity;
+		if (invertible)
+		{
+			normal = Matrix4x4.CreateScale(1f / scale.X, 1f / scale.Y, 1f / scale.Z) * rotationMatrix;
+		}
+
+		float maximumScale = MathF.Max(
+			MathF.Abs(scale.X),
+			MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
+
+		return new MultiMeshRootTransform(
+			model,
+			normal,
+			invertible,
+			maximumScale,
+			translation,
+			scale,
+			rotation);
+	}
+
+	private static float ComputeWorldRadius(
+		MeshBounds bounds,
+		in MultiMeshRootTransform root,
+		Vector3 instanceScale)
+	{
+		float localMaximumScale = MathF.Max(
+			MathF.Abs(instanceScale.X),
+			MathF.Max(MathF.Abs(instanceScale.Y), MathF.Abs(instanceScale.Z)));
+		return bounds.Radius * root.MaximumScale * localMaximumScale;
+	}
+
+	private static RenderInstanceData CreateLocalInstanceData(
+		in MultiMeshRootTransform root,
+		in MultiMeshInstance instance)
+	{
+		Quaternion rotation = instance.Rotation;
+		Vector3 scale = instance.Scale;
+		if (root.TranslationOnly &&
+			MathF.Abs(rotation.X) <= 0.000001f &&
+			MathF.Abs(rotation.Z) <= 0.000001f &&
+			MathF.Abs(scale.X - scale.Y) <= 0.000001f &&
+			MathF.Abs(scale.X - scale.Z) <= 0.000001f)
+		{
+			// Wheat instances use uniform scale and yaw. Cache the local transform once;
+			// only the camera-relative root translation changes from frame to frame.
+			float yawSin = 2f * rotation.Y * rotation.W;
+			float yawCos = 1f - 2f * rotation.Y * rotation.Y;
+			float uniformScale = scale.X;
+			float inverseScale = MathF.Abs(uniformScale) > 0.00000001f ? 1f / uniformScale : 1f;
+
+			Matrix4x4 fastModel = new(
+				uniformScale * yawCos, 0f, -uniformScale * yawSin, 0f,
+				0f, uniformScale, 0f, 0f,
+				uniformScale * yawSin, 0f, uniformScale * yawCos, 0f,
+				instance.Position.X, instance.Position.Y, instance.Position.Z, 1f);
+			Matrix4x4 fastNormal = new(
+				inverseScale * yawCos, 0f, -inverseScale * yawSin, 0f,
+				0f, inverseScale, 0f, 0f,
+				inverseScale * yawSin, 0f, inverseScale * yawCos, 0f,
+				0f, 0f, 0f, 1f);
+
+			return new RenderInstanceData
+			{
+				Model = fastModel,
+				NormalRow0 = new Vector4(fastNormal.M11, fastNormal.M12, fastNormal.M13, 0f),
+				NormalRow1 = new Vector4(fastNormal.M21, fastNormal.M22, fastNormal.M23, 0f),
+				NormalRow2 = new Vector4(fastNormal.M31, fastNormal.M32, fastNormal.M33, 0f)
+			};
+		}
+
+		Matrix4x4 localRotation = Matrix4x4.CreateFromQuaternion(rotation);
+		Matrix4x4 model =
+			Matrix4x4.CreateScale(scale) *
+			localRotation *
+			Matrix4x4.CreateTranslation(instance.Position) *
+			root.Model;
+
+		Matrix4x4 normal = Matrix4x4.Identity;
+		if (root.Invertible &&
+			MathF.Abs(scale.X) > 0.00000001f &&
+			MathF.Abs(scale.Y) > 0.00000001f &&
+			MathF.Abs(scale.Z) > 0.00000001f)
+		{
+			normal =
+				Matrix4x4.CreateScale(1f / scale.X, 1f / scale.Y, 1f / scale.Z) *
+				localRotation *
+				root.Normal;
+		}
+
+		return new RenderInstanceData
+		{
+			Model = model,
+			NormalRow0 = new Vector4(normal.M11, normal.M12, normal.M13, 0f),
+			NormalRow1 = new Vector4(normal.M21, normal.M22, normal.M23, 0f),
+			NormalRow2 = new Vector4(normal.M31, normal.M32, normal.M33, 0f)
+		};
 	}
 
 	private static RenderInstanceData CreateInstanceData(
@@ -803,6 +1219,68 @@ internal sealed class SceneCollector
 		{
 			Mesh = mesh;
 			Bounds = bounds;
+		}
+	}
+
+	private readonly struct MultiMeshRootTransform
+	{
+		public Matrix4x4 Model { get; }
+		public Matrix4x4 Normal { get; }
+		public bool Invertible { get; }
+		public float MaximumScale { get; }
+		public Vector3 Translation { get; }
+		public Vector3 Scale { get; }
+		public Quaternion Rotation { get; }
+		public bool TranslationOnly { get; }
+
+		public MultiMeshRootTransform(
+			Matrix4x4 model,
+			Matrix4x4 normal,
+			bool invertible,
+			float maximumScale,
+			Vector3 translation,
+			Vector3 scale,
+			Quaternion rotation)
+		{
+			Model = model;
+			Normal = normal;
+			Invertible = invertible;
+			MaximumScale = maximumScale;
+			Translation = translation;
+			Scale = scale;
+			Rotation = rotation;
+			TranslationOnly =
+				MathF.Abs(scale.X - 1f) <= 0.000001f &&
+				MathF.Abs(scale.Y - 1f) <= 0.000001f &&
+				MathF.Abs(scale.Z - 1f) <= 0.000001f &&
+				MathF.Abs(rotation.X) <= 0.000001f &&
+				MathF.Abs(rotation.Y) <= 0.000001f &&
+				MathF.Abs(rotation.Z) <= 0.000001f &&
+				MathF.Abs(rotation.W - 1f) <= 0.000001f;
+		}
+	}
+
+	private sealed class MultiMeshBatchRenderCache
+	{
+		public RenderInstanceData[] Instances = Array.Empty<RenderInstanceData>();
+		public Vector3[] RelativeCenters = Array.Empty<Vector3>();
+		public float[] WorldRadii = Array.Empty<float>();
+		public Vector3 RootScale;
+		public Quaternion RootRotation;
+		public bool HasRootTransform;
+
+		public void EnsureCapacity(int required)
+		{
+			if (required <= Instances.Length)
+				return;
+
+			int capacity = Math.Max(64, Instances.Length);
+			while (capacity < required)
+				capacity = capacity > int.MaxValue / 2 ? required : capacity * 2;
+
+			Array.Resize(ref Instances, capacity);
+			Array.Resize(ref RelativeCenters, capacity);
+			Array.Resize(ref WorldRadii, capacity);
 		}
 	}
 

@@ -1,0 +1,4406 @@
+--- a/MULTIMESH-WHEATFIELD-IMPLEMENTATION.md
++++ b/MULTIMESH-WHEATFIELD-IMPLEMENTATION.md
+@@ -0,0 +1,56 @@
++# Temporary MultiMeshRenderer and radial WheatField
++
++This change is a demo-focused implementation on top of the Engine Stabilization M3 baseline. `MultiMeshRenderer` is an intentionally temporary `Veonex.Core` module. It is not the future public Render Extensions API, and it does not add a render graph or a new renderer plugin contract.
++
++## What changed
++
++- `MultiMeshRenderer` owns batches keyed by source `Mesh` and `Material`. Each batch stores many local transforms in one reusable array and retains a mesh reference for its lifetime.
++- `SceneCollector` collects those instances and merges them into the existing opaque, transparent and shadow draw batches. `RenderBackend` continues to use its existing instanced indexed draw and Hi-Z path; its public/backend architecture is not being redesigned here.
++- The collector caches each MultiMesh instance's derived CPU-side model/normal data. Added, removed, or changed instances are marked dirty; an entity translation only changes the camera-relative offset and does not require rebuilding every local matrix.
++- `WheatField` now owns one field entity with `MultiMeshRenderer`. It no longer produces per-region vegetation meshes or one ECS entity per plant. The deterministic placement lattice is only a world-coordinate index, not a render chunk system.
++- Radial LOD changes move instances between source-mesh batches. New coverage is generated asynchronously; completed candidates are inserted in a bounded number per frame. A large teleport reclassifies the bounded active set and requests fresh coverage instead of scanning a huge swept LOD annulus.
++- The distant terrain-following far cover remains one separate background mesh. It is not used to render individual wheat plants.
++
++## Important current renderer limitation
++
++This is not fully GPU-generated vegetation, and it does not yet provide per-batch persistent GPU instance storage with partial GPU-buffer uploads. The Core batches and collector's derived transform cache persist on the CPU, and the existing RenderBackend reuses its global GPU instance buffer capacity, but the current backend still packs the visible camera-relative `RenderInstanceData` array and uploads the active range each frame. That is the compatibility path for the current shader/pipeline contract; changing it to local-coordinate GPU-resident batches would require a separate renderer/shader change and is intentionally outside this demo-focused patch.
++
++The existing GPU instance record is 112 bytes (model matrix plus normal rows). Instancing reduces draw submissions and removes repeated CPU mesh generation, but it does not reduce the number of source-mesh vertices processed by the GPU. The Wheat LOD meshes and densities therefore remain important on UHD 610-class hardware. `WheatFieldSettings.CastShadows` defaults to `false` for this reason and can be enabled when its cost is acceptable.
++
++## Core usage
++
++```csharp
++Entity entity = scene.Add("Vegetation");
++entity.Add<Transform>();
++MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++MultiMeshBatch batch = renderer.GetOrCreateBatch(mesh, material);
++
++batch.Add(new MultiMeshInstance(
++    new Vector3(localX, localY, localZ),
++    Quaternion.CreateFromAxisAngle(Vector3.UnitY, yawRadians),
++    new Vector3(scale)));
++```
++
++The entity's `Transform` is the batch origin. Each `MultiMeshInstance` transform is relative to that origin. `RemoveAtSwapBack` is provided for O(1) removal; the caller is responsible for updating any external index associated with the displaced instance.
++
++## WheatField defaults used by the demo
++
++- placement spacing: `0.55`
++- load/unload radii: `192` / `224`
++- streaming coverage update movement: `8`
++- radial LOD reclassification movement: `2`
++- per-frame plant additions: `8192`
++- active plant cap: `180000`
++- sample shadow casting: disabled
++
++Call `WheatField.UpdateStreaming(cameraPosition)` on the scene thread before `RenderBackend.RenderFrame`.
++
++## Verification
++
++Added Core lifecycle tests for batch ownership/reference release and collector tests for opaque, transparent, shadow and dirty-transform collection. The current execution environment used to prepare this patch has no .NET SDK/compiler installed, so `dotnet test` and an in-engine runtime/FPS check have not been run here. Those checks must be performed on the Windows build machine, especially on the target Celeron G4930 / UHD 610 system.
++
++Suggested regression command:
++
++```powershell
++dotnet test tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj
++```
+--- a/tests/Veonex.Core.Tests/Lifecycle/MultiMeshRendererTests.cs
++++ b/tests/Veonex.Core.Tests/Lifecycle/MultiMeshRendererTests.cs
+@@ -0,0 +1,142 @@
++using System.Numerics;
++using Veonex.Core;
++using Veonex.Mathematics;
++
++namespace Veonex.Core.Tests;
++
++public sealed class MultiMeshRendererTests
++{
++    [Fact]
++    public void AddingRenderer_RequiresTransform()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("InvalidMultiMesh");
++
++        Assert.Throws<InvalidOperationException>(() => entity.Add<MultiMeshRenderer>());
++        Assert.False(entity.Has<MultiMeshRenderer>());
++    }
++
++    [Fact]
++    public void Batch_AddsInstancesAndRetainsMeshUntilRemoval()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("MultiMesh");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Mesh mesh = CreateMesh();
++        Material material = CreateMaterial();
++
++        MultiMeshBatch batch = renderer.GetOrCreateBatch(mesh, material, initialCapacity: 8);
++        Assert.Same(batch, renderer.GetOrCreateBatch(mesh, material));
++        Assert.Equal(1, mesh.ReferenceCount);
++
++        int first = batch.Add(new MultiMeshInstance(
++            Vector3.Zero,
++            Quaternion.Identity,
++            Vector3.One));
++        int second = batch.Add(new MultiMeshInstance(
++            new Vector3(1f, 0f, 0f),
++            Quaternion.Identity,
++            new Vector3(0.9f)));
++
++        Assert.Equal(0, first);
++        Assert.Equal(1, second);
++        Assert.Equal(2, batch.Count);
++        Assert.Equal(2, renderer.InstanceCount);
++        Assert.True(batch.Capacity >= 8);
++
++        Assert.True(renderer.RemoveBatch(batch));
++        Assert.Equal(0, mesh.ReferenceCount);
++        Assert.Equal(0, renderer.InstanceCount);
++
++        scene.Remove(entity);
++        Assert.Equal(0, mesh.ReferenceCount);
++    }
++
++    [Fact]
++    public void RemovingIndexedBatch_UsesAnotherMatchingBatchForFutureLookups()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("MultiMesh");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Mesh mesh = CreateMesh();
++        Material material = CreateMaterial();
++
++        MultiMeshBatch indexed = renderer.GetOrCreateBatch(mesh, material);
++        MultiMeshBatch duplicate = renderer.CreateBatch(mesh, material);
++
++        Assert.True(renderer.RemoveBatch(indexed));
++        Assert.Same(duplicate, renderer.GetOrCreateBatch(mesh, material));
++        Assert.Equal(1, mesh.ReferenceCount);
++
++        scene.Remove(entity);
++        Assert.Equal(0, mesh.ReferenceCount);
++    }
++
++    [Fact]
++    public void DuplicateMeshMaterialBatches_AreIndependentAndReleaseAllReferences()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("MultiMesh");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Mesh mesh = CreateMesh();
++        Material material = CreateMaterial();
++
++        MultiMeshBatch first = renderer.CreateBatch(mesh, material);
++        MultiMeshBatch second = renderer.CreateBatch(mesh, material);
++        first.Add(MultiMeshInstance.Identity);
++        second.Add(MultiMeshInstance.Identity);
++
++        Assert.NotSame(first, second);
++        Assert.Equal(2, mesh.ReferenceCount);
++        Assert.Equal(2, renderer.BatchCount);
++        Assert.Equal(2, renderer.InstanceCount);
++
++        scene.Remove(entity);
++        Assert.Equal(0, mesh.ReferenceCount);
++    }
++
++    [Fact]
++    public void SceneRemoval_ReleasesEveryBatchMeshReference()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("MultiMesh");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Mesh first = CreateMesh("First");
++        Mesh second = CreateMesh("Second");
++
++        renderer.CreateBatch(first, CreateMaterial());
++        renderer.CreateBatch(second, CreateMaterial());
++
++        Assert.Equal(1, first.ReferenceCount);
++        Assert.Equal(1, second.ReferenceCount);
++
++        scene.Remove(entity);
++
++        Assert.Equal(0, first.ReferenceCount);
++        Assert.Equal(0, second.ReferenceCount);
++    }
++
++    private static Mesh CreateMesh(string name = "MultiMeshTest") => new(
++        name,
++        new MeshData(
++            [
++                new DVector3(-0.5, -0.5, 0.5),
++                new DVector3(0.5, -0.5, 0.5),
++                new DVector3(0.0, 0.5, 0.5)
++            ],
++            [0u, 1u, 2u],
++            [
++                new DVector3(0.0, 0.0, 1.0),
++                new DVector3(0.0, 0.0, 1.0),
++                new DVector3(0.0, 0.0, 1.0)
++            ]));
++
++    private static Material CreateMaterial() => new(
++        "MultiMeshMaterial",
++        "Basic",
++        new DVector4(1.0, 1.0, 1.0, 1.0));
++}
+--- a/tests/Veonex.Core.Tests/Renderer/MultiMeshSceneCollectorTests.cs
++++ b/tests/Veonex.Core.Tests/Renderer/MultiMeshSceneCollectorTests.cs
+@@ -0,0 +1,203 @@
++using System.Numerics;
++using Veonex.Core;
++using Veonex.Mathematics;
++using Veonex.Render;
++
++namespace Veonex.Core.Tests;
++
++public sealed class MultiMeshSceneCollectorTests
++{
++    [Fact]
++    public void MultiMeshInstances_AreCollectedIntoOneOpaqueDrawBatch()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("Vegetation");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Mesh mesh = CreateMesh();
++        Material material = CreateMaterial();
++        MultiMeshBatch batch = renderer.GetOrCreateBatch(mesh, material, 16);
++
++        batch.Add(MultiMeshInstance.Identity);
++        batch.Add(new MultiMeshInstance(
++            new Vector3(0.1f, 0.0f, 0.0f),
++            Quaternion.CreateFromAxisAngle(Vector3.UnitY, 0.3f),
++            new Vector3(0.9f)));
++        batch.Add(new MultiMeshInstance(
++            new Vector3(-0.1f, 0.0f, 0.0f),
++            Quaternion.CreateFromAxisAngle(Vector3.UnitY, -0.3f),
++            Vector3.One));
++
++        SceneCollector collector = new(_ => false);
++        collector.CollectVisibleInstances(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Vector3.UnitZ,
++            Matrix4x4.Identity);
++        collector.SortTransparentBatches();
++
++        SceneDrawBatch drawBatch = Assert.Single(collector.OpaqueBatches);
++        Assert.Equal(3, drawBatch.InstanceCount);
++        Assert.Equal(3, collector.VisibleInstanceCount);
++        Assert.Equal(3, collector.OpaqueInstanceCount);
++        Assert.Empty(collector.SortedTransparentBatches);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++        Assert.Equal(0, collector.MeshBoundsCacheEntryCount);
++        Assert.Empty(collector.OpaqueBatches);
++        collector.Clear();
++    }
++
++    [Fact]
++    public void MultiMeshTransformCache_UpdatesOnlyWhenInstanceOrRootTransformChanges()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("CachedVegetation");
++        Transform transform = entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        MultiMeshBatch batch = renderer.CreateBatch(CreateMesh(), CreateMaterial());
++        batch.Add(new MultiMeshInstance(
++            new Vector3(0.1f, 0.0f, 0.2f),
++            Quaternion.CreateFromAxisAngle(Vector3.UnitY, MathF.PI * 0.5f),
++            Vector3.One));
++
++        SceneCollector collector = new(_ => false);
++        collector.CollectVisibleInstances(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Vector3.UnitZ,
++            Matrix4x4.Identity);
++
++        SceneDrawBatch drawBatch = Assert.Single(collector.OpaqueBatches);
++        RenderInstanceData[] firstFrame = new RenderInstanceData[1];
++        drawBatch.CopyInstancesTo(firstFrame, 0);
++        Assert.Empty(batch.DirtyIndices);
++
++        transform.Position = new DVector3(0.2, 0.0, 0.1);
++        collector.CollectVisibleInstances(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Vector3.UnitZ,
++            Matrix4x4.Identity);
++
++        drawBatch = Assert.Single(collector.OpaqueBatches);
++        RenderInstanceData[] movedRootFrame = new RenderInstanceData[1];
++        drawBatch.CopyInstancesTo(movedRootFrame, 0);
++        Assert.Equal(firstFrame[0].Model.M41 + 0.2f, movedRootFrame[0].Model.M41, 4);
++        Assert.Equal(firstFrame[0].Model.M43 + 0.1f, movedRootFrame[0].Model.M43, 4);
++        Assert.Empty(batch.DirtyIndices);
++
++        batch.Set(0, new MultiMeshInstance(
++            new Vector3(0.3f, 0.0f, 0.1f),
++            Quaternion.Identity,
++            new Vector3(0.8f)));
++        Assert.NotEmpty(batch.DirtyIndices);
++
++        collector.CollectVisibleInstances(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Vector3.UnitZ,
++            Matrix4x4.Identity);
++
++        drawBatch = Assert.Single(collector.OpaqueBatches);
++        RenderInstanceData[] changedInstanceFrame = new RenderInstanceData[1];
++        drawBatch.CopyInstancesTo(changedInstanceFrame, 0);
++        Assert.Equal(0.5f, changedInstanceFrame[0].Model.M41, 4);
++        Assert.Equal(0.2f, changedInstanceFrame[0].Model.M43, 4);
++        Assert.Empty(batch.DirtyIndices);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++        collector.Clear();
++    }
++
++    [Fact]
++    public void MultiMeshInstances_AreIncludedInShadowCasterCollection()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("Vegetation");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        MultiMeshBatch batch = renderer.CreateBatch(CreateMesh(), CreateMaterial());
++        batch.Add(MultiMeshInstance.Identity);
++        batch.Add(new MultiMeshInstance(
++            new Vector3(0.1f, 0.0f, 0.0f),
++            Quaternion.Identity,
++            Vector3.One));
++
++        SceneCollector collector = new(_ => false);
++        int casterCount = collector.CollectShadowCasters(
++            scene,
++            0.0,
++            0.0,
++            0.0,
++            Matrix4x4.Identity);
++
++        Assert.Equal(2, casterCount);
++        Assert.Equal(2, Assert.Single(collector.ShadowBatches).InstanceCount);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++        Assert.Empty(collector.ShadowBatches);
++        collector.Clear();
++    }
++
++    [Fact]
++    public void MultiMeshTransparentInstances_AreCollectedAsTransparentBatch()
++    {
++        Scene scene = new();
++        Entity entity = scene.Add("TransparentVegetation");
++        entity.Add<Transform>();
++        MultiMeshRenderer renderer = entity.Add<MultiMeshRenderer>();
++        Material material = new(
++            "Transparent",
++            "Basic",
++            new DVector4(1.0, 1.0, 1.0, 1.0),
++            useAlphaBlending: true);
++        MultiMeshBatch batch = renderer.CreateBatch(CreateMesh(), material);
++        batch.Add(MultiMeshInstance.Identity);
++        batch.Add(new MultiMeshInstance(new Vector3(0.0f, 0.0f, 0.1f), Quaternion.Identity, Vector3.One));
++
++        SceneCollector collector = new(_ => false);
++        collector.CollectVisibleInstances(scene, 0.0, 0.0, 0.0, Vector3.UnitZ, Matrix4x4.Identity);
++        collector.SortTransparentBatches();
++
++        SceneTransparentBatch transparentBatch = Assert.Single(collector.SortedTransparentBatches);
++        Assert.Equal(2, transparentBatch.InstanceCount);
++        Assert.Equal(2, collector.TransparentInstanceCount);
++        Assert.Empty(collector.OpaqueBatches);
++
++        scene.Remove(entity);
++        collector.ProcessPendingMeshReleases();
++        collector.Clear();
++    }
++
++    private static Mesh CreateMesh(string name = "MultiMeshCollectorTest") => new(
++        name,
++        new MeshData(
++            [
++                new DVector3(-0.1, -0.1, 0.0),
++                new DVector3(0.1, -0.1, 0.0),
++                new DVector3(0.0, 0.1, 0.0)
++            ],
++            [0u, 1u, 2u],
++            [
++                new DVector3(0.0, 0.0, 1.0),
++                new DVector3(0.0, 0.0, 1.0),
++                new DVector3(0.0, 0.0, 1.0)
++            ]));
++
++    private static Material CreateMaterial() => new(
++        "MultiMeshCollectorMaterial",
++        "Basic",
++        new DVector4(1.0, 1.0, 1.0, 1.0));
++}
+--- a/src/Veonex.Render/Scene/SceneCollector.cs
++++ b/src/Veonex.Render/Scene/SceneCollector.cs
+@@ -105,14 +105,16 @@
+ 		}
+ 	}
+ 
+-	private void EnsureCapacity(int requiredCapacity)
++	internal void EnsureCapacity(int requiredCapacity)
+ 	{
++		if (requiredCapacity < 0)
++			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
+ 		if (requiredCapacity <= _instances.Length)
+ 			return;
+ 
+-		int newCapacity = checked(_instances.Length * 2);
+-		if (newCapacity < requiredCapacity)
+-			newCapacity = requiredCapacity;
++		int newCapacity = Math.Max(InitialInstanceCapacity, _instances.Length);
++		while (newCapacity < requiredCapacity)
++			newCapacity = newCapacity > int.MaxValue / 2 ? requiredCapacity : newCapacity * 2;
+ 
+ 		Array.Resize(ref _instances, newCapacity);
+ 		Array.Resize(ref _occlusionInstances, newCapacity);
+@@ -181,14 +183,16 @@
+ 		Array.Copy(_instances, 0, destination, destinationStart, InstanceCount);
+ 	}
+ 
+-	private void EnsureCapacity(int requiredCapacity)
++	internal void EnsureCapacity(int requiredCapacity)
+ 	{
++		if (requiredCapacity < 0)
++			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
+ 		if (requiredCapacity <= _instances.Length)
+ 			return;
+ 
+-		int newCapacity = checked(_instances.Length * 2);
+-		if (newCapacity < requiredCapacity)
+-			newCapacity = requiredCapacity;
++		int newCapacity = Math.Max(InitialInstanceCapacity, _instances.Length);
++		while (newCapacity < requiredCapacity)
++			newCapacity = newCapacity > int.MaxValue / 2 ? requiredCapacity : newCapacity * 2;
+ 
+ 		Array.Resize(ref _instances, newCapacity);
+ 		Array.Resize(ref _viewDepths, newCapacity);
+@@ -225,14 +229,24 @@
+ 
+ 	public void AddInstance(RenderInstanceData instance)
+ 	{
+-		if (InstanceCount == _instances.Length)
+-		{
+-			Array.Resize(ref _instances, checked(_instances.Length * 2));
+-		}
+-
++		EnsureCapacity(InstanceCount + 1);
+ 		_instances[InstanceCount++] = instance;
+ 	}
+ 
++	internal void EnsureCapacity(int requiredCapacity)
++	{
++		if (requiredCapacity < 0)
++			throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
++		if (requiredCapacity <= _instances.Length)
++			return;
++
++		int capacity = Math.Max(InitialInstanceCapacity, _instances.Length);
++		while (capacity < requiredCapacity)
++			capacity = capacity > int.MaxValue / 2 ? requiredCapacity : capacity * 2;
++
++		Array.Resize(ref _instances, capacity);
++	}
++
+ 	public void CopyInstancesTo(
+ 		RenderInstanceData[] destination,
+ 		int destinationStart)
+@@ -253,6 +267,8 @@
+ 	private readonly Dictionary<Guid, SceneShadowDrawBatch> _shadowBatches = [];
+ 	private readonly Dictionary<Guid, MeshBoundsEntry> _meshBoundsCache = [];
+ 	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
++	private readonly Dictionary<MultiMeshBatch, MultiMeshBatchRenderCache> _multiMeshRenderCaches = new();
++	private readonly List<MultiMeshBatch> _disposedMultiMeshScratch = new(8);
+ 	private long _meshBoundsReleaseCount;
+ 
+ 	public IEnumerable<SceneDrawBatch> OpaqueBatches => _opaqueBatches.Values;
+@@ -330,6 +346,20 @@
+ 
+ 		foreach (Entity entity in scene.Entities)
+ 		{
++			if (entity.Has<MultiMeshRenderer>() && entity.Has<Transform>())
++			{
++				MultiMeshRenderer multiMeshRenderer = entity.Get<MultiMeshRenderer>();
++				if (multiMeshRenderer.Visible)
++					CollectMultiMeshInstances(
++						multiMeshRenderer,
++						entity.Get<Transform>(),
++						cameraX,
++						cameraY,
++						cameraZ,
++						cameraForward,
++						frustumPlanes);
++			}
++
+ 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
+ 				continue;
+ 
+@@ -355,6 +385,184 @@
+ 				worldRadius,
+ 				viewDepth);
+ 		}
++
++
++		PruneDisposedMultiMeshCaches();
++	}
++
++	private void CollectMultiMeshInstances(
++		MultiMeshRenderer renderer,
++		Transform rootTransform,
++		double cameraX,
++		double cameraY,
++		double cameraZ,
++		Vector3 cameraForward,
++		ReadOnlySpan<FrustumPlane> frustumPlanes)
++	{
++		MultiMeshRootTransform root = CreateMultiMeshRootTransform(
++			rootTransform,
++			cameraX,
++			cameraY,
++			cameraZ);
++
++		int batchCount = renderer.BatchCount;
++		for (int batchIndex = 0; batchIndex < batchCount; batchIndex++)
++		{
++			MultiMeshBatch sourceBatch = renderer.GetBatch(batchIndex);
++			int sourceCount = sourceBatch.Count;
++			if (sourceCount == 0)
++			{
++				sourceBatch.ClearDirtyIndices();
++				continue;
++			}
++
++			Mesh mesh = sourceBatch.Mesh;
++			Material material = sourceBatch.Material;
++			if (!IsValidRenderable(mesh, material))
++				continue;
++
++			bool transparent = IsTransparent(material);
++			SceneDrawBatch? opaqueBatch = null;
++			SceneTransparentBatch? transparentBatch = null;
++			BatchKey key = new(mesh.Id, material.Id);
++
++			if (transparent)
++			{
++				if (!_transparentBatches.TryGetValue(key, out transparentBatch))
++				{
++					transparentBatch = new SceneTransparentBatch(mesh, material);
++					_transparentBatches.Add(key, transparentBatch);
++				}
++
++				transparentBatch.EnsureCapacity(
++					checked(transparentBatch.InstanceCount + sourceCount));
++			}
++			else
++			{
++				if (!_opaqueBatches.TryGetValue(key, out opaqueBatch))
++				{
++					opaqueBatch = new SceneDrawBatch(mesh, material);
++					_opaqueBatches.Add(key, opaqueBatch);
++				}
++
++				opaqueBatch.EnsureCapacity(
++					checked(opaqueBatch.InstanceCount + sourceCount));
++			}
++
++			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
++			ReadOnlySpan<MultiMeshInstance> instances = sourceBatch.Instances;
++			MultiMeshBatchRenderCache cache = GetOrUpdateMultiMeshCache(
++				sourceBatch,
++				instances,
++				bounds,
++				root);
++
++			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
++			{
++				RenderInstanceData instance = cache.Instances[instanceIndex];
++				Matrix4x4 model = instance.Model;
++				model.M41 += root.Translation.X;
++				model.M42 += root.Translation.Y;
++				model.M43 += root.Translation.Z;
++				instance.Model = model;
++
++				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
++				float worldRadius = cache.WorldRadii[instanceIndex];
++				if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
++					continue;
++
++				if (transparentBatch is not null)
++				{
++					float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
++					transparentBatch.AddInstance(instance, viewDepth);
++				}
++				else
++				{
++					opaqueBatch!.AddInstance(instance, relativeCenter, worldRadius);
++				}
++			}
++		}
++	}
++
++	private MultiMeshBatchRenderCache GetOrUpdateMultiMeshCache(
++		MultiMeshBatch sourceBatch,
++		ReadOnlySpan<MultiMeshInstance> instances,
++		MeshBounds bounds,
++		in MultiMeshRootTransform root)
++	{
++		if (!_multiMeshRenderCaches.TryGetValue(
++			sourceBatch,
++			out MultiMeshBatchRenderCache? cache))
++		{
++			cache = new MultiMeshBatchRenderCache();
++			_multiMeshRenderCaches.Add(sourceBatch, cache);
++		}
++
++		cache.EnsureCapacity(instances.Length);
++
++		bool rebuildAll =
++			!cache.HasRootTransform ||
++			cache.RootScale != root.Scale ||
++			cache.RootRotation != root.Rotation;
++
++		if (rebuildAll)
++		{
++			cache.RootScale = root.Scale;
++			cache.RootRotation = root.Rotation;
++			cache.HasRootTransform = true;
++
++			for (int i = 0; i < instances.Length; i++)
++				UpdateCachedMultiMeshInstance(cache, i, instances[i], bounds, root);
++
++			sourceBatch.ClearDirtyIndices();
++			return cache;
++		}
++
++		List<int> dirtyIndices = sourceBatch.DirtyIndices;
++		for (int i = 0; i < dirtyIndices.Count; i++)
++		{
++			int instanceIndex = dirtyIndices[i];
++			if ((uint)instanceIndex >= (uint)instances.Length)
++				continue;
++
++			UpdateCachedMultiMeshInstance(
++				cache,
++				instanceIndex,
++				instances[instanceIndex],
++				bounds,
++				root);
++		}
++
++		sourceBatch.ClearDirtyIndices();
++		return cache;
++	}
++
++	private static void UpdateCachedMultiMeshInstance(
++		MultiMeshBatchRenderCache cache,
++		int instanceIndex,
++		in MultiMeshInstance sourceInstance,
++		MeshBounds bounds,
++		in MultiMeshRootTransform root)
++	{
++		RenderInstanceData instance = CreateLocalInstanceData(root, sourceInstance);
++		cache.Instances[instanceIndex] = instance;
++		cache.RelativeCenters[instanceIndex] =
++			Vector3.Transform(bounds.Center, instance.Model);
++		cache.WorldRadii[instanceIndex] =
++			ComputeWorldRadius(bounds, root, sourceInstance.Scale);
++	}
++
++	private void PruneDisposedMultiMeshCaches()
++	{
++		_disposedMultiMeshScratch.Clear();
++		foreach (MultiMeshBatch batch in _multiMeshRenderCaches.Keys)
++		{
++			if (batch.IsDisposed)
++				_disposedMultiMeshScratch.Add(batch);
++		}
++
++		for (int i = 0; i < _disposedMultiMeshScratch.Count; i++)
++			_multiMeshRenderCaches.Remove(_disposedMultiMeshScratch[i]);
+ 	}
+ 
+ 	public void SortTransparentBatches()
+@@ -408,6 +616,19 @@
+ 
+ 		foreach (Entity entity in scene.Entities)
+ 		{
++			if (entity.Has<MultiMeshRenderer>() && entity.Has<Transform>())
++			{
++				MultiMeshRenderer multiMeshRenderer = entity.Get<MultiMeshRenderer>();
++				if (multiMeshRenderer.Visible && multiMeshRenderer.CastShadows)
++					CollectMultiMeshShadowCasters(
++						multiMeshRenderer,
++						entity.Get<Transform>(),
++						cameraX,
++						cameraY,
++						cameraZ,
++						shadowPlanes);
++			}
++
+ 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
+ 				continue;
+ 
+@@ -427,13 +648,7 @@
+ 			if (!IsSphereVisible(relativeCenter, worldRadius, shadowPlanes))
+ 				continue;
+ 
+-			if (!_shadowBatches.TryGetValue(mesh.Id, out SceneShadowDrawBatch? batch))
+-			{
+-				batch = new SceneShadowDrawBatch(mesh);
+-				_shadowBatches.Add(mesh.Id, batch);
+-			}
+-
+-			batch.AddInstance(instance);
++			GetOrCreateShadowBatch(mesh).AddInstance(instance);
+ 		}
+ 
+ 		int total = 0;
+@@ -443,6 +658,72 @@
+ 		return total;
+ 	}
+ 
++	private void CollectMultiMeshShadowCasters(
++		MultiMeshRenderer renderer,
++		Transform rootTransform,
++		double cameraX,
++		double cameraY,
++		double cameraZ,
++		ReadOnlySpan<FrustumPlane> shadowPlanes)
++	{
++		MultiMeshRootTransform root = CreateMultiMeshRootTransform(
++			rootTransform,
++			cameraX,
++			cameraY,
++			cameraZ);
++
++		for (int batchIndex = 0; batchIndex < renderer.BatchCount; batchIndex++)
++		{
++			MultiMeshBatch sourceBatch = renderer.GetBatch(batchIndex);
++			int sourceCount = sourceBatch.Count;
++			if (sourceCount == 0)
++			{
++				sourceBatch.ClearDirtyIndices();
++				continue;
++			}
++
++			Mesh mesh = sourceBatch.Mesh;
++			Material material = sourceBatch.Material;
++			if (!IsValidRenderable(mesh, material) || IsTransparent(material))
++				continue;
++
++			SceneShadowDrawBatch targetBatch = GetOrCreateShadowBatch(mesh);
++			targetBatch.EnsureCapacity(checked(targetBatch.InstanceCount + sourceCount));
++
++			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
++			ReadOnlySpan<MultiMeshInstance> instances = sourceBatch.Instances;
++			MultiMeshBatchRenderCache cache = GetOrUpdateMultiMeshCache(
++				sourceBatch,
++				instances,
++				bounds,
++				root);
++
++			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
++			{
++				RenderInstanceData instance = cache.Instances[instanceIndex];
++				Matrix4x4 model = instance.Model;
++				model.M41 += root.Translation.X;
++				model.M42 += root.Translation.Y;
++				model.M43 += root.Translation.Z;
++				instance.Model = model;
++
++				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
++				if (IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
++					targetBatch.AddInstance(instance);
++			}
++		}
++	}
++
++	private SceneShadowDrawBatch GetOrCreateShadowBatch(Mesh mesh)
++	{
++		if (_shadowBatches.TryGetValue(mesh.Id, out SceneShadowDrawBatch? batch))
++			return batch;
++
++		batch = new SceneShadowDrawBatch(mesh);
++		_shadowBatches.Add(mesh.Id, batch);
++		return batch;
++	}
++
+ 	public void ResetShadowCasters()
+ 	{
+ 		foreach (SceneShadowDrawBatch batch in _shadowBatches.Values)
+@@ -458,6 +739,8 @@
+ 		_transparentBatches.Clear();
+ 		_sortedTransparentBatches.Clear();
+ 		_shadowBatches.Clear();
++		_multiMeshRenderCaches.Clear();
++		_disposedMultiMeshScratch.Clear();
+ 		_meshBoundsCache.Clear();
+ 		_releasedMeshes.Clear();
+ 
+@@ -542,11 +825,7 @@
+ 			return false;
+ 		}
+ 
+-		MeshData data = renderer.Mesh.Data;
+-		if (data.VertexCount <= 0 || data.IndexCount <= 0 || !data.HasNormals)
+-			return false;
+-
+-		if (renderer.Material.Opacity <= 0.0 || renderer.Material.AlbedoColor.W <= 0.0)
++		if (!IsValidRenderable(renderer.Mesh, renderer.Material))
+ 			return false;
+ 
+ 		mesh = renderer.Mesh;
+@@ -555,6 +834,16 @@
+ 		return true;
+ 	}
+ 
++	private static bool IsValidRenderable(Mesh mesh, Material material)
++	{
++		MeshData data = mesh.Data;
++		return data.VertexCount > 0 &&
++			data.IndexCount > 0 &&
++			data.HasNormals &&
++			material.Opacity > 0.0 &&
++			material.AlbedoColor.W > 0.0;
++	}
++
+ 	private MeshBounds GetOrCreateMeshBounds(Mesh mesh)
+ 	{
+ 		if (_meshBoundsCache.TryGetValue(mesh.Id, out MeshBoundsEntry? existing))
+@@ -661,6 +950,133 @@
+ 		return bounds.Radius * maxScale;
+ 	}
+ 
++	private static MultiMeshRootTransform CreateMultiMeshRootTransform(
++		Transform transform,
++		double cameraX,
++		double cameraY,
++		double cameraZ)
++	{
++		DVector3 positionD = transform.Position;
++		DVector3 scaleD = transform.Scale;
++		DQuaternion rotationD = transform.Quaternion;
++
++		Vector3 translation = new(
++			(float)(positionD.X - cameraX),
++			(float)(positionD.Y - cameraY),
++			(float)(positionD.Z - cameraZ));
++		Vector3 scale = new((float)scaleD.X, (float)scaleD.Y, (float)scaleD.Z);
++		Quaternion rotation = new(
++			(float)rotationD.X,
++			(float)rotationD.Y,
++			(float)rotationD.Z,
++			(float)rotationD.W);
++
++		Matrix4x4 rotationMatrix = Matrix4x4.CreateFromQuaternion(rotation);
++		Matrix4x4 model = Matrix4x4.CreateScale(scale) * rotationMatrix;
++
++		bool invertible =
++			MathF.Abs(scale.X) > 0.00000001f &&
++			MathF.Abs(scale.Y) > 0.00000001f &&
++			MathF.Abs(scale.Z) > 0.00000001f;
++
++		Matrix4x4 normal = Matrix4x4.Identity;
++		if (invertible)
++		{
++			normal = Matrix4x4.CreateScale(1f / scale.X, 1f / scale.Y, 1f / scale.Z) * rotationMatrix;
++		}
++
++		float maximumScale = MathF.Max(
++			MathF.Abs(scale.X),
++			MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
++
++		return new MultiMeshRootTransform(
++			model,
++			normal,
++			invertible,
++			maximumScale,
++			translation,
++			scale,
++			rotation);
++	}
++
++	private static float ComputeWorldRadius(
++		MeshBounds bounds,
++		in MultiMeshRootTransform root,
++		Vector3 instanceScale)
++	{
++		float localMaximumScale = MathF.Max(
++			MathF.Abs(instanceScale.X),
++			MathF.Max(MathF.Abs(instanceScale.Y), MathF.Abs(instanceScale.Z)));
++		return bounds.Radius * root.MaximumScale * localMaximumScale;
++	}
++
++	private static RenderInstanceData CreateLocalInstanceData(
++		in MultiMeshRootTransform root,
++		in MultiMeshInstance instance)
++	{
++		Quaternion rotation = instance.Rotation;
++		Vector3 scale = instance.Scale;
++		if (root.TranslationOnly &&
++			MathF.Abs(rotation.X) <= 0.000001f &&
++			MathF.Abs(rotation.Z) <= 0.000001f &&
++			MathF.Abs(scale.X - scale.Y) <= 0.000001f &&
++			MathF.Abs(scale.X - scale.Z) <= 0.000001f)
++		{
++			// Wheat instances use uniform scale and yaw. Cache the local transform once;
++			// only the camera-relative root translation changes from frame to frame.
++			float yawSin = 2f * rotation.Y * rotation.W;
++			float yawCos = 1f - 2f * rotation.Y * rotation.Y;
++			float uniformScale = scale.X;
++			float inverseScale = MathF.Abs(uniformScale) > 0.00000001f ? 1f / uniformScale : 1f;
++
++			Matrix4x4 fastModel = new(
++				uniformScale * yawCos, 0f, -uniformScale * yawSin, 0f,
++				0f, uniformScale, 0f, 0f,
++				uniformScale * yawSin, 0f, uniformScale * yawCos, 0f,
++				instance.Position.X, instance.Position.Y, instance.Position.Z, 1f);
++			Matrix4x4 fastNormal = new(
++				inverseScale * yawCos, 0f, -inverseScale * yawSin, 0f,
++				0f, inverseScale, 0f, 0f,
++				inverseScale * yawSin, 0f, inverseScale * yawCos, 0f,
++				0f, 0f, 0f, 1f);
++
++			return new RenderInstanceData
++			{
++				Model = fastModel,
++				NormalRow0 = new Vector4(fastNormal.M11, fastNormal.M12, fastNormal.M13, 0f),
++				NormalRow1 = new Vector4(fastNormal.M21, fastNormal.M22, fastNormal.M23, 0f),
++				NormalRow2 = new Vector4(fastNormal.M31, fastNormal.M32, fastNormal.M33, 0f)
++			};
++		}
++
++		Matrix4x4 localRotation = Matrix4x4.CreateFromQuaternion(rotation);
++		Matrix4x4 model =
++			Matrix4x4.CreateScale(scale) *
++			localRotation *
++			Matrix4x4.CreateTranslation(instance.Position) *
++			root.Model;
++
++		Matrix4x4 normal = Matrix4x4.Identity;
++		if (root.Invertible &&
++			MathF.Abs(scale.X) > 0.00000001f &&
++			MathF.Abs(scale.Y) > 0.00000001f &&
++			MathF.Abs(scale.Z) > 0.00000001f)
++		{
++			normal =
++				Matrix4x4.CreateScale(1f / scale.X, 1f / scale.Y, 1f / scale.Z) *
++				localRotation *
++				root.Normal;
++		}
++
++		return new RenderInstanceData
++		{
++			Model = model,
++			NormalRow0 = new Vector4(normal.M11, normal.M12, normal.M13, 0f),
++			NormalRow1 = new Vector4(normal.M21, normal.M22, normal.M23, 0f),
++			NormalRow2 = new Vector4(normal.M31, normal.M32, normal.M33, 0f)
++		};
++	}
++
+ 	private static RenderInstanceData CreateInstanceData(
+ 		Transform transform,
+ 		double cameraX,
+@@ -806,6 +1222,68 @@
+ 		}
+ 	}
+ 
++	private readonly struct MultiMeshRootTransform
++	{
++		public Matrix4x4 Model { get; }
++		public Matrix4x4 Normal { get; }
++		public bool Invertible { get; }
++		public float MaximumScale { get; }
++		public Vector3 Translation { get; }
++		public Vector3 Scale { get; }
++		public Quaternion Rotation { get; }
++		public bool TranslationOnly { get; }
++
++		public MultiMeshRootTransform(
++			Matrix4x4 model,
++			Matrix4x4 normal,
++			bool invertible,
++			float maximumScale,
++			Vector3 translation,
++			Vector3 scale,
++			Quaternion rotation)
++		{
++			Model = model;
++			Normal = normal;
++			Invertible = invertible;
++			MaximumScale = maximumScale;
++			Translation = translation;
++			Scale = scale;
++			Rotation = rotation;
++			TranslationOnly =
++				MathF.Abs(scale.X - 1f) <= 0.000001f &&
++				MathF.Abs(scale.Y - 1f) <= 0.000001f &&
++				MathF.Abs(scale.Z - 1f) <= 0.000001f &&
++				MathF.Abs(rotation.X) <= 0.000001f &&
++				MathF.Abs(rotation.Y) <= 0.000001f &&
++				MathF.Abs(rotation.Z) <= 0.000001f &&
++				MathF.Abs(rotation.W - 1f) <= 0.000001f;
++		}
++	}
++
++	private sealed class MultiMeshBatchRenderCache
++	{
++		public RenderInstanceData[] Instances = Array.Empty<RenderInstanceData>();
++		public Vector3[] RelativeCenters = Array.Empty<Vector3>();
++		public float[] WorldRadii = Array.Empty<float>();
++		public Vector3 RootScale;
++		public Quaternion RootRotation;
++		public bool HasRootTransform;
++
++		public void EnsureCapacity(int required)
++		{
++			if (required <= Instances.Length)
++				return;
++
++			int capacity = Math.Max(64, Instances.Length);
++			while (capacity < required)
++				capacity = capacity > int.MaxValue / 2 ? required : capacity * 2;
++
++			Array.Resize(ref Instances, capacity);
++			Array.Resize(ref RelativeCenters, capacity);
++			Array.Resize(ref WorldRadii, capacity);
++		}
++	}
++
+ 	private readonly struct MeshBounds
+ 	{
+ 		public Vector3 Center { get; }
+--- a/src/Veonex.Core/Modules/MultiMeshRenderer.cs
++++ b/src/Veonex.Core/Modules/MultiMeshRenderer.cs
+@@ -0,0 +1,478 @@
++using System.Numerics;
++
++namespace Veonex.Core;
++
++/// <summary>
++/// Temporary high-throughput renderer module for entities that own many instances
++/// of a small set of meshes. Instances are stored as local transforms and are
++/// collected by Veonex.Render into its existing instanced draw batches.
++/// </summary>
++public sealed class MultiMeshRenderer : Module
++{
++    private readonly List<MultiMeshBatch> _batches = [];
++    private readonly Dictionary<BatchKey, MultiMeshBatch> _lookup = [];
++    private bool _visible = true;
++    private bool _castShadows = true;
++
++    /// <summary>Whether this module contributes instances to scene collection.</summary>
++    public bool Visible
++    {
++        get
++        {
++            ThrowIfRemoved();
++            return _visible;
++        }
++        set
++        {
++            ThrowIfRemoved();
++            _visible = value;
++        }
++    }
++
++    /// <summary>Whether instances in this module are included in directional shadow caster collection.</summary>
++    public bool CastShadows
++    {
++        get
++        {
++            ThrowIfRemoved();
++            return _castShadows;
++        }
++        set
++        {
++            ThrowIfRemoved();
++            _castShadows = value;
++        }
++    }
++
++    /// <summary>Number of mesh/material batches owned by this module.</summary>
++    public int BatchCount
++    {
++        get
++        {
++            ThrowIfRemoved();
++            return _batches.Count;
++        }
++    }
++
++    /// <summary>Total number of instances across all batches.</summary>
++    public int InstanceCount
++    {
++        get
++        {
++            ThrowIfRemoved();
++
++            int total = 0;
++            for (int i = 0; i < _batches.Count; i++)
++                total = checked(total + _batches[i].Count);
++
++            return total;
++        }
++    }
++
++    /// <summary>
++    /// Returns an existing batch for the mesh/material pair, or creates one.
++    /// Use <see cref="CreateBatch"/> when two independent instance lists are
++    /// intentionally required for the same mesh/material pair (for example,
++    /// two LOD bands that are merged later by the scene collector).
++    /// </summary>
++    public MultiMeshBatch GetOrCreateBatch(
++        Mesh mesh,
++        Material material,
++        int initialCapacity = 4)
++    {
++        ThrowIfRemoved();
++        ArgumentNullException.ThrowIfNull(mesh);
++        ArgumentNullException.ThrowIfNull(material);
++
++        BatchKey key = new(mesh.Id, material.Id);
++        if (_lookup.TryGetValue(key, out MultiMeshBatch? existing))
++            return existing;
++
++        MultiMeshBatch batch = CreateBatchCore(mesh, material, initialCapacity);
++        try
++        {
++            _lookup.Add(key, batch);
++            return batch;
++        }
++        catch
++        {
++            _batches.Remove(batch);
++            batch.Dispose();
++            throw;
++        }
++    }
++
++    /// <summary>
++    /// Creates an independent batch. Duplicate mesh/material pairs are allowed.
++    /// </summary>
++    public MultiMeshBatch CreateBatch(
++        Mesh mesh,
++        Material material,
++        int initialCapacity = 4)
++    {
++        ThrowIfRemoved();
++        ArgumentNullException.ThrowIfNull(mesh);
++        ArgumentNullException.ThrowIfNull(material);
++
++        return CreateBatchCore(mesh, material, initialCapacity);
++    }
++
++    public MultiMeshBatch GetBatch(int index)
++    {
++        ThrowIfRemoved();
++        return _batches[index];
++    }
++
++    /// <summary>Removes and releases a batch owned by this module.</summary>
++    public bool RemoveBatch(MultiMeshBatch batch)
++    {
++        ThrowIfRemoved();
++        ArgumentNullException.ThrowIfNull(batch);
++
++        int index = _batches.IndexOf(batch);
++        if (index < 0)
++            return false;
++
++        _batches.RemoveAt(index);
++
++        BatchKey key = new(batch.Mesh.Id, batch.Material.Id);
++        if (_lookup.TryGetValue(key, out MultiMeshBatch? indexed) &&
++            ReferenceEquals(indexed, batch))
++        {
++            _lookup.Remove(key);
++            for (int i = 0; i < _batches.Count; i++)
++            {
++                MultiMeshBatch candidate = _batches[i];
++                if (candidate.Mesh.Id != key.MeshId || candidate.Material.Id != key.MaterialId)
++                    continue;
++
++                _lookup.Add(key, candidate);
++                break;
++            }
++        }
++
++        batch.Dispose();
++        return true;
++    }
++
++    /// <summary>Removes all batches and releases their mesh references.</summary>
++    public void Clear()
++    {
++        ThrowIfRemoved();
++
++        for (int i = 0; i < _batches.Count; i++)
++            _batches[i].Dispose();
++
++        _batches.Clear();
++        _lookup.Clear();
++    }
++
++    public override void OnAdded()
++    {
++        if (!Entity.Has<Transform>())
++        {
++            throw new InvalidOperationException(
++                "MultiMeshRenderer requires Transform module.");
++        }
++    }
++
++    public override void OnRemoved()
++    {
++        for (int i = 0; i < _batches.Count; i++)
++            _batches[i].Dispose();
++
++        _batches.Clear();
++        _lookup.Clear();
++    }
++
++    private MultiMeshBatch CreateBatchCore(
++        Mesh mesh,
++        Material material,
++        int initialCapacity)
++    {
++        if (initialCapacity < 0)
++            throw new ArgumentOutOfRangeException(nameof(initialCapacity));
++
++        MultiMeshBatch batch = new(mesh, material, initialCapacity);
++        try
++        {
++            _batches.Add(batch);
++            return batch;
++        }
++        catch
++        {
++            batch.Dispose();
++            throw;
++        }
++    }
++
++    private readonly record struct BatchKey(Guid MeshId, Guid MaterialId);
++}
++
++/// <summary>
++/// Mutable instance storage for one mesh/material pair. The backing array grows
++/// geometrically and remains allocated across frames; removing an item uses
++/// swap-back so large batches do not pay for array shifting.
++/// </summary>
++public sealed class MultiMeshBatch
++{
++    private MultiMeshInstance[] _instances;
++    private readonly List<int> _dirtyIndices = new(64);
++    private bool _disposed;
++
++    public Mesh Mesh
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _mesh;
++        }
++    }
++
++    public Material Material
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _material;
++        }
++    }
++
++    public int Count
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _count;
++        }
++    }
++
++    public int Capacity
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _instances.Length;
++        }
++    }
++
++    /// <summary>Changes whenever instance storage or contents are modified.</summary>
++    public int Version
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _version;
++        }
++    }
++
++    internal bool IsDisposed => _disposed;
++
++    /// <summary>Indices modified since the last SceneCollector synchronization.</summary>
++    internal List<int> DirtyIndices => _dirtyIndices;
++
++    internal void ClearDirtyIndices() => _dirtyIndices.Clear();
++
++    /// <summary>Read-only view of the active instance range.</summary>
++    public ReadOnlySpan<MultiMeshInstance> Instances
++    {
++        get
++        {
++            ThrowIfDisposed();
++            return _instances.AsSpan(0, _count);
++        }
++    }
++
++    private readonly Mesh _mesh;
++    private readonly Material _material;
++    private int _count;
++    private int _version;
++
++    internal MultiMeshBatch(Mesh mesh, Material material, int initialCapacity)
++    {
++        _mesh = mesh;
++        _material = material;
++        _instances = initialCapacity == 0
++            ? Array.Empty<MultiMeshInstance>()
++            : new MultiMeshInstance[initialCapacity];
++
++        _mesh.AcquireReference();
++    }
++
++    /// <summary>Adds one instance and returns its index in this batch.</summary>
++    public int Add(in MultiMeshInstance instance)
++    {
++        ThrowIfDisposed();
++        EnsureCapacity(_count + 1);
++
++        EnsureDirtyCapacity(1);
++        int index = _count++;
++        _instances[index] = instance;
++        _dirtyIndices.Add(index);
++        _version++;
++        return index;
++    }
++
++    public void Set(int index, in MultiMeshInstance instance)
++    {
++        ThrowIfDisposed();
++
++        if ((uint)index >= (uint)_count)
++            throw new ArgumentOutOfRangeException(nameof(index));
++
++        EnsureDirtyCapacity(1);
++        _instances[index] = instance;
++        _dirtyIndices.Add(index);
++        _version++;
++    }
++
++    /// <summary>
++    /// Removes an item without shifting the remaining array. When <paramref name="moved"/>
++    /// is true, <paramref name="movedInstance"/> now occupies the removed index.
++    /// </summary>
++    public void RemoveAtSwapBack(
++        int index,
++        out bool moved,
++        out MultiMeshInstance movedInstance)
++    {
++        ThrowIfDisposed();
++
++        if ((uint)index >= (uint)_count)
++            throw new ArgumentOutOfRangeException(nameof(index));
++
++        int lastIndex = _count - 1;
++        moved = index != lastIndex;
++        EnsureDirtyCapacity(moved ? 2 : 1);
++        movedInstance = moved ? _instances[lastIndex] : default;
++
++        if (moved)
++        {
++            _instances[index] = movedInstance;
++            _dirtyIndices.Add(index);
++        }
++
++        _dirtyIndices.Add(lastIndex);
++        _instances[lastIndex] = default;
++        _count = lastIndex;
++        _version++;
++    }
++
++    public void ClearInstances()
++    {
++        ThrowIfDisposed();
++
++        if (_count == 0)
++            return;
++
++        EnsureDirtyCapacity(_count);
++        for (int i = 0; i < _count; i++)
++            _dirtyIndices.Add(i);
++
++        Array.Clear(_instances, 0, _count);
++        _count = 0;
++        _version++;
++    }
++
++    /// <summary>Ensures storage capacity without changing the active instance count.</summary>
++    public void EnsureCapacity(int requiredCapacity)
++    {
++        ThrowIfDisposed();
++
++        if (requiredCapacity < 0)
++            throw new ArgumentOutOfRangeException(nameof(requiredCapacity));
++
++        _dirtyIndices.EnsureCapacity(requiredCapacity);
++        if (requiredCapacity <= _instances.Length)
++            return;
++
++        int capacity = Math.Max(4, _instances.Length);
++        while (capacity < requiredCapacity)
++        {
++            if (capacity > int.MaxValue / 2)
++            {
++                capacity = requiredCapacity;
++                break;
++            }
++
++            capacity *= 2;
++        }
++
++        Array.Resize(ref _instances, capacity);
++        _version++;
++    }
++
++    internal void Dispose()
++    {
++        if (_disposed)
++            return;
++
++        _disposed = true;
++        _count = 0;
++        _instances = Array.Empty<MultiMeshInstance>();
++        _dirtyIndices.Clear();
++        _mesh.ReleaseReference();
++    }
++
++    private void EnsureDirtyCapacity(int additionalCount)
++    {
++        _dirtyIndices.EnsureCapacity(checked(_dirtyIndices.Count + additionalCount));
++    }
++
++    private void ThrowIfDisposed()
++    {
++        if (_disposed)
++            throw new ObjectDisposedException(nameof(MultiMeshBatch));
++    }
++}
++
++/// <summary>
++/// Per-instance local transform relative to the owning Entity's Transform.
++/// Position and scale are single precision because large-world precision is
++/// provided by the owning Entity's double-precision Transform origin.
++/// </summary>
++public readonly struct MultiMeshInstance
++{
++    public Vector3 Position { get; }
++    public Quaternion Rotation { get; }
++    public Vector3 Scale { get; }
++
++    public static MultiMeshInstance Identity => new(
++        Vector3.Zero,
++        Quaternion.Identity,
++        Vector3.One);
++
++    public MultiMeshInstance(
++        Vector3 position,
++        Quaternion rotation,
++        Vector3 scale)
++    {
++        if (!IsFinite(position))
++            throw new ArgumentOutOfRangeException(nameof(position));
++        if (!IsFinite(rotation))
++            throw new ArgumentOutOfRangeException(nameof(rotation));
++        if (!IsFinite(scale))
++            throw new ArgumentOutOfRangeException(nameof(scale));
++
++        float lengthSquared = rotation.LengthSquared();
++        if (!float.IsFinite(lengthSquared))
++            throw new ArgumentOutOfRangeException(nameof(rotation));
++
++        Rotation = lengthSquared > 0.00000001f
++            ? Quaternion.Normalize(rotation)
++            : Quaternion.Identity;
++
++        Position = position;
++        Scale = scale;
++    }
++
++    private static bool IsFinite(Vector3 value) =>
++        float.IsFinite(value.X) &&
++        float.IsFinite(value.Y) &&
++        float.IsFinite(value.Z);
++
++    private static bool IsFinite(Quaternion value) =>
++        float.IsFinite(value.X) &&
++        float.IsFinite(value.Y) &&
++        float.IsFinite(value.Z) &&
++        float.IsFinite(value.W);
++}
+--- a/game/Veonex.Game/Program.cs
++++ b/game/Veonex.Game/Program.cs
+@@ -160,8 +160,6 @@
+ 			CenterX = 0.0,
+ 			CenterZ = 0.0,
+ 
+-			ChunkSize = 32.0,
+-
+ 			Spacing = 0.55,
+ 			Jitter = 0.35,
+ 			EmptyCellProbability = 0.04,
+@@ -175,17 +173,11 @@
+ 			LoadDistance = 192.0,
+ 			UnloadDistance = 224.0,
+ 
+-			MaximumChunkBuildsPerFrame = 1,
+-			MaximumConcurrentChunkBuilds = 1,
+-			MaximumChunkCommitsPerFrame = 1,
+-			MaximumLoadedChunkCount = 160,
+-			MaximumPlantsPerChunk = 4_096,
+-
+-			MaximumVerticesPerChunk = 3_000_000,
+-			MaximumTotalVertexCount = 8_000_000,
+-			MaximumTotalTriangleCount = 40_000_000,
+-
+-			TransitionHysteresis = 3.0,
++			StreamingUpdateDistance = 8.0,
++			LodUpdateDistance = 2.0,
++			MaximumPlantAddsPerFrame = 8_192,
++			MaximumPlantCount = 180_000,
++			CastShadows = false,
+ 
+ 			EnableFarCover = true,
+ 			FarCoverResolution = 16,
+@@ -205,8 +197,7 @@
+ 					Name = "LOD1",
+ 					StartDistance = 25.0,
+ 					Density = 0.55,
+-					Meshes = wheatMediumMeshes,
+-					MaximumVerticesPerChunk = 250_000
++					Meshes = wheatMediumMeshes
+ 				},
+ 
+ 				new WheatFieldLodSettings
+@@ -214,8 +205,7 @@
+ 					Name = "LOD2",
+ 					StartDistance = 96.0,
+ 					Density = 0.20,
+-					Meshes = wheatLowMeshes,
+-					MaximumVerticesPerChunk = 150_000
++					Meshes = wheatLowMeshes
+ 				}
+ 			],
+ 
+--- a/game/Veonex.Game/game/WheatField.cs
++++ b/game/Veonex.Game/game/WheatField.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.Collections.Generic;
++using System.Numerics;
+ using System.Threading;
+ using System.Threading.Tasks;
+ using Veonex.Core;
+@@ -11,23 +12,18 @@
+ public sealed class WheatFieldLodSettings
+ {
+ 	public string Name { get; init; } = "LOD";
+-	/// <summary>World-space radius at which this LOD starts.</summary>
+ 	public double StartDistance { get; init; }
+-	/// <summary>Deterministic fraction of cells retained by this LOD.</summary>
+ 	public double Density { get; init; } = 1.0;
+ 	public IReadOnlyList<Mesh>? Meshes { get; init; }
+ 	public Material? Material { get; init; }
+-	public int? MaximumVerticesPerChunk { get; init; }
+ }
+ 
+-/// <summary>Configuration for an asynchronously streamed, procedurally populated wheat field.</summary>
++/// <summary>Configuration for a deterministic, continuously streamed wheat field.</summary>
+ public sealed class WheatFieldSettings
+ {
+ 	public double CenterX { get; init; }
+ 	public double CenterZ { get; init; }
+ 
+-	/// <summary>World-space width/depth of one detailed chunk.</summary>
+-	public double ChunkSize { get; init; } = 32.0;
+ 	public double Spacing { get; init; } = 0.55;
+ 	public double Jitter { get; init; } = 0.35;
+ 	public double EmptyCellProbability { get; init; } = 0.04;
+@@ -37,37 +33,31 @@
+ 	public double MinimumYaw { get; init; } = 0.0;
+ 	public double MaximumYaw { get; init; } = 360.0;
+ 
++	/// <summary>Radius within which new plant instances are streamed.</summary>
+ 	public double LoadDistance { get; init; } = 192.0;
++
++	/// <summary>Radius beyond which existing plant instances are removed.</summary>
+ 	public double UnloadDistance { get; init; } = 224.0;
+ 
+-	/// <summary>Maximum number of background builds started in one UpdateStreaming call.</summary>
+-	public int MaximumChunkBuildsPerFrame { get; init; } = 1;
++	/// <summary>Minimum target movement before generating the newly entered radial area.</summary>
++	public double StreamingUpdateDistance { get; init; } = 8.0;
+ 
+-	/// <summary>Maximum number of chunk geometry jobs running simultaneously.</summary>
+-	public int MaximumConcurrentChunkBuilds { get; init; } = 1;
++	/// <summary>Minimum target movement before reclassifying plants across radial LOD boundaries.</summary>
++	public double LodUpdateDistance { get; init; } = 2.0;
+ 
+-	/// <summary>Maximum number of completed chunks committed to the scene per frame.</summary>
+-	public int MaximumChunkCommitsPerFrame { get; init; } = 1;
++	/// <summary>Maximum number of completed plant candidates committed to MultiMesh batches per frame.</summary>
++	public int MaximumPlantAddsPerFrame { get; init; } = 8_192;
+ 
+-	public int MaximumLoadedChunkCount { get; init; } = 192;
+-	public int MaximumPlantsPerChunk { get; init; } = 8_192;
+-	public int MaximumVerticesPerChunk { get; init; } = 3_000_000;
+-	public long MaximumTotalVertexCount { get; init; } = 8_000_000;
+-	public long MaximumTotalTriangleCount { get; init; } = 40_000_000;
+-
+-	/// <summary>
+-	/// The radial LOD center is refreshed after the target moves this far.
+-	/// A small dead zone avoids rebuilding ring-intersecting chunks every frame.
+-	/// </summary>
+-	public double LodUpdateDistance { get; init; } = 1.0;
++	/// <summary>Hard cap for active plant instances across every LOD.</summary>
++	public int MaximumPlantCount { get; init; } = 180_000;
+ 
+-	/// <summary>Kept for compatibility with earlier settings. Radial per-plant LODs do not use chunk hysteresis.</summary>
+-	public double TransitionHysteresis { get; init; } = 2.0;
++	/// <summary>Whether the vegetation contributes to the directional shadow map. Disabled by default for low-cost foliage rendering.</summary>
++	public bool CastShadows { get; init; }
+ 
+ 	/// <summary>Additional radial LODs. Constructor meshes represent the innermost/highest-detail LOD.</summary>
+ 	public IReadOnlyList<WheatFieldLodSettings> Lods { get; init; } = Array.Empty<WheatFieldLodSettings>();
+ 
+-	/// <summary>Creates one merged wheat-colored surface over the currently rendered Terrain area.</summary>
++	/// <summary>Creates a distant wheat-colored surface over the currently rendered Terrain area.</summary>
+ 	public bool EnableFarCover { get; init; } = true;
+ 	public int FarCoverResolution { get; init; }
+ 	public double FarCoverStartDistance { get; init; } = 128.0;
+@@ -78,21 +68,19 @@
+ }
+ 
+ /// <summary>
+-/// Streams deterministic wheat chunks around a moving target.
+-/// CPU-side geometry generation runs on worker threads. Scene/entity/renderer
+-/// creation and removal always happen on the thread calling UpdateStreaming.
+-/// Chunks are only spatial streaming/build units. Each plant independently selects
+-/// its LOD from radial distance to the target, forming concentric LOD circles.
++/// Streams deterministic vegetation as MultiMesh instances. No per-plant entities,
++/// per-region meshes, or duplicated plant vertex/index buffers are created.
++/// The spacing lattice is only a deterministic placement index; it is not a render chunk system.
++/// Call UpdateStreaming from the scene thread before RenderFrame.
+ /// </summary>
+ public sealed class WheatField : IDisposable
+ {
+-	private const int HardMaximumPlantCountPerChunk = 262_144;
+-	private const int HardMaximumVerticesPerChunk = 4_000_000;
+ 	private const int HardMaximumLodCount = 8;
+ 	private const int HardMaximumFarCoverVertexCount = 1_048_576;
+-	private const long HardMaximumTotalVertexCount = 64_000_000;
+-	private const long HardMaximumTotalTriangleCount = 200_000_000;
++	private const int HardMaximumPlantCount = 1_000_000;
+ 	private const double DegreesToRadians = Math.PI / 180.0;
++	private const int EstimatedInstanceGpuBytes = 112;
++	private const int EstimatedInstanceCpuBytes = 40;
+ 
+ 	private const ulong PositionXSalt = 0xA24BAED4963EE407UL;
+ 	private const ulong PositionZSalt = 0x9FB21C651E98DF25UL;
+@@ -105,22 +93,33 @@
+ 	private readonly Terrain _terrain;
+ 	private readonly WheatFieldSettings _settings;
+ 	private readonly LodDefinition[] _lods;
++	private readonly MultiMeshRenderer _multiMeshRenderer;
++	private readonly Entity _fieldEntity;
+ 	private readonly Material? _farMaterial;
+ 	private readonly string _entityPrefix;
+-
+-	private readonly Dictionary<ChunkCoordinate, LoadedChunk> _loadedChunks = new();
+-	private readonly Dictionary<ChunkCoordinate, PendingBuild> _buildingChunks = new();
+-	private readonly HashSet<ChunkCoordinate> _desiredChunks = new();
+-	private readonly HashSet<ChunkCoordinate> _chunksToRebuild = new();
+-	private readonly HashSet<ChunkCoordinate> _blockedChunks = new();
+-	private readonly PriorityQueue<ChunkCoordinate, double> _pendingChunks = new();
+-	private readonly List<ChunkCoordinate> _chunksToRemove = new();
+-	private readonly List<ChunkCoordinate> _completedBuilds = new();
+-
+-	private readonly int _cellsPerChunk;
+-	private readonly double _cellSize;
+ 	private readonly int _farResolution;
+ 	private readonly int[] _lodPlantCounts;
++	private readonly Dictionary<CellCoordinate, PlantRecord> _plants = new();
++	private readonly List<CellCoordinate> _removeScratch = new(1_024);
++
++	private double _lodCenterX;
++	private double _lodCenterZ;
++	private bool _hasLodCenter;
++
++	private double _coverageCenterX;
++	private double _coverageCenterZ;
++	private bool _hasCoverageCenter;
++
++	private double _pruneCenterX;
++	private double _pruneCenterZ;
++	private bool _hasPruneCenter;
++
++	private Task<PlantSeed[]?>? _plantBuildTask;
++	private CancellationTokenSource? _plantBuildCancellation;
++	private double _plantBuildCenterX;
++	private double _plantBuildCenterZ;
++	private PlantSeed[]? _pendingPlantSeeds;
++	private int _pendingPlantSeedIndex;
+ 
+ 	private Entity? _farCoverEntity;
+ 	private long _farCoverCenterX;
+@@ -136,35 +135,17 @@
+ 	private long _farCoverBuildCenterX;
+ 	private long _farCoverBuildCenterZ;
+ 
+-	private bool _hasLodCenter;
+-	private double _lodCenterX;
+-	private double _lodCenterZ;
+-	private double _lodDirectionX;
+-	private double _lodDirectionZ;
+-	private int _lodRevision;
+-
+-	private long _loadedPlants;
+-	private long _loadedVertices;
+-	private long _loadedTriangles;
+-	private long _loadedCpuBytes;
+-	private long _loadedGpuBytes;
+ 	private bool _disposed;
+ 
+-	public int PlantCount => checked((int)_loadedPlants);
+-	public int LoadedChunkCount => _loadedChunks.Count;
++	public int PlantCount => _plants.Count;
++
++	/// <summary>Compatibility diagnostic. Vegetation is no longer stored in geometry chunks.</summary>
++	public int LoadedChunkCount => 0;
++
+ 	public bool HasFarCover => _farCoverEntity is not null;
+ 
+-	/// <summary>Number of active MeshRenderer entities owned by the field.</summary>
+-	public int RenderObjectCount
+-	{
+-		get
+-		{
+-			int count = _farCoverEntity is null ? 0 : 1;
+-			foreach (LoadedChunk chunk in _loadedChunks.Values)
+-				count += chunk.Parts.Count;
+-			return count;
+-		}
+-	}
++	/// <summary>One field entity plus an optional distant cover entity.</summary>
++	public int RenderObjectCount => 1 + (_farCoverEntity is null ? 0 : 1);
+ 
+ 	public int VisibleRenderObjectCount => RenderObjectCount;
+ 	public int LodCount => _lods.Length;
+@@ -172,10 +153,29 @@
+ 	public int VerticesPerPlant { get; }
+ 	public long TrianglesPerPlant { get; }
+ 	public IReadOnlyList<int> LodPlantCounts => _lodPlantCounts;
+-	public long EstimatedTotalTriangles => _loadedTriangles;
+-	public long EstimatedCpuGeometryBytes => _loadedCpuBytes;
+-	public long EstimatedGpuGeometryBytes => _loadedGpuBytes;
+-	public int ActiveBuildCount => _buildingChunks.Count;
++	public long EstimatedTotalTriangles
++	{
++		get
++		{
++			long total = _farCoverTriangleCount;
++			for (int i = 0; i < _lods.Length; i++)
++				total = checked(total + (long)_lodPlantCounts[i] * _lods[i].TrianglesPerPlant);
++			return total;
++		}
++	}
++
++	public long EstimatedCpuGeometryBytes =>
++		checked((long)PlantCount * EstimatedInstanceCpuBytes + _farCoverCpuBytes + _sourceCpuBytes);
++
++	public long EstimatedGpuGeometryBytes =>
++		checked((long)PlantCount * EstimatedInstanceGpuBytes + _farCoverGpuBytes + _sourceGpuBytes);
++
++	/// <summary>One active worker for instance placement and an optional far-cover worker.</summary>
++	public int ActiveBuildCount =>
++		(_plantBuildTask is null ? 0 : 1) + (_farCoverBuildTask is null ? 0 : 1);
++
++	private readonly long _sourceCpuBytes;
++	private readonly long _sourceGpuBytes;
+ 
+ 	public WheatField(
+ 		Scene scene,
+@@ -188,7 +188,6 @@
+ 		ArgumentNullException.ThrowIfNull(terrain);
+ 		ArgumentNullException.ThrowIfNull(meshes);
+ 		ArgumentNullException.ThrowIfNull(material);
+-
+ 		if (meshes.Count == 0)
+ 			throw new ArgumentException("At least one wheat mesh is required.", nameof(meshes));
+ 
+@@ -198,41 +197,73 @@
+ 		_entityPrefix = $"WheatField_{Guid.NewGuid():N}";
+ 
+ 		ValidateSettings(_settings);
+-		_lods = CreateLodDefinitions(meshes, material, _settings);
++		_lods = CreateLodDefinitions(meshes, material, _settings, out long sourceCpuBytes, out long sourceGpuBytes);
++		_sourceCpuBytes = sourceCpuBytes;
++		_sourceGpuBytes = sourceGpuBytes;
++
+ 		SourceMeshCount = _lods[0].Meshes.Length;
+ 		VerticesPerPlant = _lods[0].VerticesPerPlant;
+ 		TrianglesPerPlant = _lods[0].TrianglesPerPlant;
+ 		_lodPlantCounts = new int[_lods.Length];
+-
+-		_cellsPerChunk = Math.Max(1, checked((int)Math.Ceiling(_settings.ChunkSize / _settings.Spacing)));
+-		_cellSize = _settings.ChunkSize / _cellsPerChunk;
++		_plants.EnsureCapacity(_settings.MaximumPlantCount);
+ 		_farResolution = _settings.FarCoverResolution > 0
+ 			? _settings.FarCoverResolution
+ 			: terrain.Resolution;
+-
+ 		_farMaterial = _settings.EnableFarCover
+ 			? _settings.FarMaterial ?? new Material("WheatFieldFarMaterial", "Basic", _settings.FarColor)
+ 			: null;
++
++		Entity? fieldEntity = null;
++		try
++		{
++			fieldEntity = _scene.Add(_entityPrefix);
++			Transform transform = fieldEntity.Add<Transform>();
++			transform.Position = new DVector3(_settings.CenterX, 0.0, _settings.CenterZ);
++			transform.Rotation = DVector3.Zero;
++			transform.Scale = DVector3.One;
++
++			_multiMeshRenderer = fieldEntity.Add<MultiMeshRenderer>();
++			_multiMeshRenderer.CastShadows = _settings.CastShadows;
++			for (int lodIndex = 0; lodIndex < _lods.Length; lodIndex++)
++			{
++				LodDefinition lod = _lods[lodIndex];
++				lod.Batches = new MultiMeshBatch[lod.Meshes.Length];
++				for (int meshIndex = 0; meshIndex < lod.Meshes.Length; meshIndex++)
++				{
++					lod.Batches[meshIndex] = _multiMeshRenderer.CreateBatch(
++						lod.Meshes[meshIndex],
++						lod.Material,
++						initialCapacity: 64);
++				}
++			}
++
++			_fieldEntity = fieldEntity;
++		}
++		catch
++		{
++			if (fieldEntity is not null)
++				_scene.Remove(fieldEntity);
++			throw;
++		}
+ 	}
+ 
+-	/// <summary>Call once per frame on the Scene/render thread, before RenderFrame.</summary>
++	/// <summary>Call once per frame on the scene/render thread, before RenderFrame.</summary>
+ 	public void UpdateStreaming(DVector3 targetPosition)
+ 	{
+ 		ThrowIfDisposed();
+-
+-		if (!double.IsFinite(targetPosition.X) ||
+-			!double.IsFinite(targetPosition.Y) ||
+-			!double.IsFinite(targetPosition.Z))
+-		{
++		if (!double.IsFinite(targetPosition.X) || !double.IsFinite(targetPosition.Y) || !double.IsFinite(targetPosition.Z))
+ 			throw new ArgumentOutOfRangeException(nameof(targetPosition), "Target position must contain finite coordinates.");
+-		}
+ 
+-		UpdateLodCenter(targetPosition);
++		UpdateLodCenter(targetPosition.X, targetPosition.Z);
++		PruneDistantPlants(targetPosition.X, targetPosition.Z);
++		ProcessPlantBuild();
++		CommitPendingPlantSeeds(targetPosition.X, targetPosition.Z);
++
++		if (_plantBuildTask is null && _pendingPlantSeeds is null)
++			TryStartCoverageBuild(targetPosition.X, targetPosition.Z);
+ 
+ 		if (_settings.EnableFarCover)
+ 			UpdateFarCover(targetPosition);
+-
+-		UpdateDetailedStreaming(targetPosition);
+ 	}
+ 
+ 	private void ThrowIfDisposed()
+@@ -247,235 +278,751 @@
+ 			return;
+ 
+ 		_disposed = true;
++		CancelWorker(_plantBuildTask, _plantBuildCancellation);
++		CancelWorker(_farCoverBuildTask, _farCoverBuildCancellation);
+ 
+-		if (_farCoverBuildTask is not null && _farCoverBuildCancellation is not null)
+-		{
+-			Task<FarCoverBuildResult?> farTask = _farCoverBuildTask;
+-			CancellationTokenSource farCancellation = _farCoverBuildCancellation;
+-			farCancellation.Cancel();
+-
+-			_ = farTask.ContinueWith(
+-				task =>
+-				{
+-					_ = task.Exception;
+-					farCancellation.Dispose();
+-				},
+-				CancellationToken.None,
+-				TaskContinuationOptions.ExecuteSynchronously,
+-				TaskScheduler.Default);
+-		}
+-
++		_plantBuildTask = null;
++		_plantBuildCancellation = null;
+ 		_farCoverBuildTask = null;
+ 		_farCoverBuildCancellation = null;
+-
+-		foreach (PendingBuild pending in _buildingChunks.Values)
+-		{
+-			pending.Cancellation.Cancel();
+-			_ = pending.Task.ContinueWith(
+-				task =>
+-				{
+-					_ = task.Exception;
+-					pending.Cancellation.Dispose();
+-				},
+-				CancellationToken.None,
+-				TaskContinuationOptions.ExecuteSynchronously,
+-				TaskScheduler.Default);
+-		}
+-
+-		_buildingChunks.Clear();
+-
+-		foreach (LoadedChunk chunk in _loadedChunks.Values)
+-			RemoveLoadedChunkEntities(chunk);
+-
+-		_loadedChunks.Clear();
+-		_desiredChunks.Clear();
+-		_chunksToRebuild.Clear();
+-		_blockedChunks.Clear();
+-		_pendingChunks.Clear();
++		_pendingPlantSeeds = null;
++		_pendingPlantSeedIndex = 0;
+ 
+ 		if (_farCoverEntity is not null)
+ 			_scene.Remove(_farCoverEntity);
+-
+ 		_farCoverEntity = null;
++
++		_scene.Remove(_fieldEntity);
++		_plants.Clear();
+ 		Array.Clear(_lodPlantCounts, 0, _lodPlantCounts.Length);
+-		_loadedPlants = 0;
+-		_loadedVertices = 0;
+-		_loadedTriangles = 0;
+-		_loadedCpuBytes = 0;
+-		_loadedGpuBytes = 0;
++		_removeScratch.Clear();
+ 		_farCoverVertexCount = 0;
+ 		_farCoverTriangleCount = 0;
+ 		_farCoverCpuBytes = 0;
+ 		_farCoverGpuBytes = 0;
+ 	}
+ 
++	private static void CancelWorker<T>(Task<T>? task, CancellationTokenSource? cancellation)
++	{
++		if (task is null || cancellation is null)
++			return;
++
++		cancellation.Cancel();
++		_ = task.ContinueWith(
++			completed =>
++			{
++				_ = completed.Exception;
++				cancellation.Dispose();
++			},
++			CancellationToken.None,
++			TaskContinuationOptions.ExecuteSynchronously,
++			TaskScheduler.Default);
++	}
++
+ 	// -------------------------------------------------------------------------
+-	// Radial LOD center
++	// Streaming: logical placement grid, radial differences, and async candidates
+ 	// -------------------------------------------------------------------------
+ 
+-	private void UpdateLodCenter(DVector3 targetPosition)
++	private void TryStartCoverageBuild(double targetX, double targetZ)
++	{
++		if (!_hasCoverageCenter)
++		{
++			StartPlantBuild(targetX, targetZ, 0.0, 0.0, hasOldCoverage: false);
++			return;
++		}
++
++		double dx = targetX - _coverageCenterX;
++		double dz = targetZ - _coverageCenterZ;
++		if (dx * dx + dz * dz < _settings.StreamingUpdateDistance * _settings.StreamingUpdateDistance)
++			return;
++
++		StartPlantBuild(targetX, targetZ, _coverageCenterX, _coverageCenterZ, hasOldCoverage: true);
++	}
++
++	private void StartPlantBuild(
++		double centerX,
++		double centerZ,
++		double oldCenterX,
++		double oldCenterZ,
++		bool hasOldCoverage)
++	{
++		CancellationTokenSource cancellation = new();
++		_plantBuildCancellation = cancellation;
++		_plantBuildCenterX = centerX;
++		_plantBuildCenterZ = centerZ;
++
++		try
++		{
++			// The token is observed by the worker. It is deliberately not passed to Task.Run,
++			// so cancellation completes through the same result path as a normal build.
++			_plantBuildTask = Task.Run(() => BuildPlantSeeds(
++				centerX,
++				centerZ,
++				oldCenterX,
++				oldCenterZ,
++				hasOldCoverage,
++				cancellation.Token));
++		}
++		catch
++		{
++			_plantBuildTask = null;
++			_plantBuildCancellation = null;
++			cancellation.Dispose();
++			throw;
++		}
++	}
++
++	private void ProcessPlantBuild()
++	{
++		Task<PlantSeed[]?>? task = _plantBuildTask;
++		if (task is null || !task.IsCompleted)
++			return;
++
++		CancellationTokenSource cancellation = _plantBuildCancellation!;
++		_plantBuildTask = null;
++		_plantBuildCancellation = null;
++
++		PlantSeed[]? result = null;
++		try
++		{
++			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
++				result = task.GetAwaiter().GetResult();
++		}
++		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
++		{
++			result = null;
++		}
++		catch (Exception exception)
++		{
++			throw new InvalidOperationException(
++				$"Wheat instance streaming build around ({_plantBuildCenterX:F1}, {_plantBuildCenterZ:F1}) failed.",
++				exception);
++		}
++		finally
++		{
++			cancellation.Dispose();
++		}
++
++		if (result is null)
++			return;
++
++		_pendingPlantSeeds = result;
++		_pendingPlantSeedIndex = 0;
++	}
++
++	private void CommitPendingPlantSeeds(double targetX, double targetZ)
++	{
++		PlantSeed[]? seeds = _pendingPlantSeeds;
++		if (seeds is null)
++			return;
++
++		int processed = 0;
++		while (_pendingPlantSeedIndex < seeds.Length && processed < _settings.MaximumPlantAddsPerFrame)
++		{
++			PlantSeed seed = seeds[_pendingPlantSeedIndex];
++			if (_plants.ContainsKey(seed.Cell))
++			{
++				_pendingPlantSeedIndex++;
++				processed++;
++				continue;
++			}
++
++			double dx = seed.WorldX - targetX;
++			double dz = seed.WorldZ - targetZ;
++			if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance)
++			{
++				_pendingPlantSeedIndex++;
++				processed++;
++				continue;
++			}
++
++			if (!TryGetLod(seed.Cell, seed.WorldX, seed.WorldZ, _lodCenterX, _lodCenterZ, out int lodIndex))
++			{
++				_pendingPlantSeedIndex++;
++				processed++;
++				continue;
++			}
++
++			if (_plants.Count >= _settings.MaximumPlantCount)
++				break;
++
++			AddPlant(seed, lodIndex);
++			_pendingPlantSeedIndex++;
++			processed++;
++		}
++
++		if (_pendingPlantSeedIndex < seeds.Length)
++			return;
++
++		_coverageCenterX = _plantBuildCenterX;
++		_coverageCenterZ = _plantBuildCenterZ;
++		_hasCoverageCenter = true;
++		_pendingPlantSeeds = null;
++		_pendingPlantSeedIndex = 0;
++	}
++
++	private PlantSeed[]? BuildPlantSeeds(
++		double centerX,
++		double centerZ,
++		double oldCenterX,
++		double oldCenterZ,
++		bool hasOldCoverage,
++		CancellationToken cancellationToken)
++	{
++		List<PlantSeed> seeds = new(Math.Min(_settings.MaximumPlantCount, 32_768));
++		int visited = 0;
++		VisitNewCoverageCells(
++			centerX,
++			centerZ,
++			oldCenterX,
++			oldCenterZ,
++			hasOldCoverage,
++			cell =>
++			{
++				if ((visited++ & 511) == 0 && cancellationToken.IsCancellationRequested)
++					return;
++
++				GetCellWorldPosition(cell, out double worldX, out double worldZ);
++				if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out _))
++					return;
++
++				double scale = Lerp(
++					_settings.MinimumScale,
++					_settings.MaximumScale,
++					Hash01(cell.X, cell.Z, ScaleSalt));
++				double yaw = Lerp(
++					_settings.MinimumYaw,
++					_settings.MaximumYaw,
++					Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
++				double groundY = _terrain.GetHeight(worldX, worldZ);
++				seeds.Add(new PlantSeed(
++					cell,
++					worldX,
++					worldZ,
++					groundY,
++					(float)scale,
++					(float)yaw));
++			},
++			cancellationToken);
++
++		if (cancellationToken.IsCancellationRequested)
++			return null;
++
++		seeds.Sort(new PlantSeedDistanceComparer(centerX, centerZ));
++		return seeds.ToArray();
++	}
++
++	private void VisitNewCoverageCells(
++		double centerX,
++		double centerZ,
++		double oldCenterX,
++		double oldCenterZ,
++		bool hasOldCoverage,
++		Action<CellCoordinate> visitor,
++		CancellationToken cancellationToken)
++	{
++		double radius = _settings.LoadDistance;
++		double radiusSquared = radius * radius;
++		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
++
++		long minX = MinimumCellIndex(centerX - radius, jitterBound, _settings.CenterX) - 1;
++		long maxX = MaximumCellIndex(centerX + radius, jitterBound, _settings.CenterX) + 1;
++
++		for (long cellX = minX; cellX <= maxX; cellX++)
++		{
++			if (((cellX - minX) & 63) == 0 && cancellationToken.IsCancellationRequested)
++				return;
++
++			double worldX = GetCellWorldX(cellX);
++			double dxNew = worldX - centerX;
++			double dxNewSquared = dxNew * dxNew;
++			if (dxNewSquared > radiusSquared)
++				continue;
++
++			double newHalf = Math.Sqrt(Math.Max(0.0, radiusSquared - dxNewSquared));
++			long minZ = MinimumCellIndex(centerZ - newHalf, jitterBound, _settings.CenterZ) - 1;
++			long maxZ = MaximumCellIndex(centerZ + newHalf, jitterBound, _settings.CenterZ) + 1;
++			long certainOldMin = 1;
++			long certainOldMax = 0;
++
++			if (hasOldCoverage)
++			{
++				double dxOld = worldX - oldCenterX;
++				double dxOldSquared = dxOld * dxOld;
++				if (dxOldSquared < radiusSquared)
++				{
++					double oldHalf = Math.Sqrt(radiusSquared - dxOldSquared);
++					certainOldMin = MinimumCellIndex(oldCenterZ - oldHalf + jitterBound, 0.0, _settings.CenterZ);
++					certainOldMax = MaximumCellIndex(oldCenterZ + oldHalf - jitterBound, 0.0, _settings.CenterZ);
++				}
++			}
++
++			VisitNewCoverageZRange(cellX, worldX, minZ, Math.Min(maxZ, certainOldMin - 1),
++				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
++			VisitNewCoverageZRange(cellX, worldX, Math.Max(minZ, certainOldMax + 1), maxZ,
++				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
++		}
++	}
++
++	private void VisitNewCoverageZRange(
++		long cellX,
++		double worldX,
++		long minZ,
++		long maxZ,
++		double centerX,
++		double centerZ,
++		double oldCenterX,
++		double oldCenterZ,
++		bool hasOldCoverage,
++		double radiusSquared,
++		Action<CellCoordinate> visitor,
++		CancellationToken cancellationToken)
++	{
++		if (minZ > maxZ)
++			return;
++
++		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
++		{
++			if ((cellZ & 127) == 0 && cancellationToken.IsCancellationRequested)
++				return;
++
++			GetCellWorldZ(cellZ, out double worldZ);
++			double dxNew = worldX - centerX;
++			double dzNew = worldZ - centerZ;
++			if (dxNew * dxNew + dzNew * dzNew > radiusSquared)
++				continue;
++
++			if (hasOldCoverage)
++			{
++				double dxOld = worldX - oldCenterX;
++				double dzOld = worldZ - oldCenterZ;
++				if (dxOld * dxOld + dzOld * dzOld <= radiusSquared)
++					continue;
++			}
++
++			visitor(new CellCoordinate(cellX, cellZ));
++		}
++	}
++
++	private void UpdateLodCenter(double targetX, double targetZ)
+ 	{
+ 		if (!_hasLodCenter)
+ 		{
+-			_lodCenterX = targetPosition.X;
+-			_lodCenterZ = targetPosition.Z;
++			_lodCenterX = targetX;
++			_lodCenterZ = targetZ;
+ 			_hasLodCenter = true;
+-			_lodRevision++;
+ 			return;
+ 		}
+ 
+-		double dx = targetPosition.X - _lodCenterX;
+-		double dz = targetPosition.Z - _lodCenterZ;
++		double dx = targetX - _lodCenterX;
++		double dz = targetZ - _lodCenterZ;
+ 		double movementSquared = dx * dx + dz * dz;
+-		double updateDistance = _settings.LodUpdateDistance;
+-
+-		if (movementSquared < updateDistance * updateDistance)
++		double threshold = _settings.LodUpdateDistance;
++		if (movementSquared < threshold * threshold)
+ 			return;
+ 
+ 		double oldX = _lodCenterX;
+ 		double oldZ = _lodCenterZ;
+ 		double movement = Math.Sqrt(movementSquared);
+-		_lodCenterX = targetPosition.X;
+-		_lodCenterZ = targetPosition.Z;
+-		_lodDirectionX = dx / movement;
+-		_lodDirectionZ = dz / movement;
+-		_lodRevision++;
+-		_blockedChunks.Clear();
+-
+-		// Chunks are only spatial build containers. LOD is evaluated per plant
+-		// against circular distance from the current target. Rebuild only chunks
+-		// where at least one plant actually changes its radial LOD or density.
+-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
++		_lodCenterX = targetX;
++		_lodCenterZ = targetZ;
++
++		if (_lods.Length <= 1 || _plants.Count == 0)
++			return;
++
++		double fullRefreshDistance = Math.Max(
++			_settings.LoadDistance * 0.25,
++			_settings.StreamingUpdateDistance * 4.0);
++		if (movement >= fullRefreshDistance)
++		{
++			_removeScratch.Clear();
++			foreach (CellCoordinate cell in _plants.Keys)
++				_removeScratch.Add(cell);
++
++			for (int i = 0; i < _removeScratch.Count; i++)
++				ReevaluatePlant(_removeScratch[i], targetX, targetZ);
++
++			_plantBuildCancellation?.Cancel();
++			_pendingPlantSeeds = null;
++			_pendingPlantSeedIndex = 0;
++			_hasCoverageCenter = false;
++			return;
++		}
++
++		double placementMargin = _settings.Spacing * (0.5 + _settings.Jitter * 0.5);
++		for (int lodIndex = 1; lodIndex < _lods.Length; lodIndex++)
+ 		{
+-			if (ChunkMayCrossLodBoundary(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ, movement) &&
+-				ChunkHasLodChanges(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ))
++			double boundary = _lods[lodIndex].StartDistance;
++			double inner = Math.Max(0.0, boundary - movement - placementMargin);
++			double outer = boundary + movement + placementMargin;
++			VisitAnnulus(targetX, targetZ, inner, outer, cell => ReevaluatePlant(cell, targetX, targetZ));
++		}
++	}
++
++	private void VisitAnnulus(
++		double centerX,
++		double centerZ,
++		double innerRadius,
++		double outerRadius,
++		Action<CellCoordinate> visitor)
++	{
++		if (outerRadius <= 0.0 || innerRadius > outerRadius)
++			return;
++
++		double outerSquared = outerRadius * outerRadius;
++		double innerSquared = innerRadius * innerRadius;
++		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
++		long minX = MinimumCellIndex(centerX - outerRadius, jitterBound, _settings.CenterX) - 1;
++		long maxX = MaximumCellIndex(centerX + outerRadius, jitterBound, _settings.CenterX) + 1;
++
++		for (long cellX = minX; cellX <= maxX; cellX++)
++		{
++			double worldX = GetCellWorldX(cellX);
++			double dx = worldX - centerX;
++			double dxSquared = dx * dx;
++			if (dxSquared > outerSquared)
++				continue;
++
++			double outerHalf = Math.Sqrt(Math.Max(0.0, outerSquared - dxSquared));
++			long minZ = MinimumCellIndex(centerZ - outerHalf, jitterBound, _settings.CenterZ) - 1;
++			long maxZ = MaximumCellIndex(centerZ + outerHalf, jitterBound, _settings.CenterZ) + 1;
++			long certainInnerMin = 1;
++			long certainInnerMax = 0;
++
++			if (innerRadius > 0.0 && dxSquared < innerSquared)
+ 			{
+-				_chunksToRebuild.Add(coordinate);
++				double innerHalf = Math.Sqrt(innerSquared - dxSquared);
++				certainInnerMin = MinimumCellIndex(centerZ - innerHalf + jitterBound, 0.0, _settings.CenterZ);
++				certainInnerMax = MaximumCellIndex(centerZ + innerHalf - jitterBound, 0.0, _settings.CenterZ);
+ 			}
++
++			VisitAnnulusZRange(cellX, worldX, minZ, Math.Min(maxZ, certainInnerMin - 1),
++				centerX, centerZ, innerSquared, outerSquared, visitor);
++			VisitAnnulusZRange(cellX, worldX, Math.Max(minZ, certainInnerMax + 1), maxZ,
++				centerX, centerZ, innerSquared, outerSquared, visitor);
+ 		}
++	}
++
++	private void VisitAnnulusZRange(
++		long cellX,
++		double worldX,
++		long minZ,
++		long maxZ,
++		double centerX,
++		double centerZ,
++		double innerSquared,
++		double outerSquared,
++		Action<CellCoordinate> visitor)
++	{
++		if (minZ > maxZ)
++			return;
+ 
+-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
++		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
+ 		{
+-			bool changed = ChunkMayCrossLodBoundary(
+-				coordinate,
+-				oldX,
+-				oldZ,
+-				_lodCenterX,
+-				_lodCenterZ,
+-				movement) &&
+-				ChunkHasLodChanges(coordinate, oldX, oldZ, _lodCenterX, _lodCenterZ);
+-
+-			if (changed)
+-				pending.Cancellation.Cancel();
+-			else
+-				// The pending geometry remains valid because no plant in this chunk
+-				// changed its radial LOD assignment between the two centers.
+-				pending.Revision = _lodRevision;
++			GetCellWorldZ(cellZ, out double worldZ);
++			double dx = worldX - centerX;
++			double dz = worldZ - centerZ;
++			double distanceSquared = dx * dx + dz * dz;
++			if (distanceSquared < innerSquared || distanceSquared > outerSquared)
++				continue;
++
++			visitor(new CellCoordinate(cellX, cellZ));
+ 		}
+ 	}
+ 
+-	private bool ChunkHasLodChanges(
+-		ChunkCoordinate coordinate,
+-		double oldCenterX,
+-		double oldCenterZ,
+-		double newCenterX,
+-		double newCenterZ)
++	private void ReevaluatePlant(CellCoordinate cell, double centerX, double centerZ)
+ 	{
+-		if (_lods.Length <= 1)
+-			return false;
++		GetCellWorldPosition(cell, out double worldX, out double worldZ);
++		bool hasCurrent = _plants.TryGetValue(cell, out PlantRecord current);
++		if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out int desiredLod))
++		{
++			if (hasCurrent)
++				RemovePlant(cell);
++			return;
++		}
+ 
+-		for (int z = 0; z < _cellsPerChunk; z++)
++		if (hasCurrent)
+ 		{
+-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
++			if (current.LodIndex == desiredLod)
++				return;
+ 
+-			for (int x = 0; x < _cellsPerChunk; x++)
+-			{
+-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
++			MovePlant(cell, current, desiredLod);
++			return;
++		}
+ 
+-				bool existedBefore = TryGetPlantPlacement(
+-					coordinate, x, z, globalX, globalZ,
+-					oldCenterX, oldCenterZ,
+-					out PlantPlacement oldPlacement);
+-
+-				bool existsNow = TryGetPlantPlacement(
+-					coordinate, x, z, globalX, globalZ,
+-					newCenterX, newCenterZ,
+-					out PlantPlacement newPlacement);
++		double dx = worldX - centerX;
++		double dz = worldZ - centerZ;
++		if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance ||
++			_plants.Count >= _settings.MaximumPlantCount)
++		{
++			return;
++		}
+ 
+-				if (existedBefore != existsNow ||
+-					(existedBefore && oldPlacement.LodIndex != newPlacement.LodIndex))
+-				{
+-					return true;
+-				}
+-			}
++		double scale = Lerp(
++			_settings.MinimumScale,
++			_settings.MaximumScale,
++			Hash01(cell.X, cell.Z, ScaleSalt));
++		double yaw = Lerp(
++			_settings.MinimumYaw,
++			_settings.MaximumYaw,
++			Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
++		double groundY = _terrain.GetHeight(worldX, worldZ);
++		AddPlant(new PlantSeed(cell, worldX, worldZ, groundY, (float)scale, (float)yaw), desiredLod);
++	}
++
++	private void MovePlant(CellCoordinate cell, PlantRecord current, int destinationLod)
++	{
++		LodDefinition oldLod = _lods[current.LodIndex];
++		MultiMeshInstance oldInstance = oldLod.Batches[0].Instances[current.InstanceIndex];
++		float scale = oldInstance.Scale.Y;
++		double groundY = oldInstance.Position.Y + oldLod.MinimumModelY * scale;
++		GetCellWorldPosition(cell, out double worldX, out double worldZ);
++		PlantSeed seed = new(cell, worldX, worldZ, groundY, scale, 0f);
++		RemovePlant(cell);
++		AddPlant(seed, destinationLod, oldInstance.Rotation, oldInstance.Scale);
++	}
++
++	private void PruneDistantPlants(double targetX, double targetZ)
++	{
++		if (_plants.Count == 0)
++		{
++			_pruneCenterX = targetX;
++			_pruneCenterZ = targetZ;
++			_hasPruneCenter = true;
++			return;
+ 		}
+ 
+-		return false;
++		if (_hasPruneCenter)
++		{
++			double dx = targetX - _pruneCenterX;
++			double dz = targetZ - _pruneCenterZ;
++			double pruneDistance = Math.Max(
++				_settings.StreamingUpdateDistance,
++				_settings.UnloadDistance - _settings.LoadDistance);
++			if (dx * dx + dz * dz < pruneDistance * pruneDistance)
++				return;
++		}
++
++		_pruneCenterX = targetX;
++		_pruneCenterZ = targetZ;
++		_hasPruneCenter = true;
++		double unloadSquared = _settings.UnloadDistance * _settings.UnloadDistance;
++		_removeScratch.Clear();
++
++		foreach (CellCoordinate cell in _plants.Keys)
++		{
++			GetCellWorldPosition(cell, out double worldX, out double worldZ);
++			double dx = worldX - targetX;
++			double dz = worldZ - targetZ;
++			if (dx * dx + dz * dz > unloadSquared)
++				_removeScratch.Add(cell);
++		}
++
++		for (int i = 0; i < _removeScratch.Count; i++)
++			RemovePlant(_removeScratch[i]);
+ 	}
+ 
+-	private bool ChunkMayCrossLodBoundary(
+-		ChunkCoordinate coordinate,
+-		double oldCenterX,
+-		double oldCenterZ,
+-		double newCenterX,
+-		double newCenterZ,
+-		double movement)
++	private void AddPlant(PlantSeed seed, int lodIndex)
+ 	{
+-		if (_lods.Length <= 1)
+-			return false;
++		AddPlant(seed, lodIndex, Quaternion.CreateFromAxisAngle(Vector3.UnitY, seed.YawRadians), new Vector3(seed.Scale));
++	}
+ 
+-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
++	private void AddPlant(
++		PlantSeed seed,
++		int lodIndex,
++		Quaternion rotation,
++		Vector3 scale)
++	{
++		if (_plants.ContainsKey(seed.Cell))
++			return;
+ 
+-		for (int i = 1; i < _lods.Length; i++)
++		LodDefinition lod = _lods[lodIndex];
++		MultiMeshInstance instance = new(
++			new Vector3(
++				(float)(seed.WorldX - _settings.CenterX),
++				(float)(seed.GroundY - lod.MinimumModelY * scale.Y),
++				(float)(seed.WorldZ - _settings.CenterZ)),
++			rotation,
++			scale);
++
++		// Reserve all backing arrays before mutating any batch. This keeps their indices
++		// synchronized even when an allocation fails during capacity growth.
++		for (int i = 0; i < lod.Batches.Length; i++)
++			lod.Batches[i].EnsureCapacity(checked(lod.Batches[i].Count + 1));
++
++		int instanceIndex = -1;
++		for (int i = 0; i < lod.Batches.Length; i++)
+ 		{
+-			double radius = _lods[i].StartDistance;
+-			if (CircleMayIntersectBounds(radius, oldCenterX, oldCenterZ, minX, maxX, minZ, maxZ, movement) ||
+-				CircleMayIntersectBounds(radius, newCenterX, newCenterZ, minX, maxX, minZ, maxZ, movement))
++			int index = lod.Batches[i].Add(instance);
++			if (instanceIndex < 0)
++				instanceIndex = index;
++			else if (index != instanceIndex)
++				throw new InvalidOperationException("MultiMesh LOD batches lost their shared instance ordering.");
++		}
++
++		_plants.Add(seed.Cell, new PlantRecord(lodIndex, instanceIndex));
++		_lodPlantCounts[lodIndex]++;
++	}
++
++	private void RemovePlant(CellCoordinate cell)
++	{
++		if (!_plants.Remove(cell, out PlantRecord record))
++			return;
++
++		LodDefinition lod = _lods[record.LodIndex];
++		bool moved = false;
++		MultiMeshInstance movedInstance = default;
++		for (int i = 0; i < lod.Batches.Length; i++)
++		{
++			lod.Batches[i].RemoveAtSwapBack(record.InstanceIndex, out bool batchMoved, out MultiMeshInstance batchMovedInstance);
++			if (i == 0)
++			{
++				moved = batchMoved;
++				movedInstance = batchMovedInstance;
++			}
++			else if (moved != batchMoved)
+ 			{
+-				return true;
++				throw new InvalidOperationException("MultiMesh LOD batches lost their shared instance ordering.");
+ 			}
+ 		}
+ 
+-		return false;
++		_lodPlantCounts[record.LodIndex]--;
++		if (!moved)
++			return;
++
++		CellCoordinate movedCell = GetCellCoordinate(movedInstance.Position.X, movedInstance.Position.Z);
++		if (!_plants.TryGetValue(movedCell, out PlantRecord movedRecord) || movedRecord.LodIndex != record.LodIndex)
++			throw new InvalidOperationException("MultiMesh swap-back could not resolve the displaced wheat instance.");
++
++		_plants[movedCell] = movedRecord with { InstanceIndex = record.InstanceIndex };
+ 	}
+ 
+-	private static bool CircleMayIntersectBounds(
+-		double radius,
++	private bool TryGetLod(
++		CellCoordinate cell,
++		double worldX,
++		double worldZ,
+ 		double centerX,
+ 		double centerZ,
+-		double minX,
+-		double maxX,
+-		double minZ,
+-		double maxZ,
+-		double margin)
+-	{
+-		double nearestX = centerX < minX ? minX - centerX : centerX > maxX ? centerX - maxX : 0.0;
+-		double nearestZ = centerZ < minZ ? minZ - centerZ : centerZ > maxZ ? centerZ - maxZ : 0.0;
+-		double minDistance = Math.Sqrt(nearestX * nearestX + nearestZ * nearestZ);
+-
+-		double farthestX = Math.Max(Math.Abs(centerX - minX), Math.Abs(centerX - maxX));
+-		double farthestZ = Math.Max(Math.Abs(centerZ - minZ), Math.Abs(centerZ - maxZ));
+-		double maxDistance = Math.Sqrt(farthestX * farthestX + farthestZ * farthestZ);
++		out int lodIndex)
++	{
++		if (Hash01(cell.X, cell.Z, EmptyCellSalt) < _settings.EmptyCellProbability)
++		{
++			lodIndex = -1;
++			return false;
++		}
++
++		double dx = worldX - centerX;
++		double dz = worldZ - centerZ;
++		lodIndex = FindPlantLod(dx * dx + dz * dz);
++		return Hash01(cell.X, cell.Z, LodDensitySalt) < _lods[lodIndex].Density;
++	}
++
++	private int FindPlantLod(double distanceSquared)
++	{
++		int result = 0;
++		for (int i = 1; i < _lods.Length; i++)
++		{
++			double boundary = _lods[i].StartDistance;
++			if (distanceSquared < boundary * boundary)
++				break;
++			result = i;
++		}
++		return result;
++	}
++
++	private void GetCellWorldPosition(CellCoordinate cell, out double worldX, out double worldZ)
++	{
++		double jitterX = (Hash01(cell.X, 0, PositionXSalt) - 0.5) * _settings.Jitter;
++		double jitterZ = (Hash01(0, cell.Z, PositionZSalt) - 0.5) * _settings.Jitter;
++		worldX = _settings.CenterX + (cell.X + 0.5 + jitterX) * _settings.Spacing;
++		worldZ = _settings.CenterZ + (cell.Z + 0.5 + jitterZ) * _settings.Spacing;
++	}
++
++	private double GetCellWorldX(long cellX)
++	{
++		double jitter = (Hash01(cellX, 0, PositionXSalt) - 0.5) * _settings.Jitter;
++		return _settings.CenterX + (cellX + 0.5 + jitter) * _settings.Spacing;
++	}
++
++	private void GetCellWorldZ(long cellZ, out double worldZ)
++	{
++		double jitter = (Hash01(0, cellZ, PositionZSalt) - 0.5) * _settings.Jitter;
++		worldZ = _settings.CenterZ + (cellZ + 0.5 + jitter) * _settings.Spacing;
++	}
+ 
+-		return radius >= minDistance - margin && radius <= maxDistance + margin;
++	private long MinimumCellIndex(double worldMinimum, double jitterBound, double origin)
++	{
++		return checked((long)Math.Ceiling(
++			(worldMinimum - jitterBound - origin) / _settings.Spacing - 0.5));
++	}
++
++	private long MaximumCellIndex(double worldMaximum, double jitterBound, double origin)
++	{
++		return checked((long)Math.Floor(
++			(worldMaximum + jitterBound - origin) / _settings.Spacing - 0.5));
++	}
++
++	private CellCoordinate GetCellCoordinate(float localX, float localZ)
++	{
++		return new CellCoordinate(
++			checked((long)Math.Floor(localX / _settings.Spacing)),
++			checked((long)Math.Floor(localZ / _settings.Spacing)));
++	}
++
++
++	private double Hash01(long x, long z, ulong salt)
++	{
++		ulong value = HashBits(x, z, salt);
++		return (value >> 11) * (1.0 / 9007199254740992.0);
++	}
++
++	private ulong HashBits(long x, long z, ulong salt)
++	{
++		unchecked
++		{
++			ulong value = (ulong)x * 0x9E3779B185EBCA87UL;
++			value ^= (ulong)z * 0xC2B2AE3D27D4EB4FUL;
++			value ^= _settings.Seed;
++			value ^= salt;
++			value ^= value >> 30;
++			value *= 0xBF58476D1CE4E5B9UL;
++			value ^= value >> 27;
++			value *= 0x94D049BB133111EBUL;
++			value ^= value >> 31;
++			return value;
++		}
+ 	}
+ 
++	private static double Lerp(double minimum, double maximum, double amount) =>
++		minimum + (maximum - minimum) * amount;
++
++	private static long ToChunkCoordinate(double worldCoordinate, double chunkSize) =>
++		checked((long)Math.Floor(worldCoordinate / chunkSize));
++
++	private static long EstimateCpuBytes(int vertexCount, bool hasUvs, int indexCount) => checked(
++		(long)vertexCount * sizeof(double) * 6L +
++		(hasUvs ? (long)vertexCount * sizeof(double) * 2L : 0L) +
++		(long)indexCount * sizeof(uint));
++
++	private static long EstimateGpuBytes(int vertexCount, bool hasUvs, int indexCount) => checked(
++		(long)vertexCount * sizeof(float) * 6L +
++		(hasUvs ? (long)vertexCount * sizeof(float) * 2L : 0L) +
++		(long)indexCount * sizeof(uint));
++
+ 	// -------------------------------------------------------------------------
+-	// Far cover
++	// Distant cover: one terrain-following mesh, never per-plant geometry
+ 	// -------------------------------------------------------------------------
+ 
+ 	private void UpdateFarCover(DVector3 targetPosition)
+ 	{
+ 		long centerX = ToChunkCoordinate(targetPosition.X, _terrain.ChunkSize);
+ 		long centerZ = ToChunkCoordinate(targetPosition.Z, _terrain.ChunkSize);
+-
+ 		ProcessFarCoverBuild(targetPosition, centerX, centerZ);
+ 
+ 		if (_farCoverBuildTask is not null)
+ 		{
+ 			if (_farCoverBuildCenterX != centerX || _farCoverBuildCenterZ != centerZ)
+ 				_farCoverBuildCancellation?.Cancel();
+-
+ 			return;
+ 		}
+ 
+@@ -494,8 +1041,6 @@
+ 
+ 		try
+ 		{
+-			// Do not pass the token to Task.Run. The worker observes cancellation
+-			// cooperatively and returns null instead of producing a canceled Task.
+ 			_farCoverBuildTask = Task.Run(
+ 				() => BuildFarCoverData(centerX, centerZ, cancellation.Token));
+ 		}
+@@ -508,10 +1053,7 @@
+ 		}
+ 	}
+ 
+-	private void ProcessFarCoverBuild(
+-		DVector3 targetPosition,
+-		long targetCenterX,
+-		long targetCenterZ)
++	private void ProcessFarCoverBuild(DVector3 targetPosition, long targetCenterX, long targetCenterZ)
+ 	{
+ 		Task<FarCoverBuildResult?>? task = _farCoverBuildTask;
+ 		if (task is null || !task.IsCompleted)
+@@ -520,13 +1062,12 @@
+ 		CancellationTokenSource cancellation = _farCoverBuildCancellation!;
+ 		_farCoverBuildTask = null;
+ 		_farCoverBuildCancellation = null;
+-
+ 		FarCoverBuildResult? result = null;
+ 		bool canceled = cancellation.IsCancellationRequested || task.IsCanceled;
+ 
+ 		try
+ 		{
+-			if (!task.IsCanceled)
++			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
+ 				result = task.GetAwaiter().GetResult();
+ 		}
+ 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+@@ -544,14 +1085,11 @@
+ 			cancellation.Dispose();
+ 		}
+ 
+-		if (canceled || result is null)
+-			return;
+-
+-		// The player may have moved while the mesh was being generated.
+-		if (result.CenterX != targetCenterX || result.CenterZ != targetCenterZ)
+-			return;
+-
+-		CommitFarCoverBuild(result, targetPosition);
++		if (!canceled && result is not null &&
++			result.CenterX == targetCenterX && result.CenterZ == targetCenterZ)
++		{
++			CommitFarCoverBuild(result);
++		}
+ 	}
+ 
+ 	private FarCoverBuildResult? BuildFarCoverData(
+@@ -566,7 +1104,6 @@
+ 		int cellsPerEdge = checked(segmentsPerSide * _farResolution);
+ 		int vertexSide = checked(cellsPerEdge + 1);
+ 		long vertexCountLong = checked((long)vertexSide * vertexSide);
+-
+ 		if (vertexCountLong > HardMaximumFarCoverVertexCount)
+ 		{
+ 			throw new InvalidOperationException(
+@@ -578,37 +1115,16 @@
+ 		double originX = (centerX - _terrain.RenderDistance) * _terrain.ChunkSize;
+ 		double originZ = (centerZ - _terrain.RenderDistance) * _terrain.ChunkSize;
+ 		double vertexStep = _terrain.ChunkSize / _farResolution;
+-
+ 		int indexCount = CountFarCoverIndices(
+-			cellsPerEdge,
+-			originX,
+-			originZ,
+-			vertexStep,
+-			centerX,
+-			centerZ,
+-			cancellationToken,
+-			out bool canceled);
+-
++			cellsPerEdge, originX, originZ, vertexStep, centerX, centerZ, cancellationToken, out bool canceled);
+ 		if (canceled || cancellationToken.IsCancellationRequested)
+ 			return null;
+-
+-		long triangleCount = indexCount / 3L;
+ 		if (indexCount == 0)
+ 			throw new InvalidOperationException("Far-cover settings produced an empty mesh.");
+ 
+-		if (vertexCount > _settings.MaximumTotalVertexCount || triangleCount > _settings.MaximumTotalTriangleCount)
+-			throw new InvalidOperationException("The configured total geometry budget is too small for the far wheat cover.");
+-
++		long triangleCount = indexCount / 3L;
+ 		FarCoverGeometry? geometry = BuildFarCoverMesh(
+-			originX,
+-			originZ,
+-			cellsPerEdge,
+-			vertexCount,
+-			indexCount,
+-			centerX,
+-			centerZ,
+-			cancellationToken);
+-
++			originX, originZ, cellsPerEdge, vertexCount, indexCount, centerX, centerZ, cancellationToken);
+ 		if (geometry is null || cancellationToken.IsCancellationRequested)
+ 			return null;
+ 
+@@ -624,10 +1140,8 @@
+ 			EstimateGpuBytes(vertexCount, true, indexCount));
+ 	}
+ 
+-	private void CommitFarCoverBuild(FarCoverBuildResult result, DVector3 targetPosition)
++	private void CommitFarCoverBuild(FarCoverBuildResult result)
+ 	{
+-		EnsureFarCoverBudget(result.VertexCount, result.TriangleCount, targetPosition);
+-
+ 		Mesh mesh = new(
+ 			$"WheatField_FarCover_{result.CenterX}_{result.CenterZ}",
+ 			new MeshData(
+@@ -635,23 +1149,9 @@
+ 				result.Geometry.Indices,
+ 				result.Geometry.Normals,
+ 				result.Geometry.UVs));
++		Entity entity = CreateFarCoverEntity(mesh, result.OriginX, result.OriginZ, result.CenterX, result.CenterZ);
+ 
+-		Entity entity = CreateFarCoverEntity(
+-			mesh,
+-			result.OriginX,
+-			result.OriginZ,
+-			result.CenterX,
+-			result.CenterZ);
+-
+-		if (_farCoverEntity is not null)
+-		{
+-			_scene.Remove(_farCoverEntity);
+-			_loadedVertices -= _farCoverVertexCount;
+-			_loadedTriangles -= _farCoverTriangleCount;
+-			_loadedCpuBytes -= _farCoverCpuBytes;
+-			_loadedGpuBytes -= _farCoverGpuBytes;
+-		}
+-
++		Entity? previous = _farCoverEntity;
+ 		_farCoverEntity = entity;
+ 		_farCoverCenterX = result.CenterX;
+ 		_farCoverCenterZ = result.CenterZ;
+@@ -660,26 +1160,8 @@
+ 		_farCoverTriangleCount = result.TriangleCount;
+ 		_farCoverCpuBytes = result.CpuBytes;
+ 		_farCoverGpuBytes = result.GpuBytes;
+-
+-		_loadedVertices += _farCoverVertexCount;
+-		_loadedTriangles += _farCoverTriangleCount;
+-		_loadedCpuBytes += _farCoverCpuBytes;
+-		_loadedGpuBytes += _farCoverGpuBytes;
+-	}
+-
+-	private void EnsureFarCoverBudget(int requiredVertices, long requiredTriangles, DVector3 targetPosition)
+-	{
+-		while (_loadedVertices - _farCoverVertexCount + requiredVertices > _settings.MaximumTotalVertexCount ||
+-			_loadedTriangles - _farCoverTriangleCount + requiredTriangles > _settings.MaximumTotalTriangleCount)
+-		{
+-			if (!TryFindFarthestDetailedChunk(null, targetPosition, out ChunkCoordinate coordinate, out _))
+-			{
+-				throw new InvalidOperationException(
+-					"The wheat field cannot fit the far cover inside MaximumTotalVertexCount / MaximumTotalTriangleCount.");
+-			}
+-
+-			RemoveLoadedChunk(coordinate);
+-		}
++		if (previous is not null)
++			_scene.Remove(previous);
+ 	}
+ 
+ 	private int CountFarCoverIndices(
+@@ -694,7 +1176,6 @@
+ 	{
+ 		canceled = false;
+ 		int visibleCellCount = 0;
+-
+ 		for (int z = 0; z < cellsPerEdge; z++)
+ 		{
+ 			if (cancellationToken.IsCancellationRequested)
+@@ -702,14 +1183,12 @@
+ 				canceled = true;
+ 				return 0;
+ 			}
+-
+ 			for (int x = 0; x < cellsPerEdge; x++)
+ 			{
+ 				if (IsFarCoverCellVisible(x, z, originX, originZ, vertexStep, centerX, centerZ))
+ 					visibleCellCount++;
+ 			}
+ 		}
+-
+ 		return checked(visibleCellCount * 6);
+ 	}
+ 
+@@ -744,7 +1223,6 @@
+ 	{
+ 		int vertexSide = cellsPerEdge + 1;
+ 		double vertexStep = _terrain.ChunkSize / _farResolution;
+-
+ 		if (cancellationToken.IsCancellationRequested)
+ 			return null;
+ 
+@@ -752,38 +1230,29 @@
+ 		DVector3[] normals = new DVector3[vertexCount];
+ 		DVector2[] uvs = new DVector2[vertexCount];
+ 		uint[] indices = new uint[indexCount];
+-
+ 		int paddedSide = checked(cellsPerEdge + 3);
+ 		double[] paddedHeights = new double[checked(paddedSide * paddedSide)];
+ 
+-		// Sample terrain heights.
+ 		for (int z = -1; z <= cellsPerEdge + 1; z++)
+ 		{
+ 			if (cancellationToken.IsCancellationRequested)
+ 				return null;
+-
+ 			double worldZ = originZ + z * vertexStep;
+ 			int row = (z + 1) * paddedSide;
+-
+ 			for (int x = -1; x <= cellsPerEdge + 1; x++)
+ 			{
+ 				if ((x & 127) == 0 && cancellationToken.IsCancellationRequested)
+ 					return null;
+-
+-				double worldX = originX + x * vertexStep;
+-				paddedHeights[row + x + 1] = _terrain.GetHeight(worldX, worldZ);
++				paddedHeights[row + x + 1] = _terrain.GetHeight(originX + x * vertexStep, worldZ);
+ 			}
+ 		}
+ 
+-		// Generate vertices and normals.
+ 		for (int z = 0; z <= cellsPerEdge; z++)
+ 		{
+ 			if (cancellationToken.IsCancellationRequested)
+ 				return null;
+-
+ 			int paddedRow = (z + 1) * paddedSide;
+ 			int vertexRow = z * vertexSide;
+-
+ 			for (int x = 0; x <= cellsPerEdge; x++)
+ 			{
+ 				int vertexIndex = vertexRow + x;
+@@ -792,47 +1261,35 @@
+ 				double localZ = z * vertexStep;
+ 				double worldX = originX + localX;
+ 				double worldZ = originZ + localZ;
+-
+ 				positions[vertexIndex] = new DVector3(
+ 					localX,
+ 					paddedHeights[paddedIndex] + _settings.FarPlaneYOffset,
+ 					localZ);
+ 
+-				double heightLeft = paddedHeights[paddedIndex - 1];
+-				double heightRight = paddedHeights[paddedIndex + 1];
+-				double heightBack = paddedHeights[paddedIndex - paddedSide];
+-				double heightForward = paddedHeights[paddedIndex + paddedSide];
+-
+ 				DVector3 normal = new(
+-					heightLeft - heightRight,
++					paddedHeights[paddedIndex - 1] - paddedHeights[paddedIndex + 1],
+ 					2.0 * vertexStep,
+-					heightBack - heightForward);
+-
++					paddedHeights[paddedIndex - paddedSide] - paddedHeights[paddedIndex + paddedSide]);
+ 				normals[vertexIndex] = normal.Normalized();
+ 				uvs[vertexIndex] = new DVector2(worldX / 32.0, worldZ / 32.0);
+ 			}
+ 		}
+ 
+-		// Generate indices.
+ 		int index = 0;
+ 		for (int z = 0; z < cellsPerEdge; z++)
+ 		{
+ 			if (cancellationToken.IsCancellationRequested)
+ 				return null;
+-
+ 			int row = z * vertexSide;
+ 			int nextRow = (z + 1) * vertexSide;
+-
+ 			for (int x = 0; x < cellsPerEdge; x++)
+ 			{
+ 				if (!IsFarCoverCellVisible(x, z, originX, originZ, vertexStep, centerX, centerZ))
+ 					continue;
+-
+ 				uint a = (uint)(row + x);
+ 				uint b = (uint)(row + x + 1);
+ 				uint c = (uint)(nextRow + x);
+ 				uint d = (uint)(nextRow + x + 1);
+-
+ 				indices[index++] = a;
+ 				indices[index++] = b;
+ 				indices[index++] = d;
+@@ -844,10 +1301,8 @@
+ 
+ 		if (cancellationToken.IsCancellationRequested)
+ 			return null;
+-
+ 		if (index != indices.Length)
+ 			throw new InvalidOperationException("Far-cover index count changed during mesh generation.");
+-
+ 		return new FarCoverGeometry(positions, indices, normals, uvs);
+ 	}
+ 
+@@ -858,9 +1313,8 @@
+ 		{
+ 			Transform transform = entity.Add<Transform>();
+ 			transform.Position = new DVector3(originX, 0.0, originZ);
+-			transform.Rotation = new DVector3(0.0, 0.0, 0.0);
+-			transform.Scale = new DVector3(1.0, 1.0, 1.0);
+-
++			transform.Rotation = DVector3.Zero;
++			transform.Scale = DVector3.One;
+ 			MeshRenderer renderer = entity.Add<MeshRenderer>();
+ 			renderer.Mesh = mesh;
+ 			renderer.Material = _farMaterial!;
+@@ -875,842 +1329,164 @@
+ 	}
+ 
+ 	// -------------------------------------------------------------------------
+-	// Streaming and async build scheduling
+-	// -------------------------------------------------------------------------
+-
+-	private void UpdateDetailedStreaming(DVector3 targetPosition)
+-	{
+-		_desiredChunks.Clear();
+-
+-		long centerChunkX = ToChunkCoordinate(targetPosition.X - _settings.CenterX, _settings.ChunkSize);
+-		long centerChunkZ = ToChunkCoordinate(targetPosition.Z - _settings.CenterZ, _settings.ChunkSize);
+-		int range = checked((int)Math.Ceiling(_settings.LoadDistance / _settings.ChunkSize) + 1);
+-
+-		for (int offsetZ = -range; offsetZ <= range; offsetZ++)
+-		{
+-			long chunkZ = checked(centerChunkZ + offsetZ);
+-			for (int offsetX = -range; offsetX <= range; offsetX++)
+-			{
+-				long chunkX = checked(centerChunkX + offsetX);
+-				ChunkCoordinate coordinate = new(chunkX, chunkZ);
+-				double distance = GetChunkDistance(coordinate, targetPosition);
+-				if (distance <= _settings.LoadDistance)
+-					_desiredChunks.Add(coordinate);
+-			}
+-		}
+-
+-		_chunksToRemove.Clear();
+-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
+-		{
+-			if (_desiredChunks.Contains(coordinate))
+-				continue;
+-
+-			double distance = GetChunkDistance(coordinate, targetPosition);
+-			if (distance > _settings.UnloadDistance)
+-				_chunksToRemove.Add(coordinate);
+-			else
+-				_desiredChunks.Add(coordinate);
+-		}
+-
+-		for (int i = 0; i < _chunksToRemove.Count; i++)
+-			RemoveLoadedChunk(_chunksToRemove[i]);
+-
+-		// Cancel jobs that are no longer relevant. They remain in the dictionary until
+-		// their worker exits, preventing duplicate jobs for the same chunk.
+-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
+-		{
+-			// Once a build becomes outdated, let it finish.
+-			// Its result will be committed and the chunk will be queued again.
+-			if (pending.RequiresRefresh)
+-				continue;
+-
+-			double pendingDx = _lodCenterX - pending.LodCenterX;
+-			double pendingDz = _lodCenterZ - pending.LodCenterZ;
+-
+-			double pendingMovement = Math.Sqrt(
+-				pendingDx * pendingDx +
+-				pendingDz * pendingDz);
+-
+-			bool changed =
+-				pendingMovement > 0.0 &&
+-				ChunkMayCrossLodBoundary(
+-					coordinate,
+-					pending.LodCenterX,
+-					pending.LodCenterZ,
+-					_lodCenterX,
+-					_lodCenterZ,
+-					pendingMovement) &&
+-				ChunkHasLodChanges(
+-					coordinate,
+-					pending.LodCenterX,
+-					pending.LodCenterZ,
+-					_lodCenterX,
+-					_lodCenterZ);
+-
+-			if (changed)
+-			{
+-				pending.RequiresRefresh = true;
+-				_chunksToRebuild.Add(coordinate);
+-			}
+-			else
+-			{
+-				// The generated geometry still has the correct LOD assignments.
+-				// Advance the reference center without restarting the build.
+-				pending.Revision = _lodRevision;
+-				pending.LodCenterX = _lodCenterX;
+-				pending.LodCenterZ = _lodCenterZ;
+-			}
+-		}
+-
+-		ProcessCompletedBuilds(targetPosition);
+-
+-		_pendingChunks.Clear();
+-		foreach (ChunkCoordinate coordinate in _desiredChunks)
+-		{
+-			bool missing = !_loadedChunks.ContainsKey(coordinate);
+-			bool needsRebuild = _chunksToRebuild.Contains(coordinate);
+-			if ((!missing && !needsRebuild) || _blockedChunks.Contains(coordinate) || _buildingChunks.ContainsKey(coordinate))
+-				continue;
+-
+-			_pendingChunks.Enqueue(coordinate, GetChunkBuildPriority(coordinate, targetPosition));
+-		}
+-
+-		int started = 0;
+-		while (started < _settings.MaximumChunkBuildsPerFrame &&
+-			_buildingChunks.Count < _settings.MaximumConcurrentChunkBuilds &&
+-			_pendingChunks.TryDequeue(out ChunkCoordinate coordinate, out _))
+-		{
+-			if (!_desiredChunks.Contains(coordinate) || _buildingChunks.ContainsKey(coordinate))
+-				continue;
+-
+-			StartChunkBuild(coordinate);
+-			started++;
+-		}
+-	}
+-
+-	private void StartChunkBuild(ChunkCoordinate coordinate)
+-	{
+-		CancellationTokenSource cancellation = new();
+-		int revision = _lodRevision;
+-		double lodCenterX = _lodCenterX;
+-		double lodCenterZ = _lodCenterZ;
+-
+-		try
+-		{
+-			// Do not pass the token to Task.Run. The worker handles cancellation
+-			// cooperatively and returns null; this avoids Task.Run's canceled-task path.
+-			Task<ChunkBuildResult?> task = Task.Run(
+-				() => BuildDetailedChunkData(coordinate, lodCenterX, lodCenterZ, cancellation.Token));
+-
+-			_buildingChunks.Add(
+-				coordinate,
+-				new PendingBuild(
+-					task,
+-					cancellation,
+-					revision,
+-					lodCenterX,
+-					lodCenterZ));
+-		}
+-		catch
+-		{
+-			cancellation.Dispose();
+-			throw;
+-		}
+-	}
+-
+-	private void ProcessCompletedBuilds(DVector3 targetPosition)
+-	{
+-		_completedBuilds.Clear();
+-		foreach ((ChunkCoordinate coordinate, PendingBuild pending) in _buildingChunks)
+-		{
+-			if (pending.Task.IsCompleted)
+-				_completedBuilds.Add(coordinate);
+-		}
+-
+-		_completedBuilds.Sort((left, right) =>
+-			GetChunkBuildPriority(left, targetPosition).CompareTo(
+-				GetChunkBuildPriority(right, targetPosition)));
+-
+-		int committed = 0;
+-		for (int i = 0; i < _completedBuilds.Count; i++)
+-		{
+-			ChunkCoordinate coordinate = _completedBuilds[i];
+-			if (!_buildingChunks.Remove(coordinate, out PendingBuild? pending))
+-				continue;
+-
+-			ChunkBuildResult? result = null;
+-			bool canceled = pending.Cancellation.IsCancellationRequested || pending.Task.IsCanceled;
+-
+-			try
+-			{
+-				if (!canceled)
+-					result = pending.Task.GetAwaiter().GetResult();
+-			}
+-			catch (OperationCanceledException) when (pending.Cancellation.IsCancellationRequested)
+-			{
+-				canceled = true;
+-			}
+-			catch (Exception exception)
+-			{
+-				throw new InvalidOperationException(
+-					$"Asynchronous wheat chunk build ({coordinate.X}, {coordinate.Z}) failed.",
+-					exception);
+-			}
+-			finally
+-			{
+-				pending.Cancellation.Dispose();
+-			}
+-
+-			if (canceled || result is null)
+-				continue;
+-
+-			if (!_desiredChunks.Contains(coordinate))
+-				continue;
+-
+-			bool requiresRefresh =
+-				pending.RequiresRefresh ||
+-				pending.Revision != _lodRevision;
+-
+-			CommitChunkBuild(result, targetPosition, requiresRefresh);
+-			committed++;
+-			if (committed >= _settings.MaximumChunkCommitsPerFrame)
+-				break;
+-		}
+-	}
+-
+-	private void CommitChunkBuild(
+-		ChunkBuildResult result,
+-		DVector3 targetPosition,
+-		bool requiresRefresh)
+-	{
+-		ChunkCoordinate coordinate = result.Coordinate;
+-		if (result.PlantCount == 0)
+-		{
+-			if (requiresRefresh)
+-			{
+-				// Keep the previous geometry until the current build is ready.
+-				_chunksToRebuild.Add(coordinate);
+-				_blockedChunks.Remove(coordinate);
+-			}
+-			else
+-			{
+-				RemoveLoadedChunk(coordinate);
+-				_chunksToRebuild.Remove(coordinate);
+-				_blockedChunks.Remove(coordinate);
+-			}
+-
+-			return;
+-		}
+-
+-		if (!EnsureDetailedGeometryBudget(coordinate, result.VertexCount, result.TriangleCount, targetPosition))
+-		{
+-			_blockedChunks.Add(coordinate);
+-			return;
+-		}
+-
+-		List<LoadedLodPart> parts = new(result.LodBuilds.Length);
+-		try
+-		{
+-			for (int lodIndex = 0; lodIndex < result.LodBuilds.Length; lodIndex++)
+-			{
+-				ChunkBuild? build = result.LodBuilds[lodIndex];
+-				if (build is null)
+-					continue;
+-
+-				LodDefinition lod = _lods[lodIndex];
+-				Mesh mesh = new(
+-					$"WheatField_{lod.Name}_{coordinate.X}_{coordinate.Z}",
+-					new MeshData(build.Positions, build.Indices, build.Normals, build.UVs));
+-				Entity entity = CreateDetailedChunkEntity(coordinate, lod, mesh);
+-				parts.Add(new LoadedLodPart(entity, lodIndex));
+-			}
+-		}
+-		catch
+-		{
+-			for (int i = 0; i < parts.Count; i++)
+-				_scene.Remove(parts[i].Entity);
+-			throw;
+-		}
+-
+-		if (_loadedChunks.Remove(coordinate, out LoadedChunk? previous))
+-		{
+-			RemoveLoadedChunkCounters(previous);
+-			RemoveLoadedChunkEntities(previous);
+-		}
+-
+-		LoadedChunk loaded = new(
+-			parts,
+-			result.PlantCounts,
+-			result.PlantCount,
+-			result.VertexCount,
+-			result.TriangleCount,
+-			result.CpuBytes,
+-			result.GpuBytes);
+-		_loadedChunks.Add(coordinate, loaded);
+-		AddLoadedChunkCounters(loaded);
+-		if (requiresRefresh)
+-			_chunksToRebuild.Add(coordinate);
+-		else
+-			_chunksToRebuild.Remove(coordinate);
+-
+-		_blockedChunks.Remove(coordinate);
+-	}
+-
+-	// -------------------------------------------------------------------------
+-	// Worker-thread geometry generation (no Scene or Entity access in this section)
++	// Source mesh preparation and validation
+ 	// -------------------------------------------------------------------------
+ 
+-	private ChunkBuildResult? BuildDetailedChunkData(
+-		ChunkCoordinate coordinate,
+-		double lodCenterX,
+-		double lodCenterZ,
+-		CancellationToken cancellationToken)
+-	{
+-		int[] plantCounts = new int[_lods.Length];
+-		int totalPlants = 0;
+-
+-		for (int z = 0; z < _cellsPerChunk; z++)
+-		{
+-			if (cancellationToken.IsCancellationRequested)
+-				return null;
+-
+-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
+-			for (int x = 0; x < _cellsPerChunk; x++)
+-			{
+-				if ((x & 31) == 0 && cancellationToken.IsCancellationRequested)
+-					return null;
+-
+-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
+-				if (!TryGetPlantPlacement(coordinate, x, z, globalX, globalZ, lodCenterX, lodCenterZ, out PlantPlacement placement))
+-					continue;
+-
+-				plantCounts[placement.LodIndex]++;
+-				totalPlants++;
+-			}
+-		}
+-
+-		if (cancellationToken.IsCancellationRequested)
+-			return null;
+-
+-		if (totalPlants > _settings.MaximumPlantsPerChunk)
+-		{
+-			throw new InvalidOperationException(
+-				$"Wheat chunk ({coordinate.X}, {coordinate.Z}) requires {totalPlants:N0} plants. " +
+-				$"MaximumPlantsPerChunk is {_settings.MaximumPlantsPerChunk:N0}.");
+-		}
+-
+-		if (totalPlants == 0)
+-			return new ChunkBuildResult(coordinate, plantCounts, Array.Empty<ChunkBuild?>(), 0, 0, 0, 0, 0);
+-
+-		ChunkBuild?[] lodBuilds = new ChunkBuild?[_lods.Length];
+-		long totalVertices = 0;
+-		long totalIndices = 0;
+-		long cpuBytes = 0;
+-		long gpuBytes = 0;
+-
+-		for (int lodIndex = 0; lodIndex < _lods.Length; lodIndex++)
+-		{
+-			if (cancellationToken.IsCancellationRequested)
+-				return null;
+-
+-			int count = plantCounts[lodIndex];
+-			if (count == 0)
+-				continue;
+-
+-			LodDefinition lod = _lods[lodIndex];
+-			long vertexCount = checked((long)count * lod.VerticesPerPlant);
+-			long indexCount = checked((long)count * lod.IndexCountPerPlant);
+-
+-			if (vertexCount > lod.MaximumVerticesPerChunk || vertexCount > int.MaxValue || indexCount > int.MaxValue)
+-			{
+-				throw new InvalidOperationException(
+-					$"Wheat chunk ({coordinate.X}, {coordinate.Z}) at LOD '{lod.Name}' exceeds its geometry budget. " +
+-					$"Plants: {count:N0}, Vertices: {vertexCount:N0}/{lod.MaximumVerticesPerChunk:N0}, " +
+-					$"Indices: {indexCount:N0}/{int.MaxValue:N0}, " +
+-					$"Vertices per plant: {lod.VerticesPerPlant:N0}, Indices per plant: {lod.IndexCountPerPlant:N0}.");
+-			}
+-
+-			totalVertices = checked(totalVertices + vertexCount);
+-			totalIndices = checked(totalIndices + indexCount);
+-			cpuBytes = checked(cpuBytes + EstimateCpuBytes((int)vertexCount, lod.HasUvs, (int)indexCount));
+-			gpuBytes = checked(gpuBytes + EstimateGpuBytes((int)vertexCount, lod.HasUvs, (int)indexCount));
+-			lodBuilds[lodIndex] = new ChunkBuild(
+-				new DVector3[(int)vertexCount],
+-				new DVector3[(int)vertexCount],
+-				lod.HasUvs ? new DVector2[(int)vertexCount] : null,
+-				new uint[(int)indexCount]);
+-		}
+-
+-		if (totalVertices > HardMaximumVerticesPerChunk)
+-		{
+-			throw new InvalidOperationException(
+-				$"Wheat chunk ({coordinate.X}, {coordinate.Z}) requires {totalVertices:N0} total vertices across its radial LOD meshes. " +
+-				$"The hard per-chunk limit is {HardMaximumVerticesPerChunk:N0}. Increase chunk size or use simpler LOD meshes.");
+-		}
+-
+-		double originX = _settings.CenterX + coordinate.X * _settings.ChunkSize;
+-		double originZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize;
+-
+-		for (int z = 0; z < _cellsPerChunk; z++)
+-		{
+-			if (cancellationToken.IsCancellationRequested)
+-				return null;
+-
+-			long globalZ = checked(coordinate.Z * _cellsPerChunk + z);
+-			for (int x = 0; x < _cellsPerChunk; x++)
+-			{
+-				if ((x & 31) == 0 && cancellationToken.IsCancellationRequested)
+-					return null;
+-
+-				long globalX = checked(coordinate.X * _cellsPerChunk + x);
+-				if (!TryGetPlantPlacement(coordinate, x, z, globalX, globalZ, lodCenterX, lodCenterZ, out PlantPlacement placement))
+-					continue;
+-
+-				LodDefinition lod = _lods[placement.LodIndex];
+-				ChunkBuild build = lodBuilds[placement.LodIndex]!;
+-				double groundY = _terrain.GetHeight(placement.WorldX, placement.WorldZ);
+-				double scale = Lerp(
+-					_settings.MinimumScale,
+-					_settings.MaximumScale,
+-					Hash01(globalX, globalZ, ScaleSalt));
+-				double yaw = Lerp(
+-					_settings.MinimumYaw,
+-					_settings.MaximumYaw,
+-					Hash01(globalX, globalZ, RotationSalt));
+-				double radians = yaw * DegreesToRadians;
+-
+-				bool appended = AppendPlant(
+-					build,
+-					lod,
+-					placement.WorldX - _settings.CenterX,
+-					groundY,
+-					placement.WorldZ - _settings.CenterZ,
+-					scale,
+-					Math.Sin(radians),
+-					Math.Cos(radians),
+-					cancellationToken);
+-
+-				if (!appended)
+-					return null;
+-			}
+-		}
+-
+-		if (cancellationToken.IsCancellationRequested)
+-			return null;
++	private static LodDefinition[] CreateLodDefinitions(
++		IReadOnlyList<Mesh> baseMeshes,
++		Material baseMaterial,
++		WheatFieldSettings settings,
++		out long sourceCpuBytes,
++		out long sourceGpuBytes)
++	{
++		Dictionary<Guid, Mesh> preparedMeshes = new();
++		HashSet<Guid> measuredMeshes = [];
++		List<LodDefinition> definitions = new(settings.Lods.Count + 1);
++		sourceCpuBytes = 0;
++		sourceGpuBytes = 0;
++
++		Mesh[] highOriginals = CopyMeshes(baseMeshes);
++		Mesh[] highMeshes = PrepareMeshes(highOriginals, preparedMeshes, measuredMeshes, ref sourceCpuBytes, ref sourceGpuBytes,
++			out int highVertices, out int highIndices, out int highTriangles, out double highMinimumY);
++		definitions.Add(new LodDefinition(
++			"High", 0.0, 1.0, highMeshes, baseMaterial, highVertices, highIndices, highTriangles, highMinimumY));
+ 
+-		for (int i = 0; i < lodBuilds.Length; i++)
++		for (int i = 0; i < settings.Lods.Count; i++)
+ 		{
+-			ChunkBuild? build = lodBuilds[i];
+-			if (build is null)
+-				continue;
+-			if (build.VertexWriteOffset != build.Positions.Length || build.IndexWriteOffset != build.Indices.Length)
+-				throw new InvalidOperationException($"Wheat chunk ({coordinate.X}, {coordinate.Z}) was not completely generated.");
++			WheatFieldLodSettings lodSettings = settings.Lods[i];
++			Mesh[] originals = lodSettings.Meshes is { Count: > 0 }
++				? CopyMeshes(lodSettings.Meshes)
++				: highOriginals;
++			Mesh[] prepared = PrepareMeshes(originals, preparedMeshes, measuredMeshes, ref sourceCpuBytes, ref sourceGpuBytes,
++				out int vertices, out int indices, out int triangles, out double minimumY);
++			definitions.Add(new LodDefinition(
++				lodSettings.Name,
++				lodSettings.StartDistance,
++				lodSettings.Density,
++				prepared,
++				lodSettings.Material ?? baseMaterial,
++				vertices,
++				indices,
++				triangles,
++				minimumY));
+ 		}
+ 
+-		return new ChunkBuildResult(
+-			coordinate,
+-			plantCounts,
+-			lodBuilds,
+-			totalPlants,
+-			checked((int)totalVertices),
+-			totalIndices / 3L,
+-			cpuBytes,
+-			gpuBytes);
+-	}
+-
+-	private bool TryGetPlantPlacement(
+-		ChunkCoordinate coordinate,
+-		int cellX,
+-		int cellZ,
+-		long globalX,
+-		long globalZ,
+-		double lodCenterX,
+-		double lodCenterZ,
+-		out PlantPlacement placement)
+-	{
+-		placement = default;
+-
+-		if (Hash01(globalX, globalZ, EmptyCellSalt) < _settings.EmptyCellProbability)
+-			return false;
+-
+-		double jitterX = (Hash01(globalX, globalZ, PositionXSalt) - 0.5) * _settings.Jitter;
+-		double jitterZ = (Hash01(globalX, globalZ, PositionZSalt) - 0.5) * _settings.Jitter;
+-		double worldX = _settings.CenterX + coordinate.X * _settings.ChunkSize + (cellX + 0.5 + jitterX) * _cellSize;
+-		double worldZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize + (cellZ + 0.5 + jitterZ) * _cellSize;
+-
+-		double dx = worldX - lodCenterX;
+-		double dz = worldZ - lodCenterZ;
+-		int lodIndex = FindPlantLod(dx * dx + dz * dz);
+-		if (Hash01(globalX, globalZ, LodDensitySalt) >= _lods[lodIndex].Density)
+-			return false;
+-
+-		placement = new PlantPlacement(worldX, worldZ, lodIndex);
+-		return true;
++		return definitions.ToArray();
+ 	}
+ 
+-	private int FindPlantLod(double distanceSquared)
++	private static Mesh[] PrepareMeshes(
++		IReadOnlyList<Mesh> originals,
++		Dictionary<Guid, Mesh> preparedCache,
++		HashSet<Guid> measured,
++		ref long sourceCpuBytes,
++		ref long sourceGpuBytes,
++		out int totalVertices,
++		out int totalIndices,
++		out int totalTriangles,
++		out double minimumY)
+ 	{
+-		int result = 0;
+-		for (int i = 1; i < _lods.Length; i++)
+-		{
+-			double boundary = _lods[i].StartDistance;
+-			if (distanceSquared < boundary * boundary)
+-				break;
+-			result = i;
+-		}
+-		return result;
+-	}
++		long vertices = 0;
++		long indices = 0;
++		minimumY = double.PositiveInfinity;
++		Mesh[] prepared = new Mesh[originals.Count];
+ 
+-	private static bool AppendPlant(
+-		ChunkBuild chunk,
+-		LodDefinition lod,
+-		double localX,
+-		double groundY,
+-		double localZ,
+-		double scale,
+-		double sinYaw,
+-		double cosYaw,
+-		CancellationToken cancellationToken)
+-	{
+-		for (int meshIndex = 0; meshIndex < lod.Meshes.Length; meshIndex++)
++		for (int meshIndex = 0; meshIndex < originals.Count; meshIndex++)
+ 		{
+-			if (cancellationToken.IsCancellationRequested)
+-				return false;
+-
+-			MeshData source = lod.Meshes[meshIndex].Data;
+-			int vertexStart = chunk.VertexWriteOffset;
+-			int indexStart = chunk.IndexWriteOffset;
++			Mesh source = originals[meshIndex];
++			MeshData data = source.Data;
++			ValidateMesh(source);
++			minimumY = Math.Min(minimumY, GetMinimumY(data));
++			vertices = checked(vertices + data.VertexCount);
++			indices = checked(indices + data.IndexCount);
+ 
+-			for (int i = 0; i < source.VertexCount; i++)
++			if (!preparedCache.TryGetValue(source.Id, out Mesh? preparedMesh))
+ 			{
+-				if ((i & 255) == 0 && cancellationToken.IsCancellationRequested)
+-					return false;
+-
+-				DVector3 sourcePosition = source.Positions[i];
+-				DVector3 sourceNormal = source.Normals[i];
+-				double scaledX = sourcePosition.X * scale;
+-				double scaledZ = sourcePosition.Z * scale;
+-
+-				chunk.Positions[vertexStart + i] = new DVector3(
+-					localX + scaledX * cosYaw + scaledZ * sinYaw,
+-					groundY + (sourcePosition.Y - lod.MinimumModelY) * scale,
+-					localZ - scaledX * sinYaw + scaledZ * cosYaw);
+-
+-				double inverseNormalLength = 1.0 / Math.Sqrt(
+-					sourceNormal.X * sourceNormal.X +
+-					sourceNormal.Y * sourceNormal.Y +
+-					sourceNormal.Z * sourceNormal.Z);
+-
+-				// Preserve the height encoding consumed by the existing Wheat vertex shader.
+-				double heightWeight = Math.Clamp(sourcePosition.Y + 0.5, 0.0, 1.0);
+-				double encodedNormalScale = 1.0 + heightWeight;
+-				chunk.Normals[vertexStart + i] = new DVector3(
+-					(sourceNormal.X * cosYaw + sourceNormal.Z * sinYaw) * inverseNormalLength * encodedNormalScale,
+-					sourceNormal.Y * inverseNormalLength * encodedNormalScale,
+-					(-sourceNormal.X * sinYaw + sourceNormal.Z * cosYaw) * inverseNormalLength * encodedNormalScale);
++				preparedMesh = PrepareWheatMesh(source);
++				preparedCache.Add(source.Id, preparedMesh);
+ 			}
++			prepared[meshIndex] = preparedMesh;
+ 
+-			if (chunk.UVs is not null && source.HasUVs)
+-				Array.Copy(source.UVs, 0, chunk.UVs, vertexStart, source.VertexCount);
+-
+-			for (int i = 0; i < source.IndexCount; i++)
++			if (measured.Add(preparedMesh.Id))
+ 			{
+-				if ((i & 255) == 0 && cancellationToken.IsCancellationRequested)
+-					return false;
+-
+-				chunk.Indices[indexStart + i] = checked((uint)vertexStart + source.Indices[i]);
++				MeshData preparedData = preparedMesh.Data;
++				sourceCpuBytes = checked(sourceCpuBytes +
++					(long)preparedData.VertexCount * sizeof(double) *
++					(preparedData.HasUVs ? 8L : 6L) +
++					(long)preparedData.IndexCount * sizeof(uint));
++				sourceGpuBytes = checked(sourceGpuBytes +
++					(long)preparedData.VertexCount * sizeof(float) * 8L +
++					(long)preparedData.IndexCount * sizeof(uint));
+ 			}
+-
+-			chunk.VertexWriteOffset += source.VertexCount;
+-			chunk.IndexWriteOffset += source.IndexCount;
+ 		}
+ 
+-		return true;
+-	}
+-
+-	private Entity CreateDetailedChunkEntity(
+-		ChunkCoordinate coordinate,
+-		LodDefinition lod,
+-		Mesh mesh)
+-	{
+-		// A chunk can be rebuilt while its previous entity is still alive.
+-		// Use a unique generation suffix because CommitChunkBuild creates the
+-		// replacement before removing the old entity (transactional replacement).
+-		Entity entity = _scene.Add(
+-			$"{_entityPrefix}_{lod.Name}_{coordinate.X}_{coordinate.Z}_{Guid.NewGuid():N}");
+-		try
+-		{
+-			Transform transform = entity.Add<Transform>();
+-			// Geometry is field-relative, so all LOD parts share one stable field origin.
+-			transform.Position = new DVector3(_settings.CenterX, 0.0, _settings.CenterZ);
+-			transform.Rotation = new DVector3(0.0, 0.0, 0.0);
+-			transform.Scale = new DVector3(1.0, 1.0, 1.0);
++		if (vertices <= 0 || vertices > int.MaxValue || indices <= 0 || indices > int.MaxValue || !double.IsFinite(minimumY))
++			throw new ArgumentOutOfRangeException(nameof(originals), "The combined wheat source mesh exceeds the supported range.");
+ 
+-			MeshRenderer renderer = entity.Add<MeshRenderer>();
+-			renderer.Mesh = mesh;
+-			renderer.Material = lod.Material;
+-			renderer.Visible = true;
+-			return entity;
+-		}
+-		catch
+-		{
+-			_scene.Remove(entity);
+-			throw;
+-		}
++		totalVertices = (int)vertices;
++		totalIndices = (int)indices;
++		totalTriangles = checked(totalIndices / 3);
++		return prepared;
+ 	}
+ 
+-	// -------------------------------------------------------------------------
+-	// Geometry budgets and loaded chunk accounting
+-	// -------------------------------------------------------------------------
+-
+-	private bool EnsureDetailedGeometryBudget(
+-		ChunkCoordinate replacingCoordinate,
+-		int requiredVertices,
+-		long requiredTriangles,
+-		DVector3 targetPosition)
++	private static Mesh PrepareWheatMesh(Mesh source)
+ 	{
+-		if (requiredVertices > _settings.MaximumTotalVertexCount ||
+-			requiredTriangles > _settings.MaximumTotalTriangleCount)
++		MeshData data = source.Data;
++		DVector3[] encodedNormals = new DVector3[data.VertexCount];
++		for (int i = 0; i < data.VertexCount; i++)
+ 		{
+-			throw new InvalidOperationException(
+-				$"Wheat chunk ({replacingCoordinate.X}, {replacingCoordinate.Z}) alone exceeds the total field geometry budget.");
++			DVector3 normal = data.Normals[i];
++			double inverseLength = 1.0 / Math.Sqrt(
++				normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z);
++			double heightWeight = Math.Clamp(data.Positions[i].Y + 0.5, 0.0, 1.0);
++			double encodedScale = 1.0 + heightWeight;
++			encodedNormals[i] = new DVector3(
++				normal.X * inverseLength * encodedScale,
++				normal.Y * inverseLength * encodedScale,
++				normal.Z * inverseLength * encodedScale);
+ 		}
+ 
+-		bool replacing = _loadedChunks.ContainsKey(replacingCoordinate);
+-		double candidateDistance = GetChunkDistance(replacingCoordinate, targetPosition);
+-
+-		while (true)
+-		{
+-			_loadedChunks.TryGetValue(replacingCoordinate, out LoadedChunk? oldChunk);
+-			long oldVertices = oldChunk?.VertexCount ?? 0L;
+-			long oldTriangles = oldChunk?.TriangleCount ?? 0L;
+-			long projectedVertices = _loadedVertices - oldVertices + requiredVertices;
+-			long projectedTriangles = _loadedTriangles - oldTriangles + requiredTriangles;
+-			int projectedChunkCount = _loadedChunks.Count + (replacing ? 0 : 1);
+-
+-			if (projectedChunkCount <= _settings.MaximumLoadedChunkCount &&
+-				projectedVertices <= _settings.MaximumTotalVertexCount &&
+-				projectedTriangles <= _settings.MaximumTotalTriangleCount)
+-			{
+-				return true;
+-			}
+-
+-			if (!TryFindFarthestDetailedChunk(replacingCoordinate, targetPosition, out ChunkCoordinate farthestCoordinate, out double farthestDistance) ||
+-				farthestDistance <= candidateDistance)
+-			{
+-				return false;
+-			}
+-
+-			RemoveLoadedChunk(farthestCoordinate);
+-		}
++		// Only the normal stream is derived. Position/index/UV arrays remain shared with the source.
++		return new Mesh(
++			$"{source.Name}_WheatInstance",
++			new MeshData(data.Positions, data.Indices, encodedNormals, data.UVs));
+ 	}
+ 
+-	private bool TryFindFarthestDetailedChunk(
+-		ChunkCoordinate? excluded,
+-		DVector3 targetPosition,
+-		out ChunkCoordinate farthestCoordinate,
+-		out double farthestDistance)
++	private static void ValidateMesh(Mesh mesh)
+ 	{
+-		farthestCoordinate = default;
+-		farthestDistance = double.NegativeInfinity;
+-		bool found = false;
++		MeshData data = mesh.Data;
++		if (!data.HasNormals || data.VertexCount <= 0 || data.Positions.Length != data.VertexCount || data.Normals.Length != data.VertexCount)
++			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has invalid positions or normals.", nameof(mesh));
++		if (data.IndexCount <= 0 || data.IndexCount % 3 != 0)
++			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid index count.", nameof(mesh));
++		if (data.HasUVs && data.UVs.Length != data.VertexCount)
++			throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid UV array.", nameof(mesh));
+ 
+-		foreach (ChunkCoordinate coordinate in _loadedChunks.Keys)
++		for (int i = 0; i < data.VertexCount; i++)
+ 		{
+-			if (excluded.HasValue && coordinate == excluded.Value)
+-				continue;
+-
+-			double distance = GetChunkDistance(coordinate, targetPosition);
+-			if (distance <= farthestDistance)
+-				continue;
+-
+-			farthestDistance = distance;
+-			farthestCoordinate = coordinate;
+-			found = true;
++			DVector3 position = data.Positions[i];
++			DVector3 normal = data.Normals[i];
++			if (!double.IsFinite(position.X) || !double.IsFinite(position.Y) || !double.IsFinite(position.Z) ||
++				!double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
++				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains non-finite vertex data.", nameof(mesh));
++			if (normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z <= 1e-20)
++				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a zero-length normal.", nameof(mesh));
++			if (data.HasUVs && (!double.IsFinite(data.UVs[i].X) || !double.IsFinite(data.UVs[i].Y)))
++				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a non-finite UV.", nameof(mesh));
+ 		}
+ 
+-		return found;
+-	}
+-
+-	private double GetChunkDistance(ChunkCoordinate coordinate, DVector3 targetPosition)
+-	{
+-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
+-		return DistanceToBounds(targetPosition.X, targetPosition.Z, minX, maxX, minZ, maxZ);
+-	}
+-
+-	private double GetChunkBuildPriority(ChunkCoordinate coordinate, DVector3 targetPosition)
+-	{
+-		double distance = GetChunkDistance(coordinate, targetPosition);
+-		if (!_chunksToRebuild.Contains(coordinate))
+-			return distance;
+-
+-		GetChunkBounds(coordinate, out double minX, out double maxX, out double minZ, out double maxZ);
+-		double chunkCenterX = (minX + maxX) * 0.5;
+-		double chunkCenterZ = (minZ + maxZ) * 0.5;
+-		double fromLodCenterX = chunkCenterX - _lodCenterX;
+-		double fromLodCenterZ = chunkCenterZ - _lodCenterZ;
+-		double radialLength = Math.Sqrt(fromLodCenterX * fromLodCenterX + fromLodCenterZ * fromLodCenterZ);
+-		double forward = radialLength > 1e-6
+-			? (fromLodCenterX * _lodDirectionX + fromLodCenterZ * _lodDirectionZ) / radialLength
+-			: 0.0;
+-
+-		// All radial-LOD refreshes are scheduled before new distant chunks.
+-		// The leading side of each circle receives priority so upgrades are ready
+-		// before the player reaches the affected plants.
+-		return distance - _settings.LoadDistance - _settings.ChunkSize - forward * _settings.ChunkSize;
+-	}
+-
+-	private void GetChunkBounds(
+-		ChunkCoordinate coordinate,
+-		out double minX,
+-		out double maxX,
+-		out double minZ,
+-		out double maxZ)
+-	{
+-		minX = _settings.CenterX + coordinate.X * _settings.ChunkSize;
+-		maxX = minX + _settings.ChunkSize;
+-		minZ = _settings.CenterZ + coordinate.Z * _settings.ChunkSize;
+-		maxZ = minZ + _settings.ChunkSize;
+-	}
+-
+-	private void RemoveLoadedChunk(ChunkCoordinate coordinate)
+-	{
+-		if (!_loadedChunks.Remove(coordinate, out LoadedChunk? loaded))
+-			return;
+-
+-		RemoveLoadedChunkEntities(loaded);
+-		RemoveLoadedChunkCounters(loaded);
+-		_chunksToRebuild.Remove(coordinate);
+-		_blockedChunks.Remove(coordinate);
+-	}
+-
+-	private void RemoveLoadedChunkEntities(LoadedChunk loaded)
+-	{
+-		for (int i = 0; i < loaded.Parts.Count; i++)
+-			_scene.Remove(loaded.Parts[i].Entity);
+-	}
+-
+-	private void AddLoadedChunkCounters(LoadedChunk loaded)
+-	{
+-		_loadedPlants += loaded.PlantCount;
+-		for (int i = 0; i < loaded.PlantCounts.Length; i++)
+-			_lodPlantCounts[i] = checked(_lodPlantCounts[i] + loaded.PlantCounts[i]);
+-		_loadedVertices += loaded.VertexCount;
+-		_loadedTriangles += loaded.TriangleCount;
+-		_loadedCpuBytes += loaded.CpuBytes;
+-		_loadedGpuBytes += loaded.GpuBytes;
+-	}
+-
+-	private void RemoveLoadedChunkCounters(LoadedChunk loaded)
+-	{
+-		_loadedPlants -= loaded.PlantCount;
+-		for (int i = 0; i < loaded.PlantCounts.Length; i++)
+-			_lodPlantCounts[i] -= loaded.PlantCounts[i];
+-		_loadedVertices -= loaded.VertexCount;
+-		_loadedTriangles -= loaded.TriangleCount;
+-		_loadedCpuBytes -= loaded.CpuBytes;
+-		_loadedGpuBytes -= loaded.GpuBytes;
+-	}
+-
+-	// -------------------------------------------------------------------------
+-	// Deterministic placement and basic helpers
+-	// -------------------------------------------------------------------------
+-
+-	private double Hash01(long x, long z, ulong salt)
+-	{
+-		unchecked
++		for (int i = 0; i < data.IndexCount; i++)
+ 		{
+-			ulong value = (ulong)x * 0x9E3779B185EBCA87UL;
+-			value ^= (ulong)z * 0xC2B2AE3D27D4EB4FUL;
+-			value ^= _settings.Seed;
+-			value ^= salt;
+-			value ^= value >> 30;
+-			value *= 0xBF58476D1CE4E5B9UL;
+-			value ^= value >> 27;
+-			value *= 0x94D049BB133111EBUL;
+-			value ^= value >> 31;
+-			return (value >> 11) * (1.0 / 9007199254740992.0);
++			if (data.Indices[i] >= data.VertexCount)
++				throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains an invalid index.", nameof(mesh));
+ 		}
+ 	}
+ 
+-	private static long ToChunkCoordinate(double worldCoordinate, double chunkSize)
+-	{
+-		return checked((long)Math.Floor(worldCoordinate / chunkSize));
+-	}
+-
+-	private static double DistanceToBounds(
+-		double x,
+-		double z,
+-		double minX,
+-		double maxX,
+-		double minZ,
+-		double maxZ)
++	private static double GetMinimumY(MeshData data)
+ 	{
+-		double dx = x < minX ? minX - x : x > maxX ? x - maxX : 0.0;
+-		double dz = z < minZ ? minZ - z : z > maxZ ? z - maxZ : 0.0;
+-		return Math.Sqrt(dx * dx + dz * dz);
+-	}
+-
+-	private static double Lerp(double minimum, double maximum, double amount)
+-	{
+-		return minimum + (maximum - minimum) * amount;
+-	}
+-
+-	private static long EstimateCpuBytes(int vertexCount, bool hasUvs, int indexCount)
+-	{
+-		return checked(
+-			(long)vertexCount * sizeof(double) * 6L +
+-			(hasUvs ? (long)vertexCount * sizeof(double) * 2L : 0L) +
+-			(long)indexCount * sizeof(uint));
+-	}
+-
+-	private static long EstimateGpuBytes(int vertexCount, bool hasUvs, int indexCount)
+-	{
+-		return checked(
+-			(long)vertexCount * sizeof(float) * 6L +
+-			(hasUvs ? (long)vertexCount * sizeof(float) * 2L : 0L) +
+-			(long)indexCount * sizeof(uint));
+-	}
+-
+-	// -------------------------------------------------------------------------
+-	// LOD source validation and settings validation
+-	// -------------------------------------------------------------------------
+-
+-	private static LodDefinition[] CreateLodDefinitions(
+-		IReadOnlyList<Mesh> baseMeshes,
+-		Material baseMaterial,
+-		WheatFieldSettings settings)
+-	{
+-		Mesh[] highMeshes = CopyMeshes(baseMeshes);
+-		ValidateAndMeasureMeshes(highMeshes, out int highVertices, out int highIndices, out bool highHasUvs, out double highMinimumY);
+-
+-		LodDefinition[] result = new LodDefinition[settings.Lods.Count + 1];
+-		result[0] = new LodDefinition(
+-			"High", 0.0, 1.0, highMeshes, baseMaterial,
+-			settings.MaximumVerticesPerChunk, highVertices, highIndices, highHasUvs, highMinimumY);
+-
+-		for (int i = 0; i < settings.Lods.Count; i++)
+-		{
+-			WheatFieldLodSettings lodSettings = settings.Lods[i];
+-			Mesh[] lodMeshes = lodSettings.Meshes is { Count: > 0 }
+-				? CopyMeshes(lodSettings.Meshes)
+-				: highMeshes;
+-			ValidateAndMeasureMeshes(lodMeshes, out int vertices, out int indices, out bool hasUvs, out double minimumY);
+-
+-			result[i + 1] = new LodDefinition(
+-				lodSettings.Name,
+-				lodSettings.StartDistance,
+-				lodSettings.Density,
+-				lodMeshes,
+-				lodSettings.Material ?? baseMaterial,
+-				lodSettings.MaximumVerticesPerChunk ?? settings.MaximumVerticesPerChunk,
+-				vertices,
+-				indices,
+-				hasUvs,
+-				minimumY);
+-		}
+-
+-		return result;
++		double minimum = double.PositiveInfinity;
++		for (int i = 0; i < data.VertexCount; i++)
++			minimum = Math.Min(minimum, data.Positions[i].Y);
++		return minimum;
+ 	}
+ 
+ 	private static Mesh[] CopyMeshes(IReadOnlyList<Mesh> meshes)
+@@ -1723,81 +1499,19 @@
+ 		return result;
+ 	}
+ 
+-	private static void ValidateAndMeasureMeshes(
+-		IReadOnlyList<Mesh> meshes,
+-		out int totalVertexCount,
+-		out int totalIndexCount,
+-		out bool hasUvs,
+-		out double minimumY)
+-	{
+-		long vertices = 0;
+-		long indices = 0;
+-		hasUvs = false;
+-		minimumY = double.PositiveInfinity;
+-
+-		for (int meshIndex = 0; meshIndex < meshes.Count; meshIndex++)
+-		{
+-			Mesh mesh = meshes[meshIndex] ?? throw new ArgumentException($"Mesh at index {meshIndex} is null.", nameof(meshes));
+-			MeshData data = mesh.Data;
+-			if (!data.HasNormals || data.VertexCount <= 0 || data.Positions.Length != data.VertexCount || data.Normals.Length != data.VertexCount)
+-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has invalid positions or normals.", nameof(meshes));
+-			if (data.IndexCount <= 0 || data.IndexCount % 3 != 0)
+-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid index count.", nameof(meshes));
+-			if (data.HasUVs && data.UVs.Length != data.VertexCount)
+-				throw new ArgumentException($"Wheat mesh '{mesh.Name}' has an invalid UV array.", nameof(meshes));
+-
+-			for (int i = 0; i < data.VertexCount; i++)
+-			{
+-				DVector3 position = data.Positions[i];
+-				DVector3 normal = data.Normals[i];
+-				if (!double.IsFinite(position.X) || !double.IsFinite(position.Y) || !double.IsFinite(position.Z) ||
+-					!double.IsFinite(normal.X) || !double.IsFinite(normal.Y) || !double.IsFinite(normal.Z))
+-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains non-finite vertex data.", nameof(meshes));
+-
+-				double normalLengthSquared = normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z;
+-				if (normalLengthSquared <= 1e-20)
+-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a zero-length normal.", nameof(meshes));
+-
+-				if (data.HasUVs)
+-				{
+-					DVector2 uv = data.UVs[i];
+-					if (!double.IsFinite(uv.X) || !double.IsFinite(uv.Y))
+-						throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains a non-finite UV.", nameof(meshes));
+-				}
+-				minimumY = Math.Min(minimumY, position.Y);
+-			}
+-
+-			for (int i = 0; i < data.IndexCount; i++)
+-			{
+-				if (data.Indices[i] >= data.VertexCount)
+-					throw new ArgumentException($"Wheat mesh '{mesh.Name}' contains an invalid index.", nameof(meshes));
+-			}
+-
+-			vertices = checked(vertices + data.VertexCount);
+-			indices = checked(indices + data.IndexCount);
+-			hasUvs |= data.HasUVs;
+-		}
+-
+-		if (vertices <= 0 || vertices > int.MaxValue || indices <= 0 || indices > int.MaxValue || !double.IsFinite(minimumY))
+-			throw new ArgumentOutOfRangeException(nameof(meshes), "The combined wheat source mesh exceeds the supported range.");
+-
+-		totalVertexCount = (int)vertices;
+-		totalIndexCount = (int)indices;
+-	}
++	// -------------------------------------------------------------------------
++	// Settings validation and internal data
++	// -------------------------------------------------------------------------
+ 
+ 	private static void ValidateSettings(WheatFieldSettings settings)
+ 	{
+ 		ValidateFinite(settings.CenterX, nameof(settings.CenterX));
+ 		ValidateFinite(settings.CenterZ, nameof(settings.CenterZ));
+-		ValidatePositiveFinite(settings.ChunkSize, nameof(settings.ChunkSize));
+ 		ValidatePositiveFinite(settings.Spacing, nameof(settings.Spacing));
+-		if (settings.ChunkSize < settings.Spacing)
+-			throw new ArgumentOutOfRangeException(nameof(settings.ChunkSize));
+ 		ValidatePositiveFinite(settings.LoadDistance, nameof(settings.LoadDistance));
+ 		ValidatePositiveFinite(settings.UnloadDistance, nameof(settings.UnloadDistance));
+ 		if (settings.UnloadDistance < settings.LoadDistance)
+ 			throw new ArgumentOutOfRangeException(nameof(settings.UnloadDistance), "UnloadDistance must be greater than or equal to LoadDistance.");
+-
+ 		if (!double.IsFinite(settings.Jitter) || settings.Jitter < 0.0 || settings.Jitter > 0.95)
+ 			throw new ArgumentOutOfRangeException(nameof(settings.Jitter));
+ 		if (!double.IsFinite(settings.EmptyCellProbability) || settings.EmptyCellProbability < 0.0 || settings.EmptyCellProbability >= 1.0)
+@@ -1812,26 +1526,12 @@
+ 		if (settings.MaximumYaw < settings.MinimumYaw)
+ 			throw new ArgumentOutOfRangeException(nameof(settings.MaximumYaw));
+ 
+-		if (settings.MaximumChunkBuildsPerFrame < 1 || settings.MaximumChunkBuildsPerFrame > 8)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumChunkBuildsPerFrame));
+-		if (settings.MaximumConcurrentChunkBuilds < 1 || settings.MaximumConcurrentChunkBuilds > 8)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumConcurrentChunkBuilds));
+-		if (settings.MaximumChunkCommitsPerFrame < 1 || settings.MaximumChunkCommitsPerFrame > 8)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumChunkCommitsPerFrame));
+-		if (settings.MaximumLoadedChunkCount < 1)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumLoadedChunkCount));
+-		if (settings.MaximumPlantsPerChunk < 1 || settings.MaximumPlantsPerChunk > HardMaximumPlantCountPerChunk)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantsPerChunk));
+-		ValidateVertexLimit(settings.MaximumVerticesPerChunk, nameof(settings.MaximumVerticesPerChunk));
+-
+-		if (settings.MaximumTotalVertexCount < 1 || settings.MaximumTotalVertexCount > HardMaximumTotalVertexCount)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumTotalVertexCount));
+-		if (settings.MaximumTotalTriangleCount < 1 || settings.MaximumTotalTriangleCount > HardMaximumTotalTriangleCount)
+-			throw new ArgumentOutOfRangeException(nameof(settings.MaximumTotalTriangleCount));
+-
++		ValidatePositiveFinite(settings.StreamingUpdateDistance, nameof(settings.StreamingUpdateDistance));
+ 		ValidatePositiveFinite(settings.LodUpdateDistance, nameof(settings.LodUpdateDistance));
+-		if (!double.IsFinite(settings.TransitionHysteresis) || settings.TransitionHysteresis < 0.0)
+-			throw new ArgumentOutOfRangeException(nameof(settings.TransitionHysteresis));
++		if (settings.MaximumPlantAddsPerFrame < 1 || settings.MaximumPlantAddsPerFrame > 100_000)
++			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantAddsPerFrame));
++		if (settings.MaximumPlantCount < 1 || settings.MaximumPlantCount > HardMaximumPlantCount)
++			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantCount));
+ 
+ 		if (settings.Lods is null)
+ 			throw new ArgumentNullException(nameof(settings.Lods));
+@@ -1849,12 +1549,9 @@
+ 				throw new ArgumentOutOfRangeException(nameof(lod.StartDistance), "LOD distances must be finite and strictly increasing.");
+ 			if (!double.IsFinite(lod.Density) || lod.Density <= 0.0 || lod.Density > previousDensity)
+ 				throw new ArgumentOutOfRangeException(nameof(lod.Density), "LOD density must be greater than zero and cannot increase at farther LODs.");
+-			if (lod.MaximumVerticesPerChunk.HasValue)
+-				ValidateVertexLimit(lod.MaximumVerticesPerChunk.Value, nameof(lod.MaximumVerticesPerChunk));
+ 			previousDistance = lod.StartDistance;
+ 			previousDensity = lod.Density;
+ 		}
+-
+ 		if (settings.LoadDistance < previousDistance)
+ 			throw new ArgumentOutOfRangeException(nameof(settings.LoadDistance), "LoadDistance must reach at least the last detailed LOD boundary.");
+ 
+@@ -1872,12 +1569,6 @@
+ 		}
+ 	}
+ 
+-	private static void ValidateVertexLimit(int value, string parameterName)
+-	{
+-		if (value < 1 || value > HardMaximumVerticesPerChunk)
+-			throw new ArgumentOutOfRangeException(parameterName, $"The vertex limit must be between 1 and {HardMaximumVerticesPerChunk:N0}.");
+-	}
+-
+ 	private static void ValidateFinite(double value, string parameterName)
+ 	{
+ 		if (!double.IsFinite(value))
+@@ -1890,10 +1581,6 @@
+ 			throw new ArgumentOutOfRangeException(parameterName);
+ 	}
+ 
+-	// -------------------------------------------------------------------------
+-	// Internal data types
+-	// -------------------------------------------------------------------------
+-
+ 	private sealed class LodDefinition
+ 	{
+ 		public string Name { get; }
+@@ -1901,12 +1588,11 @@
+ 		public double Density { get; }
+ 		public Mesh[] Meshes { get; }
+ 		public Material Material { get; }
+-		public int MaximumVerticesPerChunk { get; }
+ 		public int VerticesPerPlant { get; }
+-		public int IndexCountPerPlant { get; }
+-		public long TrianglesPerPlant => IndexCountPerPlant / 3L;
+-		public bool HasUvs { get; }
++		public int IndicesPerPlant { get; }
++		public int TrianglesPerPlant { get; }
+ 		public double MinimumModelY { get; }
++		public MultiMeshBatch[] Batches { get; set; } = [];
+ 
+ 		public LodDefinition(
+ 			string name,
+@@ -1914,10 +1600,9 @@
+ 			double density,
+ 			Mesh[] meshes,
+ 			Material material,
+-			int maximumVerticesPerChunk,
+ 			int verticesPerPlant,
+-			int indexCountPerPlant,
+-			bool hasUvs,
++			int indicesPerPlant,
++			int trianglesPerPlant,
+ 			double minimumModelY)
+ 		{
+ 			Name = name;
+@@ -1925,26 +1610,43 @@
+ 			Density = density;
+ 			Meshes = meshes;
+ 			Material = material;
+-			MaximumVerticesPerChunk = maximumVerticesPerChunk;
+ 			VerticesPerPlant = verticesPerPlant;
+-			IndexCountPerPlant = indexCountPerPlant;
+-			HasUvs = hasUvs;
++			IndicesPerPlant = indicesPerPlant;
++			TrianglesPerPlant = trianglesPerPlant;
+ 			MinimumModelY = minimumModelY;
+ 		}
+ 	}
+ 
+-	private readonly record struct ChunkCoordinate(long X, long Z);
+-	private readonly record struct PlantPlacement(double WorldX, double WorldZ, int LodIndex);
+-	private sealed record LoadedLodPart(Entity Entity, int LodIndex);
+-
+-	private sealed record LoadedChunk(
+-		List<LoadedLodPart> Parts,
+-		int[] PlantCounts,
+-		int PlantCount,
+-		int VertexCount,
+-		long TriangleCount,
+-		long CpuBytes,
+-		long GpuBytes);
++	private readonly record struct CellCoordinate(long X, long Z);
++	private readonly record struct PlantRecord(int LodIndex, int InstanceIndex);
++	private readonly record struct PlantSeed(
++		CellCoordinate Cell,
++		double WorldX,
++		double WorldZ,
++		double GroundY,
++		float Scale,
++		float YawRadians);
++
++	private sealed class PlantSeedDistanceComparer : IComparer<PlantSeed>
++	{
++		private readonly double _centerX;
++		private readonly double _centerZ;
++
++		public PlantSeedDistanceComparer(double centerX, double centerZ)
++		{
++			_centerX = centerX;
++			_centerZ = centerZ;
++		}
++
++		public int Compare(PlantSeed left, PlantSeed right)
++		{
++			double leftX = left.WorldX - _centerX;
++			double leftZ = left.WorldZ - _centerZ;
++			double rightX = right.WorldX - _centerX;
++			double rightZ = right.WorldZ - _centerZ;
++			return (leftX * leftX + leftZ * leftZ).CompareTo(rightX * rightX + rightZ * rightZ);
++		}
++	}
+ 
+ 	private sealed record FarCoverGeometry(
+ 		DVector3[] Positions,
+@@ -1962,59 +1664,4 @@
+ 		long TriangleCount,
+ 		long CpuBytes,
+ 		long GpuBytes);
+-
+-	private sealed class PendingBuild
+-	{
+-		public Task<ChunkBuildResult?> Task { get; }
+-		public CancellationTokenSource Cancellation { get; }
+-
+-		public int Revision { get; set; }
+-
+-		public double LodCenterX { get; set; }
+-		public double LodCenterZ { get; set; }
+-
+-		public bool RequiresRefresh { get; set; }
+-
+-		public PendingBuild(
+-			Task<ChunkBuildResult?> task,
+-			CancellationTokenSource cancellation,
+-			int revision,
+-			double lodCenterX,
+-			double lodCenterZ)
+-		{
+-			Task = task;
+-			Cancellation = cancellation;
+-			Revision = revision;
+-			LodCenterX = lodCenterX;
+-			LodCenterZ = lodCenterZ;
+-		}
+-	}
+-
+-	private sealed class ChunkBuild
+-	{
+-		public DVector3[] Positions { get; }
+-		public DVector3[] Normals { get; }
+-		public DVector2[]? UVs { get; }
+-		public uint[] Indices { get; }
+-		public int VertexWriteOffset { get; set; }
+-		public int IndexWriteOffset { get; set; }
+-
+-		public ChunkBuild(DVector3[] positions, DVector3[] normals, DVector2[]? uvs, uint[] indices)
+-		{
+-			Positions = positions;
+-			Normals = normals;
+-			UVs = uvs;
+-			Indices = indices;
+-		}
+-	}
+-
+-	private sealed record ChunkBuildResult(
+-		ChunkCoordinate Coordinate,
+-		int[] PlantCounts,
+-		ChunkBuild?[] LodBuilds,
+-		int PlantCount,
+-		int VertexCount,
+-		long TriangleCount,
+-		long CpuBytes,
+-		long GpuBytes);
+-}
+\ No newline at end of file
++}
