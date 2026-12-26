@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
 using Veonex.Core;
 using Veonex.Mathematics;
@@ -202,6 +205,7 @@ internal sealed class SceneTransparentBatch
 	{
 		public static readonly TransparentDepthComparer Instance = new();
 
+		[MethodImpl(MethodImplOptions.AggressiveInlining)]
 		public int Compare(float left, float right) => right.CompareTo(left);
 	}
 }
@@ -269,6 +273,8 @@ internal sealed class SceneCollector
 	private readonly ConcurrentQueue<Mesh> _releasedMeshes = new();
 	private readonly Dictionary<MultiMeshBatch, MultiMeshBatchRenderCache> _multiMeshRenderCaches = new();
 	private readonly List<MultiMeshBatch> _disposedMultiMeshScratch = new(8);
+	private readonly Dictionary<Guid, bool> _materialTransparencyCache = new();
+	private readonly List<BatchKey> _batchKeyScratch = new(16);
 	private long _meshBoundsReleaseCount;
 
 	public IEnumerable<SceneDrawBatch> OpaqueBatches => _opaqueBatches.Values;
@@ -339,6 +345,7 @@ internal sealed class SceneCollector
 		Matrix4x4 viewProjection)
 	{
 		ProcessPendingMeshReleases();
+		_materialTransparencyCache.Clear();
 		ResetVisibleBatches();
 
 		Span<FrustumPlane> frustumPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
@@ -363,29 +370,38 @@ internal sealed class SceneCollector
 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
 				continue;
 
-			RenderInstanceData instance = CreateInstanceData(
+			// Build only the model matrix before culling. Normal-matrix work is deferred
+			// until the instance is known to be visible.
+			Matrix4x4 model = CreateModelMatrix(
 				transform,
 				cameraX,
 				cameraY,
-				cameraZ);
+				cameraZ,
+				out Vector3 scale,
+				out Matrix4x4 rotationMatrix);
 
 			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
-			Vector3 relativeCenter = Vector3.Transform(bounds.Center, instance.Model);
-			float worldRadius = ComputeWorldRadius(bounds, transform);
+			Vector3 relativeCenter = Vector3.Transform(bounds.Center, model);
+			float worldRadius = ComputeWorldRadius(bounds, scale);
 
 			if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
 				continue;
 
-			float viewDepth = Vector3.Dot(relativeCenter, cameraForward);
+			RenderInstanceData instance = CreateInstanceData(model, scale, rotationMatrix);
+			bool transparent = IsTransparentCached(material);
+			float viewDepth = transparent
+				? Vector3.Dot(relativeCenter, cameraForward)
+				: 0f;
+
 			AddInstance(
 				mesh,
 				material,
 				instance,
 				relativeCenter,
 				worldRadius,
-				viewDepth);
+				viewDepth,
+				transparent);
 		}
-
 
 		PruneDisposedMultiMeshCaches();
 	}
@@ -421,7 +437,7 @@ internal sealed class SceneCollector
 			if (!IsValidRenderable(mesh, material))
 				continue;
 
-			bool transparent = IsTransparent(material);
+			bool transparent = IsTransparentCached(material);
 			SceneDrawBatch? opaqueBatch = null;
 			SceneTransparentBatch? transparentBatch = null;
 			BatchKey key = new(mesh.Id, material.Id);
@@ -457,16 +473,17 @@ internal sealed class SceneCollector
 				bounds,
 				root);
 
+			Vector3 rootTranslation = root.Translation;
 			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
 			{
 				RenderInstanceData instance = cache.Instances[instanceIndex];
 				Matrix4x4 model = instance.Model;
-				model.M41 += root.Translation.X;
-				model.M42 += root.Translation.Y;
-				model.M43 += root.Translation.Z;
+				model.M41 += rootTranslation.X;
+				model.M42 += rootTranslation.Y;
+				model.M43 += rootTranslation.Z;
 				instance.Model = model;
 
-				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
+				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
 				float worldRadius = cache.WorldRadii[instanceIndex];
 				if (!IsSphereVisible(relativeCenter, worldRadius, frustumPlanes))
 					continue;
@@ -609,6 +626,7 @@ internal sealed class SceneCollector
 		Matrix4x4 shadowViewProjection)
 	{
 		ProcessPendingMeshReleases();
+		_materialTransparencyCache.Clear();
 		ResetShadowCasters();
 
 		Span<FrustumPlane> shadowPlanes = stackalloc FrustumPlane[FrustumPlaneCount];
@@ -632,23 +650,26 @@ internal sealed class SceneCollector
 			if (!TryGetRenderable(entity, out Mesh mesh, out Material material, out Transform transform))
 				continue;
 
-			if (IsTransparent(material))
+			if (IsTransparentCached(material))
 				continue;
 
-			RenderInstanceData instance = CreateInstanceData(
+			Matrix4x4 model = CreateModelMatrix(
 				transform,
 				cameraX,
 				cameraY,
-				cameraZ);
+				cameraZ,
+				out Vector3 scale,
+				out Matrix4x4 rotationMatrix);
 
 			MeshBounds bounds = GetOrCreateMeshBounds(mesh);
-			Vector3 relativeCenter = Vector3.Transform(bounds.Center, instance.Model);
-			float worldRadius = ComputeWorldRadius(bounds, transform);
+			Vector3 relativeCenter = Vector3.Transform(bounds.Center, model);
+			float worldRadius = ComputeWorldRadius(bounds, scale);
 
 			if (!IsSphereVisible(relativeCenter, worldRadius, shadowPlanes))
 				continue;
 
-			GetOrCreateShadowBatch(mesh).AddInstance(instance);
+			GetOrCreateShadowBatch(mesh).AddInstance(
+				CreateInstanceData(model, scale, rotationMatrix));
 		}
 
 		int total = 0;
@@ -684,7 +705,7 @@ internal sealed class SceneCollector
 
 			Mesh mesh = sourceBatch.Mesh;
 			Material material = sourceBatch.Material;
-			if (!IsValidRenderable(mesh, material) || IsTransparent(material))
+			if (!IsValidRenderable(mesh, material) || IsTransparentCached(material))
 				continue;
 
 			SceneShadowDrawBatch targetBatch = GetOrCreateShadowBatch(mesh);
@@ -698,16 +719,17 @@ internal sealed class SceneCollector
 				bounds,
 				root);
 
+			Vector3 rootTranslation = root.Translation;
 			for (int instanceIndex = 0; instanceIndex < sourceCount; instanceIndex++)
 			{
 				RenderInstanceData instance = cache.Instances[instanceIndex];
 				Matrix4x4 model = instance.Model;
-				model.M41 += root.Translation.X;
-				model.M42 += root.Translation.Y;
-				model.M43 += root.Translation.Z;
+				model.M41 += rootTranslation.X;
+				model.M42 += rootTranslation.Y;
+				model.M43 += rootTranslation.Z;
 				instance.Model = model;
 
-				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + root.Translation;
+				Vector3 relativeCenter = cache.RelativeCenters[instanceIndex] + rootTranslation;
 				if (IsSphereVisible(relativeCenter, cache.WorldRadii[instanceIndex], shadowPlanes))
 					targetBatch.AddInstance(instance);
 			}
@@ -742,6 +764,8 @@ internal sealed class SceneCollector
 		_multiMeshRenderCaches.Clear();
 		_disposedMultiMeshScratch.Clear();
 		_meshBoundsCache.Clear();
+		_materialTransparencyCache.Clear();
+		_batchKeyScratch.Clear();
 		_releasedMeshes.Clear();
 
 		VisibleInstanceCount = 0;
@@ -772,11 +796,12 @@ internal sealed class SceneCollector
 		RenderInstanceData instance,
 		Vector3 relativeCenter,
 		float worldRadius,
-		float viewDepth)
+		float viewDepth,
+		bool transparent)
 	{
 		BatchKey key = new(mesh.Id, material.Id);
 
-		if (IsTransparent(material))
+		if (transparent)
 		{
 			if (!_transparentBatches.TryGetValue(key, out SceneTransparentBatch? batch))
 			{
@@ -797,6 +822,19 @@ internal sealed class SceneCollector
 		opaqueBatch.AddInstance(instance, relativeCenter, worldRadius);
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private bool IsTransparentCached(Material material)
+	{
+		Guid materialId = material.Id;
+		if (_materialTransparencyCache.TryGetValue(materialId, out bool transparent))
+			return transparent;
+
+		transparent = IsTransparent(material);
+		_materialTransparencyCache.Add(materialId, transparent);
+		return transparent;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private bool IsTransparent(Material material) =>
 		material.Opacity < 1.0 ||
 		material.AlbedoColor.W < 1.0 ||
@@ -834,6 +872,7 @@ internal sealed class SceneCollector
 		return true;
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static bool IsValidRenderable(Mesh mesh, Material material)
 	{
 		MeshData data = mesh.Data;
@@ -850,21 +889,23 @@ internal sealed class SceneCollector
 			return existing.Bounds;
 
 		MeshData data = mesh.Data;
+		int vertexCount = data.VertexCount;
 		MeshBounds bounds;
 
-		if (data.VertexCount == 0)
+		if (vertexCount == 0)
 		{
 			bounds = new MeshBounds(Vector3.Zero, 0f);
 		}
 		else
 		{
-			Vector3 firstPosition = ToVector3(data.Positions[0]);
+			var positions = data.Positions;
+			Vector3 firstPosition = ToVector3(positions[0]);
 			Vector3 min = firstPosition;
 			Vector3 max = firstPosition;
 
-			for (int i = 1; i < data.VertexCount; i++)
+			for (int i = 1; i < vertexCount; i++)
 			{
-				Vector3 position = ToVector3(data.Positions[i]);
+				Vector3 position = ToVector3(positions[i]);
 				min = Vector3.Min(min, position);
 				max = Vector3.Max(max, position);
 			}
@@ -872,9 +913,9 @@ internal sealed class SceneCollector
 			Vector3 center = (min + max) * 0.5f;
 			float radiusSquared = 0f;
 
-			for (int i = 0; i < data.VertexCount; i++)
+			for (int i = 0; i < vertexCount; i++)
 			{
-				Vector3 position = ToVector3(data.Positions[i]);
+				Vector3 position = ToVector3(positions[i]);
 				radiusSquared = MathF.Max(
 					radiusSquared,
 					Vector3.DistanceSquared(center, position));
@@ -901,21 +942,40 @@ internal sealed class SceneCollector
 			_meshBoundsReleaseCount++;
 		}
 
-		foreach (BatchKey key in _opaqueBatches.Keys
-			.Where(key => key.MeshId == meshId)
-			.ToArray())
+		_batchKeyScratch.Clear();
+		foreach (BatchKey key in _opaqueBatches.Keys)
 		{
-			_opaqueBatches.Remove(key);
+			if (key.MeshId == meshId)
+				_batchKeyScratch.Add(key);
 		}
 
-		foreach (BatchKey key in _transparentBatches.Keys
-			.Where(key => key.MeshId == meshId)
-			.ToArray())
+		for (int i = 0; i < _batchKeyScratch.Count; i++)
+			_opaqueBatches.Remove(_batchKeyScratch[i]);
+
+		_batchKeyScratch.Clear();
+		foreach (BatchKey key in _transparentBatches.Keys)
 		{
-			_transparentBatches.Remove(key);
+			if (key.MeshId == meshId)
+				_batchKeyScratch.Add(key);
 		}
 
-		_sortedTransparentBatches.RemoveAll(batch => batch.Mesh.Id == meshId);
+		for (int i = 0; i < _batchKeyScratch.Count; i++)
+			_transparentBatches.Remove(_batchKeyScratch[i]);
+
+		int writeIndex = 0;
+		int sortedCount = _sortedTransparentBatches.Count;
+		for (int readIndex = 0; readIndex < sortedCount; readIndex++)
+		{
+			SceneTransparentBatch batch = _sortedTransparentBatches[readIndex];
+			if (batch.Mesh.Id == meshId)
+				continue;
+
+			_sortedTransparentBatches[writeIndex++] = batch;
+		}
+
+		if (writeIndex < sortedCount)
+			_sortedTransparentBatches.RemoveRange(writeIndex, sortedCount - writeIndex);
+
 		_shadowBatches.Remove(meshId);
 	}
 
@@ -933,21 +993,30 @@ internal sealed class SceneCollector
 		}
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static Vector3 ToVector3(DVector3 value) =>
 		new((float)value.X, (float)value.Y, (float)value.Z);
 
-	private static float ComputeWorldRadius(MeshBounds bounds, Transform transform)
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static float ComputeWorldRadius(MeshBounds bounds, Vector3 scale)
 	{
-		Vector3 scale = new(
-			(float)transform.Scale.X,
-			(float)transform.Scale.Y,
-			(float)transform.Scale.Z);
-
 		float maxScale = MathF.Max(
 			MathF.Abs(scale.X),
 			MathF.Max(MathF.Abs(scale.Y), MathF.Abs(scale.Z)));
 
 		return bounds.Radius * maxScale;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static float ComputeWorldRadius(
+		MeshBounds bounds,
+		in MultiMeshRootTransform root,
+		Vector3 instanceScale)
+	{
+		float localMaximumScale = MathF.Max(
+			MathF.Abs(instanceScale.X),
+			MathF.Max(MathF.Abs(instanceScale.Y), MathF.Abs(instanceScale.Z)));
+		return bounds.Radius * root.MaximumScale * localMaximumScale;
 	}
 
 	private static MultiMeshRootTransform CreateMultiMeshRootTransform(
@@ -997,17 +1066,6 @@ internal sealed class SceneCollector
 			translation,
 			scale,
 			rotation);
-	}
-
-	private static float ComputeWorldRadius(
-		MeshBounds bounds,
-		in MultiMeshRootTransform root,
-		Vector3 instanceScale)
-	{
-		float localMaximumScale = MathF.Max(
-			MathF.Abs(instanceScale.X),
-			MathF.Max(MathF.Abs(instanceScale.Y), MathF.Abs(instanceScale.Z)));
-		return bounds.Radius * root.MaximumScale * localMaximumScale;
 	}
 
 	private static RenderInstanceData CreateLocalInstanceData(
@@ -1077,26 +1135,32 @@ internal sealed class SceneCollector
 		};
 	}
 
-	private static RenderInstanceData CreateInstanceData(
+	private static Matrix4x4 CreateModelMatrix(
 		Transform transform,
 		double cameraX,
 		double cameraY,
-		double cameraZ)
+		double cameraZ,
+		out Vector3 scale,
+		out Matrix4x4 rotationMatrix)
 	{
-		Vector3 position = new(
-			(float)(transform.Position.X - cameraX),
-			(float)(transform.Position.Y - cameraY),
-			(float)(transform.Position.Z - cameraZ));
+		DVector3 positionD = transform.Position;
+		DVector3 scaleD = transform.Scale;
+		DVector3 rotationD = transform.Rotation;
 
-		Vector3 scale = new(
-			(float)transform.Scale.X,
-			(float)transform.Scale.Y,
-			(float)transform.Scale.Z);
+		Vector3 position = new(
+			(float)(positionD.X - cameraX),
+			(float)(positionD.Y - cameraY),
+			(float)(positionD.Z - cameraZ));
+
+		scale = new Vector3(
+			(float)scaleD.X,
+			(float)scaleD.Y,
+			(float)scaleD.Z);
 
 		Vector3 rotation = new(
-			(float)transform.Rotation.X,
-			(float)transform.Rotation.Y,
-			(float)transform.Rotation.Z);
+			(float)rotationD.X,
+			(float)rotationD.Y,
+			(float)rotationD.Z);
 
 		const float DegreesToRadians = MathF.PI / 180f;
 		Quaternion quaternion = Quaternion.CreateFromYawPitchRoll(
@@ -1104,43 +1168,35 @@ internal sealed class SceneCollector
 			rotation.X * DegreesToRadians,
 			rotation.Z * DegreesToRadians);
 
-		Matrix4x4 rotationMatrix = Matrix4x4.CreateFromQuaternion(quaternion);
-		Matrix4x4 model =
-			Matrix4x4.CreateScale(scale) *
+		rotationMatrix = Matrix4x4.CreateFromQuaternion(quaternion);
+		return Matrix4x4.CreateScale(scale) *
 			rotationMatrix *
 			Matrix4x4.CreateTranslation(position);
+	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static RenderInstanceData CreateInstanceData(
+		Matrix4x4 model,
+		Vector3 scale,
+		Matrix4x4 rotationMatrix)
+	{
 		Matrix4x4 normalMatrix = Matrix4x4.Identity;
 		if (MathF.Abs(scale.X) > 0.00000001f &&
 			MathF.Abs(scale.Y) > 0.00000001f &&
 			MathF.Abs(scale.Z) > 0.00000001f)
 		{
-			normalMatrix =
-				Matrix4x4.CreateScale(
-					1f / scale.X,
-					1f / scale.Y,
-					1f / scale.Z) *
-				rotationMatrix;
+			normalMatrix = Matrix4x4.CreateScale(
+				1f / scale.X,
+				1f / scale.Y,
+				1f / scale.Z) * rotationMatrix;
 		}
 
 		return new RenderInstanceData
 		{
 			Model = model,
-			NormalRow0 = new Vector4(
-				normalMatrix.M11,
-				normalMatrix.M12,
-				normalMatrix.M13,
-				normalMatrix.M14),
-			NormalRow1 = new Vector4(
-				normalMatrix.M21,
-				normalMatrix.M22,
-				normalMatrix.M23,
-				normalMatrix.M24),
-			NormalRow2 = new Vector4(
-				normalMatrix.M31,
-				normalMatrix.M32,
-				normalMatrix.M33,
-				normalMatrix.M34)
+			NormalRow0 = new Vector4(normalMatrix.M11, normalMatrix.M12, normalMatrix.M13, 0f),
+			NormalRow1 = new Vector4(normalMatrix.M21, normalMatrix.M22, normalMatrix.M23, 0f),
+			NormalRow2 = new Vector4(normalMatrix.M31, normalMatrix.M32, normalMatrix.M33, 0f)
 		};
 	}
 
@@ -1191,17 +1247,58 @@ internal sealed class SceneCollector
 			matrix.M44 - matrix.M43);
 	}
 
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
 	private static bool IsSphereVisible(
 		Vector3 center,
 		float radius,
 		ReadOnlySpan<FrustumPlane> planes)
 	{
+		if (Sse41.IsSupported)
+			return IsSphereVisibleSse41(center, radius, planes);
+
+		return IsSphereVisibleScalar(center, radius, planes);
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static bool IsSphereVisibleSse41(
+		Vector3 center,
+		float radius,
+		ReadOnlySpan<FrustumPlane> planes)
+	{
+		Vector128<float> sphere = Vector128.Create(center.X, center.Y, center.Z, 1f);
+		float negativeRadius = -radius;
+
 		for (int i = 0; i < planes.Length; i++)
 		{
-			FrustumPlane plane = planes[i];
-			float distance = Vector3.Dot(plane.Normal, center) + plane.Distance;
+			float distance = Sse41.DotProduct(
+				planes[i].Equation,
+				sphere,
+				0xF1).GetElement(0);
 
-			if (distance < -radius)
+			if (distance < negativeRadius)
+				return false;
+		}
+
+		return true;
+	}
+
+	[MethodImpl(MethodImplOptions.AggressiveInlining)]
+	private static bool IsSphereVisibleScalar(
+		Vector3 center,
+		float radius,
+		ReadOnlySpan<FrustumPlane> planes)
+	{
+		float negativeRadius = -radius;
+		for (int i = 0; i < planes.Length; i++)
+		{
+			Vector128<float> equation = planes[i].Equation;
+			float distance =
+				equation.GetElement(0) * center.X +
+				equation.GetElement(1) * center.Y +
+				equation.GetElement(2) * center.Z +
+				equation.GetElement(3);
+
+			if (distance < negativeRadius)
 				return false;
 		}
 
@@ -1296,11 +1393,9 @@ internal sealed class SceneCollector
 		}
 	}
 
-	[StructLayout(LayoutKind.Sequential)]
 	private readonly struct FrustumPlane
 	{
-		public Vector3 Normal { get; }
-		public float Distance { get; }
+		public Vector128<float> Equation { get; }
 
 		public FrustumPlane(Vector3 normal, float distance)
 		{
@@ -1308,13 +1403,15 @@ internal sealed class SceneCollector
 			if (lengthSquared > 0.000000000001f)
 			{
 				float inverseLength = 1f / MathF.Sqrt(lengthSquared);
-				Normal = normal * inverseLength;
-				Distance = distance * inverseLength;
+				Equation = Vector128.Create(
+					normal.X * inverseLength,
+					normal.Y * inverseLength,
+					normal.Z * inverseLength,
+					distance * inverseLength);
 			}
 			else
 			{
-				Normal = normal;
-				Distance = distance;
+				Equation = Vector128.Create(normal.X, normal.Y, normal.Z, distance);
 			}
 		}
 	}

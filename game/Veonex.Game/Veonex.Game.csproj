@@ -7,11 +7,11 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
-	<PropertyGroup Condition="'$(VeonexRenderDiagnostics)' == 'false'">
+	<PropertyGroup Condition="'$(VeonexRenderDiagnostics)' == 'true'">
 		<DefineConstants>$(DefineConstants);VEONEX_RENDER_DIAGNOSTICS</DefineConstants>
 	</PropertyGroup>
 
-	<PropertyGroup Condition="'$(Configuration)' == 'Release'">
+	<PropertyGroup Condition="'$(Configuration)' == 'Debug'">
 		<DefineConstants>$(DefineConstants);VEONEX_RENDER_DIAGNOSTICS</DefineConstants>
 	</PropertyGroup>
 
