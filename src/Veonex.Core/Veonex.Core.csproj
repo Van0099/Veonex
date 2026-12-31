@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Veonex.Mathematics\Veonex.Mathematics.csproj" />
     <InternalsVisibleTo Include="Veonex.Render" />
     <InternalsVisibleTo Include="Veonex.Core.Tests" />
+    <InternalsVisibleTo Include="Veonex.Game.Tests" />
   </ItemGroup>
 
 </Project>

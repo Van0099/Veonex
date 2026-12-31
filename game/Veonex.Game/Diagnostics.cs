@@ -29,10 +29,11 @@ internal sealed class Diagnostics
 
 	public Diagnostics(
 		WindowParameters parameters,
+		Terrain terrain,
 		WheatField wheatField)
 	{
 #if VEONEX_RENDER_DIAGNOSTICS
-		_session = new PerformanceSession(parameters, wheatField);
+		_session = new PerformanceSession(parameters, terrain, wheatField);
 #endif
 	}
 
@@ -80,7 +81,13 @@ internal sealed class Diagnostics
 		private readonly int _requestedHeight;
 		private readonly bool _vSync;
 		private readonly bool _fullscreen;
+		private readonly Terrain _terrain;
 		private readonly WheatField _wheatField;
+
+		private int _terrainVisualChunkCount;
+		private int _terrainCollisionChunkCount;
+		private int _maximumTerrainVisualChunkCount;
+		private int _maximumTerrainCollisionChunkCount;
 
 		private int _wheatPlantCount;
 		private int _wheatRenderObjectCount;
@@ -89,7 +96,21 @@ internal sealed class Diagnostics
 		private int[] _wheatLodPlantCounts = [];
 
 		private long _wheatTriangles;
+		private long _wheatCpuBytes;
 		private long _wheatGpuBytes;
+		private long _wheatReservedBuildBytes;
+		private long _wheatInFlightBuildBytes;
+		private long _wheatPendingBuildBytes;
+		private long _wheatPendingReleaseBuildBytes;
+		private long _wheatAccountedBuildBytes;
+		private int _wheatInFlightBuildCount;
+		private long _maximumWheatCpuBytes;
+		private long _maximumWheatReservedBuildBytes;
+		private long _maximumWheatInFlightBuildBytes;
+		private long _maximumWheatPendingBuildBytes;
+		private long _maximumWheatPendingReleaseBuildBytes;
+		private long _maximumWheatAccountedBuildBytes;
+		private int _maximumWheatInFlightBuildCount;
 
 		private bool _wheatHasFarCover;
 
@@ -144,17 +165,28 @@ internal sealed class Diagnostics
 
 		public PerformanceSession(
 			WindowParameters parameters,
+			Terrain terrain,
 			WheatField wheatField)
 		{
 			_requestedWidth = parameters.Width;
 			_requestedHeight = parameters.Height;
 			_vSync = parameters.VSync;
 			_fullscreen = parameters.Fullscreen;
+			_terrain = terrain;
 			_wheatField = wheatField;
 		}
 
 		public void Record(RenderStatistics statistics)
 		{
+			_terrainVisualChunkCount = _terrain.LoadedVisualChunkCount;
+			_terrainCollisionChunkCount = _terrain.LoadedChunkCount;
+			_maximumTerrainVisualChunkCount = Math.Max(
+				_maximumTerrainVisualChunkCount,
+				_terrainVisualChunkCount);
+			_maximumTerrainCollisionChunkCount = Math.Max(
+				_maximumTerrainCollisionChunkCount,
+				_terrainCollisionChunkCount);
+
 			_wheatPlantCount = _wheatField.PlantCount;
 			_wheatRenderObjectCount = _wheatField.RenderObjectCount;
 			_wheatLoadedChunkCount = _wheatField.LoadedChunkCount;
@@ -165,8 +197,35 @@ internal sealed class Diagnostics
 			_wheatTriangles =
 				_wheatField.EstimatedTotalTriangles;
 
-			_wheatGpuBytes =
-				_wheatField.EstimatedGpuGeometryBytes;
+			_wheatCpuBytes = _wheatField.EstimatedCpuGeometryBytes;
+			_wheatGpuBytes = _wheatField.EstimatedGpuGeometryBytes;
+			_maximumWheatCpuBytes = Math.Max(_maximumWheatCpuBytes, _wheatCpuBytes);
+
+			_wheatReservedBuildBytes = _wheatField.ReservedBuildBytes;
+			_wheatInFlightBuildBytes = _wheatField.InFlightBuildBytes;
+			_wheatPendingBuildBytes = _wheatField.PendingBuildBytes;
+			_wheatPendingReleaseBuildBytes = _wheatField.PendingReleaseBuildBytes;
+			_wheatAccountedBuildBytes = _wheatField.AccountedBuildBytes;
+			_wheatInFlightBuildCount = _wheatField.InFlightBuildCount;
+
+			_maximumWheatReservedBuildBytes = Math.Max(
+				_maximumWheatReservedBuildBytes,
+				_wheatReservedBuildBytes);
+			_maximumWheatInFlightBuildBytes = Math.Max(
+				_maximumWheatInFlightBuildBytes,
+				_wheatInFlightBuildBytes);
+			_maximumWheatPendingBuildBytes = Math.Max(
+				_maximumWheatPendingBuildBytes,
+				_wheatPendingBuildBytes);
+			_maximumWheatPendingReleaseBuildBytes = Math.Max(
+				_maximumWheatPendingReleaseBuildBytes,
+				_wheatPendingReleaseBuildBytes);
+			_maximumWheatAccountedBuildBytes = Math.Max(
+				_maximumWheatAccountedBuildBytes,
+				_wheatAccountedBuildBytes);
+			_maximumWheatInFlightBuildCount = Math.Max(
+				_maximumWheatInFlightBuildCount,
+				_wheatInFlightBuildCount);
 
 			_wheatHasFarCover =
 				_wheatField.HasFarCover;
@@ -256,6 +315,8 @@ internal sealed class Diagnostics
 		public string FormatOverlay(RenderStatistics statistics)
 		{
 			return
+				$"Terrain: visual {_terrainVisualChunkCount}, collision {_terrainCollisionChunkCount} " +
+				$"(visual span {_terrain.VisualChunkSegmentSpan})\n" +
 				$"CPU Frame: {statistics.RenderFrameCpuTimeMs:F2} ms | " +
 				$"Prepare: {statistics.FramePreparationMs:F2} ms | " +
 				$"Scene: {statistics.SceneCollectionMs:F2} ms | " +
@@ -308,6 +369,10 @@ internal sealed class Diagnostics
 					vSync = _vSync,
 					fullscreen = _fullscreen,
 
+					terrainVisualChunkCount = _terrainVisualChunkCount,
+					terrainCollisionChunkCount = _terrainCollisionChunkCount,
+					terrainVisualChunkSegmentSpan = _terrain.VisualChunkSegmentSpan,
+
 					wheatPlantCount = _wheatPlantCount,
 					wheatRenderObjectCount = _wheatRenderObjectCount,
 					wheatLoadedChunkCount = _wheatLoadedChunkCount,
@@ -316,7 +381,15 @@ internal sealed class Diagnostics
 					wheatHasFarCover = _wheatHasFarCover,
 
 					wheatEstimatedTotalTriangles = _wheatTriangles,
-					wheatEstimatedGpuGeometryBytes = _wheatGpuBytes
+					wheatEstimatedCpuGeometryBytes = _wheatCpuBytes,
+					wheatEstimatedGpuGeometryBytes = _wheatGpuBytes,
+					wheatMaximumBackgroundBuildBytes = _wheatField.MaximumBackgroundBuildBytes,
+					wheatReservedBuildBytes = _wheatReservedBuildBytes,
+					wheatInFlightBuildCount = _wheatInFlightBuildCount,
+					wheatInFlightBuildBytes = _wheatInFlightBuildBytes,
+					wheatPendingBuildBytes = _wheatPendingBuildBytes,
+					wheatPendingReleaseBuildBytes = _wheatPendingReleaseBuildBytes,
+					wheatAccountedBuildBytes = _wheatAccountedBuildBytes
 				},
 				summary = new
 				{
@@ -358,6 +431,8 @@ internal sealed class Diagnostics
 				},
 				observedMaximums = new
 				{
+					terrainVisualChunks = _maximumTerrainVisualChunkCount,
+					terrainCollisionChunks = _maximumTerrainCollisionChunkCount,
 					visibleInstances = _maximumVisibleInstanceCount,
 					drawCalls = _maximumDrawCallCount,
 					meshCacheEntries = _maximumMeshCacheCount,
@@ -369,7 +444,14 @@ internal sealed class Diagnostics
 					pendingGpuBuffers = _maximumPendingGpuBufferCount,
 					pendingGpuDisposalBytes = _maximumPendingGpuDisposalBytes,
 					materialCacheEntries = _maximumMaterialCacheCount,
-					textureCacheEntries = _maximumTextureCacheCount
+					textureCacheEntries = _maximumTextureCacheCount,
+					wheatEstimatedCpuGeometryBytes = _maximumWheatCpuBytes,
+					wheatReservedBuildBytes = _maximumWheatReservedBuildBytes,
+					wheatInFlightBuildCount = _maximumWheatInFlightBuildCount,
+					wheatInFlightBuildBytes = _maximumWheatInFlightBuildBytes,
+					wheatPendingBuildBytes = _maximumWheatPendingBuildBytes,
+					wheatPendingReleaseBuildBytes = _maximumWheatPendingReleaseBuildBytes,
+					wheatAccountedBuildBytes = _maximumWheatAccountedBuildBytes
 				},
 				lastFrame = new
 				{
@@ -422,6 +504,7 @@ internal sealed class Diagnostics
 					"SubmitCommands and SwapBuffers measure CPU call duration, not GPU execution time.",
 					"Estimated GPU mesh bytes are the sum of requested buffer sizes, not physical driver memory usage.",
 					"Pending GPU disposal metrics include resources awaiting completion of their last using submission.",
+					"Wheat committed CPU geometry and transient build-memory reservations are reported separately; both are conservative CPU-side estimates.",
 					"FramePreparation includes SceneCollection, TransparentSort and InstancePacking; these breakdown values must not be added to FramePreparation.",
 					"Renderer FPS is calculated from recorded RenderFrame calls over the diagnostics session duration."
 				}

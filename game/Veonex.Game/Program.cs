@@ -132,6 +132,7 @@ try
 			LodUpdateDistance = 2.0,
 			MaximumPlantAddsPerFrame = 8_192,
 			MaximumPlantCount = 180_000,
+			MaximumBackgroundBuildBytes = 256L * 1024L * 1024L,
 
 			// Keep vegetation out of the shadow pass on the target low-end hardware.
 			CastShadows = false,
@@ -177,7 +178,7 @@ try
 			Seed = 0xD1B54A32D192ED03UL
 		});
 
-	Diagnostics activeDiagnostics = new(parameters, wheatField);
+	Diagnostics activeDiagnostics = new(parameters, terrain, wheatField);
 	diagnostics = activeDiagnostics;
 
 	Material[] texturedMats = [basicMat];

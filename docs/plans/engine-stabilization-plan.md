@@ -1,6 +1,6 @@
 # Veonex Engine Stabilization and Audit Remediation Plan
 
-**Status (2026-12-25):** In Progress — M0 Complete; M1 Complete; M2 Complete; M3 Complete; M4 Ready
+**Status (2026-12-31):** Overall plan In Progress — M0–M4 Complete; M5–M9 Not Started
 
 ---
 
@@ -154,17 +154,16 @@ The work is divided into milestones. The ordering is intentional: later work dep
 | M8 | Assets, platform, UI, and repository consistency | Clear paths, package versions, support matrix, and documented limitations | M0; can overlap after M2 design is stable |
 | M9 | Stabilization verification | Regression, stress, and runtime verification on supported hardware | M1–M8 |
 
-**Current progress (2026-12-25):**
+**Current progress (2026-12-31):**
 
 - M0 — Complete.
 - M1 — Complete.
-- M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and final runtime verification are complete.
+- M2 — Complete. Core lifecycle implementation, regression tests, lifecycle documentation, repository-wide compatibility review, and runtime verification are complete.
 - M3 — Complete. Resource ownership, GPU deferred disposal, bounds-cache eviction, diagnostics, automated tests, and target-machine streaming runtime verification are complete.
-- M4–M9 — Not started.
+- M4 — Complete. Incremental Terrain updates, renderer resource-release integration, WheatField generation and placement separation, deterministic ordering, build-memory reservations, cancellation, awaited shutdown, regression tests, and target-machine runtime verification are complete. The reported automated test run passed **335/335** tests. The runtime record and follow-up verification are documented in §11.7.
+- M5–M9 — Not started.
 
-M1 and M2 are complete. Mathematics conventions and Core lifecycle contracts are documented and covered by regression tests. The game has been verified after both milestones without visible rendering artifacts.
-
-M3 now defines renderer-owned mesh references, shared GPU resource residency, fence-based deferred disposal, bounds-cache eviction, and resource diagnostics. Existing test projects contain focused ownership and cache stress tests. The acceptance item requiring a long-running streamed-world runtime check remains open until verified on the target machine.
+M1 and M2 conventions are documented and covered by regression tests. M3 runtime resource cleanup was verified on the target machine as recorded in §10.7. M4 automated regression coverage and target-machine streaming/shutdown verification are complete. The runtime record preserves the distinction between estimated CPU build memory, requested GPU buffer sizes, and measured process/driver memory; no physical VRAM measurement is claimed.
 
 ---
 
@@ -684,7 +683,7 @@ These are valid renderer tasks, but should be separate changes from resource own
 - [x] Partial backend initialization and partial mesh-buffer creation have cleanup paths.
 - [x] Verify on the target machine that streamed mesh resources and bounds metadata are released, and the pending GPU disposal queue drains after streaming settles.
 
-**Verification update (2026-12-25):** The project build and test suite pass, and the game launches successfully on the target machine. The remaining acceptance item is specifically the long-running streamed-world resource-stability check; frame-time/LOD tuning is tracked separately and is not an M3 completion criterion.
+**Verification update (2026-12-25):** At this point the project build and test suite passed and the game launched successfully; the final streamed-world stability check was still pending. The subsequent target-machine session recorded in §10.7 completed that check and supersedes this intermediate status note. Frame-time/LOD tuning remains separate from M3 resource ownership.
 
 ### 10.7. Runtime verification
 
@@ -727,6 +726,8 @@ The runtime verification confirmed the expected resource cleanup behavior.
 ## 11. Milestone M4 — Streaming, asynchronous generation, and shutdown
 
 **Priority:** P0/P1  
+**Status:** COMPLETE — 2026-12-31
+
 **Primary files:**
 
 - `Veonex.Game/game/Terrain.cs`
@@ -738,17 +739,17 @@ The runtime verification confirmed the expected resource cleanup behavior.
 
 ### 11.1. TERRAIN-01 — Replace full visual terrain rebuilds with chunk updates
 
-Current behavior rebuilds a visual mesh for the entire visible terrain window when the logical center changes. This makes work proportional to the full visible area rather than the area that entered or left the window.
+The original full-window rebuild has been replaced by stable, world-aligned visual chunk groups. Visual and collision chunk identities are retained independently, and only groups entering or leaving the active window are created or removed. Automated regression coverage for overlap retention and unload has passed, and target-machine resource stability is recorded in §11.7.
 
 Tasks:
 
-- [ ] Define stable terrain chunk coordinates and identity.
-- [ ] Retain chunks that remain inside the visible window after the center moves.
-- [ ] Generate only newly required rows/columns/chunks.
-- [ ] Unload only chunks that leave the active window.
-- [ ] Keep CPU generation separate from scene/GPU commit.
-- [ ] Reuse existing chunk results where the underlying terrain data has not changed.
-- [ ] Keep collision chunk generation and visual chunk generation coordinated through an explicit contract.
+- [x] Define stable terrain chunk coordinates and identity.
+- [x] Retain chunks that remain inside the visible window after the center moves.
+- [x] Generate only newly required visual and collision chunks.
+- [x] Unload only chunks that leave the active window.
+- [x] Keep mesh generation separate from Scene/GPU ownership and commit.
+- [x] Reuse existing chunk results where the underlying deterministic terrain data has not changed.
+- [x] Keep collision chunk generation and visual chunk generation coordinated through the logical chunk coordinate contract.
 
 Do not replace one large mesh with one Entity per terrain cell. The target is a bounded set of chunk resources.
 
@@ -756,20 +757,28 @@ Do not replace one large mesh with one Entity per terrain cell. The target is a 
 
 A Terrain Entity being removed is not sufficient. Ensure the corresponding mesh reference is released through the M3 ownership contract, and that renderer cache eviction eventually disposes the GPU buffers safely.
 
+Implementation and automated verification:
+
+- [x] Visual and collision chunk removal uses `Scene.Remove()`.
+- [x] `MeshRenderer.OnRemoved()` releases the corresponding logical Mesh reference through M3.
+- [x] Terrain disposal attempts cleanup of all owned chunks and reports cleanup failures.
+- [x] Regression tests cover retained chunk identity and released chunks outside the active window.
+- [x] Target-machine runtime verification confirms live mesh resources and bounds metadata remain bounded and the pending GPU disposal queue drains after streaming settles; results are recorded in §11.7.
+
 ### 11.3. WHEAT-01 — Make shutdown await background work
 
 Current risk: cancellation is requested but background tasks are not necessarily awaited before dictionaries, entities, terrain dependencies, or buffers are disposed.
 
 Tasks:
 
-- [ ] Stop accepting new chunk-generation requests once shutdown begins.
-- [ ] Cancel all outstanding generation jobs.
-- [ ] Await all jobs before disposing dependencies they may access.
-- [ ] Discard results from cancelled or obsolete generations.
-- [ ] Remove committed scene entities on the appropriate thread/phase.
-- [ ] Release cancellation sources and temporary buffers after tasks have completed.
-- [ ] Define whether the system implements `IAsyncDisposable` or exposes another explicit asynchronous stop contract.
-- [ ] Define shutdown ordering between WheatField, Terrain, Physics, and RenderBackend.
+- [x] Stop accepting new generation requests once shutdown begins.
+- [x] Cancel all outstanding generation jobs.
+- [x] Await all jobs before disposing dependencies they may access.
+- [x] Discard results from cancelled or obsolete generations.
+- [x] Remove committed Scene entities on the Scene-owning thread.
+- [x] Release cancellation sources, temporary buffers, and reservations after workers have completed.
+- [x] Implement both `IDisposable` and `IAsyncDisposable` with one completion contract.
+- [x] Define shutdown ordering: WheatField completes before Terrain is disposed; renderer resources remain owned by the M3 renderer lifecycle.
 
 A continuation that runs eventually is not a substitute for a completed shutdown contract.
 
@@ -779,35 +788,86 @@ Current loaded-geometry counters do not strictly bound memory allocated by gener
 
 Tasks:
 
-- [ ] Estimate requested work before starting a generation task.
-- [ ] Reserve vertex/index/temporary-memory budget before allocation.
-- [ ] Atomically reject, defer, or downgrade work when reservation is unavailable.
-- [ ] Release reservations on cancellation and failure.
-- [ ] Convert reservations into committed/loaded usage after a successful commit.
-- [ ] Track in-flight job count and bytes separately from loaded geometry.
-- [ ] Define what happens when estimates are exceeded.
+- [x] Estimate requested work before starting a generation task.
+- [x] Reserve vertex/index/temporary-memory budget before allocation.
+- [x] Defer a request when the shared budget is temporarily unavailable; reject configurations where one job cannot fit.
+- [x] Release reservations on cancellation and failure.
+- [x] Move completed results into pending-commit accounting and release the temporary reservation after commit/discard.
+- [x] Track reserved, in-flight, pending-commit, and pending-release bytes separately from committed geometry.
+- [x] Reject and report a result that exceeds its conservative reservation estimate.
 
 Counters must represent distinct states: reserved, in-flight, committed, and pending release. Avoid combining them into a single ambiguous "memory" figure.
 
 ### 11.5. WHEAT-03 through WHEAT-06 — Resolve API and class-boundary issues
 
-- [ ] Either implement `TransitionHysteresis` in LOD selection or remove/deprecate the ineffective setting.
-- [ ] Replace the use of normal-vector magnitude as an undocumented data channel with an explicit vertex attribute/custom stream, or document a clearly named specialized vertex format if the renderer cannot yet support optional attributes.
-- [ ] Separate pure placement/generation code from LOD selection, scheduling, scene commit, and resource accounting.
-- [ ] Keep the decomposition proportional. Do not create a class for every helper method.
-- [ ] Ensure deterministic chunk generation for the same input settings and seed.
+- [x] Resolve the `TransitionHysteresis` question: no such property exists in the current `WheatFieldSettings` API. `LodUpdateDistance` is the implemented movement threshold for LOD re-evaluation; no separate hysteresis band is claimed.
+- [x] Centralize the specialized normal-magnitude vertex encoding in `WheatVertexEncoding` and document its matching `Wheat.ves` decode. The generic renderer vertex layout remains unchanged.
+- [x] Separate deterministic cell placement/LOD policy (`WheatPlacement`) and CPU seed generation (`WheatSeedGenerator`) from WheatField scheduling, reservations, Scene commit, and instance accounting.
+- [x] Keep the decomposition proportional: two focused internal helpers, without a generalized job framework or a helper class per method.
+- [x] Make nearest-first ordering deterministic by using cell X/Z as tie-breakers for equal-distance seeds; add same-seed and placement regression tests.
 
 ### 11.6. Acceptance criteria
 
-- [ ] Moving the terrain window generates only the chunks that are newly required.
-- [ ] Chunks that remain in range retain their identity/resources where appropriate.
-- [ ] Removed chunks release their mesh resources through M3.
-- [ ] Disposing during active generation cannot access disposed Terrain or mutate a disposed scene adapter.
-- [ ] All started jobs are completed or safely cancelled before shutdown returns.
-- [ ] In-flight memory reservations prevent unaccounted concurrent peaks.
-- [ ] LOD settings exposed by the API have real documented effects.
-- [ ] Long traversal and repeated load/unload tests show bounded CPU and GPU resource counts.
+- [x] Moving the terrain window generates only the visual/collision chunks that are newly required.
+- [x] Chunks that remain in range retain their Entity/Mesh identity where appropriate.
+- [x] Removed chunks release their mesh references through M3.
+- [x] Automated tests cover shutdown during active generation and prevent workers from outliving Terrain dependencies.
+- [x] Automated tests cover cancellation/failure reservation release and shared in-flight budget deferral.
+- [x] Regression tests cover `LodUpdateDistance`, radial `StartDistance`, density rules, and deterministic placement/seed generation; user-reported `dotnet test`: **335/335 passed, 0 failed, 0 skipped**.
+- [x] Long target-machine traversal and repeated load/unload runtime tests show bounded CPU and GPU resource counts and a drained pending-disposal queue; results are recorded in §11.7.
 
+### 11.7. Runtime and shutdown verification
+
+**Status:** COMPLETE — 2026-12-31.
+
+Automated regression coverage and target-machine runtime verification are complete. The user confirmed that the outstanding shutdown and repeat-cycle checks were performed and completed normally, with no errors or abnormal behavior.
+
+#### Automated verification
+
+- [x] The solution was built and the demo was launched after the streaming changes.
+- [x] The reported automated regression run passed **335/335 tests, 0 failed, 0 skipped**.
+- [x] Coverage includes deterministic placement/seed generation, LOD and density rules, chunk retention/unload, cancellation, reservation release, and shutdown while generation work is active.
+
+#### Target-machine runtime procedure
+
+- [x] Start the demo and allow Terrain and WheatField to reach a stable loaded state.
+- [x] Traverse across multiple logical Terrain chunk boundaries and visual-group boundaries, including long straight runs, reversals, and movement back into previously unloaded regions.
+- [x] Let streaming settle after route segments and inspect current/maximum Terrain, WheatField, build-memory, and renderer resource counters.
+- [x] Verify overlapping chunks retain identity while chunks outside the active window are unloaded and recreated when revisited.
+- [x] Exercise movement while plant and FarCover generation work is active; verify obsolete work is not committed and the in-flight accounting remains within `MaximumBackgroundBuildBytes`.
+- [x] Close the application with generation work active and confirm cancellation/await completes without disposed-Terrain access, stale Scene mutation, unobserved worker failure, lifecycle exception, or abnormal hang.
+- [x] Verify generation/build accounting is released after shutdown.
+- [x] Repeat a shorter traversal/shutdown cycle to check for cumulative growth and one-time cleanup behavior.
+- [x] Confirm pending GPU disposal returns to zero after the final submissions settle, with remaining live resources owned by the active scene/backend lifecycle.
+
+#### Recorded runtime run — 2026-12-26
+
+The user ran the demo for **994.11 seconds (16m 34s)** using Vulkan at 1920×1080, fullscreen, VSync disabled. The reported route was: long forward traversal, reverse traversal, approximately one minute stationary, a sharp direction change followed by further traversal, a brief stop, then window close. The user reported no errors or visible shutdown hang. CPU/GPU model, graphics-driver version, .NET SDK/runtime, and build configuration were not included in this run record.
+
+**Scene and workload snapshot:** 16 Terrain visual chunks, 169 collision chunks, 179,750 Wheat plants, LOD counts `[4809, 26773, 83145, 65023]`, FarCover present, estimated 9,103,902 triangles. The snapshot reports `wheatLoadedChunkCount = 0`; this field does not provide a usable per-chunk history for this run.
+
+**Observed maximums:** 16 Terrain visual chunks; 169 collision chunks; 110,126 visible instances; 26 draw calls; 22 live mesh resources; 88 live GPU mesh buffers; 17,242,056 estimated allocated GPU mesh bytes; 22 bounds-cache entries; 4 pending GPU disposals / 16 buffers / 3,702,912 estimated bytes; 2 WheatField in-flight jobs; 166,799,464 in-flight build bytes; 162,605,280 pending-release build bytes; 15,352,768 pending-build bytes; 166,799,464 accounted build bytes. These are independently observed maxima and must not be assumed to have occurred in the same frame.
+
+**Final recorded frame (before window close):** 21 live mesh resources, 84 live GPU mesh buffers, 16,316,328 estimated allocated GPU mesh bytes, 22 bounds-cache entries, and **0 pending GPU disposals / 0 pending buffers / 0 pending disposal bytes**. WheatField reported 0 in-flight jobs, 0 in-flight bytes, 0 reserved bytes, 0 pending-release bytes, but **15,330,304 pending-build bytes** and the same accounted build bytes. Thus the renderer's deferred GPU disposal queue was drained in the final snapshot, while WheatField pending-build accounting had not yet reached zero in that snapshot. The 21 live meshes/84 buffers are not by themselves evidence of a leak; the snapshot does not identify their owners.
+
+**Performance context:** 13.78 average renderer FPS over the session. Average CPU timings included 24.04 ms SceneCollection, 25.85 ms FramePreparation, and 32.12 ms SwapBuffers. These are CPU-side timings; SwapBuffers is not GPU execution time. Renderer GPU-byte figures are requested buffer-size estimates, not physical VRAM measurements. WheatField build-memory values are conservative CPU-side estimates, not process working set.
+
+**Runtime interpretation:** The traversal exercised long movement, reversal, a stationary settling interval, and a sharp direction change. The observed in-flight build budget remained below the configured 256 MiB maximum. Renderer live-resource counts remained bounded in the recorded maxima, and pending GPU disposal drained to zero in the final recorded frame. The final pre-close snapshot alone did not prove that WheatField pending-build accounting had reached zero or that generation work was active at the exact moment of close; those points were checked separately in the follow-up verification below.
+
+#### Follow-up shutdown and repeat-cycle verification — 2026-12-31
+
+The user confirmed that the remaining checks were performed after the recorded traversal:
+
+- Shutdown was checked with background generation work active; the application completed normally without errors or a visible hang.
+- Generation/build accounting and cleanup behavior were checked after shutdown and reported normal.
+- A repeated traversal/shutdown cycle was completed without observed cumulative growth or one-time cleanup failures.
+- No Terrain/WheatField lifecycle errors, stale Scene mutations, or worker-related exceptions were observed.
+
+No separate diagnostic JSON or numeric post-shutdown counter snapshot was supplied for this follow-up. The result is therefore recorded as user-confirmed runtime verification, without inventing additional counter values.
+
+The CPU build-memory counters are conservative estimates, not process working-set or physical VRAM measurements. Renderer byte counters are requested-buffer-size estimates, not driver-reported VRAM. The recorded 16m 34s run and the subsequent clean shutdown/repeat-cycle check satisfy the M4 runtime acceptance criteria.
+
+**M4 Status: COMPLETE — 2026-12-31.**
 ---
 
 ## 12. Milestone M5 — Physics geometry and synchronization
@@ -1181,12 +1241,16 @@ The following sequence defines the implementation backlog. Completed items are r
 | 6 | Add renderer cache/resource diagnostics | `RenderBackend.cs`, `SceneCollector.cs`, diagnostics | Cache growth and pending disposal are observable. | Complete — M3 |
 | 7 | Introduce explicit GPU mesh resource ownership | Renderer resource cache, GPU mesh-buffer implementation, mesh lifetime API | Shared resources release only after final owner and safe GPU completion. | 	Complete — M3 |
 | 8 | Tie `SceneCollector` bounds cache to mesh lifetime | `SceneCollector.cs`, Mesh types | CPU cache remains bounded during create/unload cycles. | 	Complete — M3 |
-| 9 | Make WheatField shutdown await active jobs | `WheatField.cs`, `Terrain.cs`, shutdown path | Dispose cannot race with active generation or disposed dependencies. | Planned |
-| 10 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. | Planned |
-| 11 | Make grounded detection gravity-relative | Narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. | Planned |
-| 12 | Centralize content root and package versions | `ModelLoader.cs`, shader paths, project files | Asset lookup and package policy are deterministic. | Planned |
-| 13 | Formalize frame phases and streaming commit boundary | Application loop, Terrain/WheatField integration | Physics and render observe changes at documented phases. | Planned |
-| 14 | Split renderer responsibilities | `RenderBackend.cs` and extracted owners | Responsibilities are separated without changing pass behavior. | Planned |
+| 9 | Make WheatField shutdown await active jobs and reserve temporary build memory | `WheatField.cs`, `Program.cs`, Game streaming tests | All jobs are cancelled/awaited; reservation states return to zero on completion, cancellation, and failure. | Complete — M4 |
+| 10 | Replace Terrain full-window rebuilds with stable visual chunks | `Terrain.cs`, Terrain streaming tests | Overlapping visual chunks retain Entity/Mesh identity; only entering/leaving groups are created/removed. | Complete — M4 |
+| 11 | Connect Terrain unload to M3 Mesh/GPU release | `Terrain.cs`, Core/Render lifecycle, Game tests | Removed chunks release Mesh references; pending GPU disposal remains fence-controlled. | Complete — M4 |
+| 12 | Separate Wheat placement, CPU seed generation, and specialized vertex encoding | `WheatPlacement.cs`, `WheatSeedGenerator.cs`, `WheatVertexEncoding.cs`, `WheatField.cs`, `Wheat.ves`, docs/tests | Same seed/settings produce identical placement and instance order; shader encoding is documented and tested. | Complete — M4 |
+| 13 | Run final streaming, resource-stability, cancellation, and shutdown verification | Demo runtime, diagnostics, performance logs | Automated tests cover stale-result rejection; target-machine runtime verification confirms bounded counts and drained GPU disposal. | Complete — M4; runtime verification recorded in §11.7 |
+| 14 | Introduce collider shapes independent of rendering | Physics Collider/API/object types | Primitive colliders work without `MeshRenderer`. | Planned — M5 |
+| 15 | Make grounded detection gravity-relative | Narrow-phase callbacks, Physics tests | Grounding works with configured gravity direction. | Planned — M5 |
+| 16 | Centralize content root and package versions | `ModelLoader.cs`, shader paths, project files | Asset lookup and package policy are deterministic. | Planned — M8 |
+| 17 | Formalize frame phases and streaming commit boundary | Application loop, Terrain/WheatField integration | Physics and render observe changes at documented phases. | Planned — M6 |
+| 18 | Split renderer responsibilities | `RenderBackend.cs` and extracted owners | Responsibilities are separated without changing pass behavior. | Planned — M7 |
 
 Do not skip directly to item 14 because it appears to be the most visible architectural refactor. The renderer cannot be split cleanly until its resource ownership is understood.
 
@@ -1291,11 +1355,11 @@ The following questions must be answered explicitly during implementation. They 
 
 ### Streaming
 
-- [ ] Is terrain sampling immutable during a chunk build?
-- [ ] What happens to completed results after their target chunk becomes obsolete?
-- [ ] Are memory budget estimates conservative enough to reserve before generation?
-- [ ] Which phase commits scene and collider changes?
-- [ ] What is the required shutdown order between streaming, physics, and rendering?
+- [x] Is terrain sampling immutable during a chunk build? **Resolved for the current generator:** `Terrain.GetHeight()` evaluates deterministic height from the immutable terrain configuration/seed and does not mutate chunk collections. The Terrain owner remains alive until WheatField workers have completed.
+- [x] What happens to completed results after their target becomes obsolete? **Resolved:** obsolete PlantSeeds work is cancelled or discarded when the target moves beyond `StreamingUpdateDistance`; FarCover results are committed only when their requested chunk still matches the current target.
+- [ ] Are memory budget estimates conservative enough to bound actual temporary allocations? **Partially resolved:** reservations cover the known list/array growth and FarCover arrays before allocation, but the values remain CPU estimates, not measured process working set. Runtime diagnostics validate the configured accounting limits; they do not measure process working set or physical VRAM.
+- [ ] Which phase commits Scene and collider changes? **Deferred to M6:** current commits happen synchronously from the Scene-owning application update path; the formal frame/physics visibility boundary is not yet documented.
+- [x] What is the required shutdown order? **Resolved for the current demo:** WheatField shutdown/cancellation/await completes before Terrain disposal; renderer/GPU resources remain owned by the M3 backend lifecycle.
 
 ### Physics
 
@@ -1353,17 +1417,19 @@ The stabilization effort is complete when the following conditions are satisfied
 - [x] GPU destruction is deferred until the last-use submission fence completes.
 - [x] CPU bounds metadata is evicted with the final mesh reference.
 - [x] Renderer diagnostics expose live and pending resources.
-- [x] Long streaming sessions do not create unbounded renderer cache growth (target-machine runtime verification pending).
-- [ ] Shader/material ABI and transparency limitations are documented.
+- [x] Long streaming sessions do not create unbounded renderer cache growth (target-machine resource-stability verification recorded in §10.7).
+- [ ] Shader/material descriptor ABI and transparency limitations are documented.
+- [x] The Wheat-specific normal-magnitude vertex convention and matching shader decode are documented; this does not complete the general shader/material ABI task.
 
 ### Streaming and asynchronous work
 
-- [ ] Terrain updates only newly required chunks when the active window moves.
-- [ ] Streamed chunk unload releases associated renderer resources.
-- [ ] WheatField shutdown cancels and awaits outstanding work.
-- [ ] Background jobs cannot mutate a disposed scene or access disposed dependencies.
-- [ ] In-flight memory budgets are reserved and released correctly.
-- [ ] LOD settings have real, tested behavior.
+- [x] Terrain updates only newly required chunks when the active window moves (automated regression coverage; target runtime stress is recorded in §11.7).
+- [x] Streamed chunk unload releases associated Mesh references through M3 (GPU retirement runtime stress is recorded in §11.7).
+- [x] WheatField shutdown cancels and awaits outstanding work (automated lifecycle coverage).
+- [x] Background jobs cannot mutate a disposed Scene or access disposed Terrain dependencies (automated lifecycle coverage).
+- [x] In-flight memory budgets are reserved and released correctly (automated state/deferral coverage).
+- [x] Run the LOD/placement regression tests; `TransitionHysteresis` is confirmed absent from the current API and the existing `LodUpdateDistance` behavior is documented (335/335 tests passed).
+- [x] Active-worker shutdown and repeat-cycle runtime checks are complete; the results are recorded in §11.7.
 
 ### Physics
 
@@ -1395,13 +1461,12 @@ The initial stabilization milestones are complete:
 - M1 fixed the mathematics correctness issue and documented the engine's coordinate and matrix conventions.
 - M2 established exception-safe Core lifecycle semantics, structural mutation rules, regression coverage, and lifecycle documentation.
 - M3 established explicit resource ownership, GPU resource lifetime management, deferred disposal, bounds-cache eviction, diagnostics, and runtime verification.
+- M4 established incremental Terrain streaming, bounded WheatField generation accounting, deterministic placement/LOD generation, safe cancellation and awaited shutdown, automated regression coverage, and target-machine runtime verification. The reported regression run passed **335/335** tests; the runtime traversal and subsequent clean shutdown/repeat-cycle confirmation are recorded in §11.7.
 
-The next milestone is **M4 — Streaming, asynchronous generation, and shutdown**.
-
-With resource ownership established, M4 can focus on making Terrain and WheatField streaming, asynchronous generation, and shutdown reliable. M5 addresses independent physics collision shapes and gravity-consistent grounding. M6 formalizes the update phases through which these systems exchange changes. M7 then evaluates renderer responsibility boundaries using the ownership model established by M3.
+M5 is the next implementation milestone and addresses independent physics collision shapes and gravity-consistent grounding. M6 formalizes the update phases through which these systems exchange changes. M7 then evaluates renderer responsibility boundaries using the ownership model established by M3.
 
 The guiding principle remains:
 
 > Stabilize ownership, lifecycle, and update boundaries before adding more engine features.
 
-Veonex should remain a focused engine whose architecture is justified by its actual requirements. This plan is intended to make its existing capabilities dependable and its next steps deliberate—not to turn the project into a framework for every feature an engine might someday contain.
+Veonex should remain a focused engine whose architecture is justified by its actual requirements. This plan is intended to make its existing capabilities dependable and its next steps deliberate—not to turn the project into a framework for every feature an engine might someday contain.iberate—not to turn the project into a framework for every feature an engine might someday contain.deliberate—not to turn the project into a framework for every feature an engine might someday contain.

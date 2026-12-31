@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using Veonex.Core;
 using Veonex.Mathematics;
 using Veonex.Physics;
@@ -6,7 +7,8 @@ namespace Veonex.Game;
 
 /// <summary>
 /// Streams an endless rolling-hills terrain.
-/// Rendering uses one combined mesh, while collision uses small hidden mesh chunks.
+/// Visual meshes use stable, world-aligned groups of logical segments;
+/// collision uses one smaller hidden mesh per logical segment.
 /// </summary>
 public sealed class Terrain : IDisposable
 {
@@ -28,9 +30,9 @@ public sealed class Terrain : IDisposable
 	private readonly string _entityPrefix;
 	private readonly double _textureRepeat;
 	private readonly ulong _seed;
+	private readonly Dictionary<VisualChunkCoordinate, Entity> _visualChunks = [];
 	private readonly Dictionary<ChunkCoordinate, Entity> _collisionChunks = [];
 
-	private Entity? _renderEntity;
 	private ChunkCoordinate _lastCenter;
 	private bool _hasCenter;
 	private bool _disposed;
@@ -47,6 +49,9 @@ public sealed class Terrain : IDisposable
 	/// <summary>Logical segment radius around the target, in each direction.</summary>
 	public int RenderDistance { get; }
 
+	/// <summary>Number of logical segments covered by one visual mesh edge.</summary>
+	public int VisualChunkSegmentSpan { get; }
+
 	/// <summary>Vertical offset applied to the generated terrain.</summary>
 	public double BaseHeight { get; }
 
@@ -56,8 +61,11 @@ public sealed class Terrain : IDisposable
 	/// <summary>Number of currently loaded collision chunks.</summary>
 	public int LoadedChunkCount => _collisionChunks.Count;
 
-	/// <summary>Number of visible terrain render entities. This is zero or one.</summary>
-	public int RenderObjectCount => _renderEntity is null ? 0 : 1;
+	/// <summary>Number of currently loaded visual mesh chunks.</summary>
+	public int LoadedVisualChunkCount => _visualChunks.Count;
+
+	/// <summary>Number of visible terrain render entities.</summary>
+	public int RenderObjectCount => _visualChunks.Count;
 
 	/// <summary>Number of collision-only entities. Their renderers are hidden.</summary>
 	public int CollisionObjectCount => _collisionChunks.Count;
@@ -101,8 +109,12 @@ public sealed class Terrain : IDisposable
 		if (!double.IsFinite(collisionQuality) || collisionQuality <= 0.0 || collisionQuality > 1.0)
 			throw new ArgumentOutOfRangeException(nameof(collisionQuality));
 
-		long diameter = renderDistance * 2L + 1L;
-		long totalCells = checked(diameter * resolution);
+		long diameter = checked(renderDistance * 2L + 1L);
+		int visualChunkSegmentSpan = GetVisualChunkSegmentSpan(diameter);
+		long maximumAlignedSegmentCount = checked(
+			((diameter + 2L * visualChunkSegmentSpan - 2L) / visualChunkSegmentSpan) *
+			visualChunkSegmentSpan);
+		long totalCells = checked(maximumAlignedSegmentCount * resolution);
 		long vertexSide = checked(totalCells + 1L);
 		long vertexCount = checked(vertexSide * vertexSide);
 
@@ -110,8 +122,8 @@ public sealed class Terrain : IDisposable
 		{
 			throw new ArgumentOutOfRangeException(
 				nameof(renderDistance),
-				$"The selected terrain settings require {vertexCount:N0} visual vertices. " +
-				$"The current limit is {MaximumVertexCount:N0}.");
+				$"The selected terrain settings require up to {vertexCount:N0} visual vertices " +
+				$"after visual chunk alignment. The current limit is {MaximumVertexCount:N0}.");
 		}
 
 		_scene = scene;
@@ -120,6 +132,7 @@ public sealed class Terrain : IDisposable
 		Resolution = resolution;
 		CollisionResolution = collisionResolution;
 		RenderDistance = renderDistance;
+		VisualChunkSegmentSpan = visualChunkSegmentSpan;
 		_textureRepeat = textureRepeat;
 		BaseHeight = baseHeight;
 		_seed = seed;
@@ -128,8 +141,8 @@ public sealed class Terrain : IDisposable
 	}
 
 	/// <summary>
-	/// Updates the streamed terrain when the target enters another logical segment.
-	/// The visible mesh is rebuilt as one mesh; only newly entered collision chunks are created.
+	/// Updates the terrain when the target enters another logical segment.
+	/// Newly required visual and collision geometry is created before obsolete chunks are removed.
 	/// </summary>
 	public void Update(DVector3 targetPosition)
 	{
@@ -149,47 +162,38 @@ public sealed class Terrain : IDisposable
 		if (_hasCenter && center == _lastCenter)
 			return;
 
-		Mesh visualMesh = BuildGridMesh(
-			checked(center.X - RenderDistance) * ChunkSize,
-			checked(center.Z - RenderDistance) * ChunkSize,
-			checked((RenderDistance * 2 + 1) * Resolution),
-			Resolution,
-			$"TerrainVisual_{center.X}_{center.Z}");
-
-		Entity? nextRenderEntity = null;
+		List<VisualChunkCoordinate> newlyCreatedVisualChunks = [];
 		List<ChunkCoordinate> newlyCreatedCollisionChunks = [];
 
 		try
 		{
-			nextRenderEntity = CreateRenderEntity(visualMesh, center);
+			CreateMissingVisualChunks(center, newlyCreatedVisualChunks);
 			CreateMissingCollisionChunks(center, newlyCreatedCollisionChunks);
 		}
-		catch
+		catch (Exception creationException)
 		{
-			if (nextRenderEntity is not null)
-				_scene.Remove(nextRenderEntity);
+			List<Exception> failures = [creationException];
+			RollbackVisualChunks(newlyCreatedVisualChunks, failures);
+			RollbackCollisionChunks(newlyCreatedCollisionChunks, failures);
 
-			foreach (ChunkCoordinate coordinate in newlyCreatedCollisionChunks)
-			{
-				if (_collisionChunks.TryGetValue(coordinate, out Entity? entity))
-				{
-					_scene.Remove(entity);
-					_collisionChunks.Remove(coordinate);
-				}
-			}
+			if (failures.Count == 1)
+				throw;
 
-			throw;
+			ThrowFailures(
+				"Terrain chunk creation failed and rollback encountered additional errors.",
+				failures);
 		}
 
-		Entity? previousRenderEntity = _renderEntity;
-		_renderEntity = nextRenderEntity;
 		_lastCenter = center;
 		_hasCenter = true;
 
-		if (previousRenderEntity is not null)
-			_scene.Remove(previousRenderEntity);
+		List<Exception> cleanupFailures = [];
+		RemoveDistantVisualChunks(center, cleanupFailures);
+		RemoveDistantCollisionChunks(center, cleanupFailures);
 
-		RemoveDistantCollisionChunks(center);
+		ThrowFailures(
+			"One or more obsolete terrain chunks failed during removal.",
+			cleanupFailures);
 	}
 
 	/// <summary>Returns the deterministic world-space terrain height at the supplied X/Z.</summary>
@@ -206,46 +210,85 @@ public sealed class Terrain : IDisposable
 		return EvaluateHeight(worldX, worldZ, null);
 	}
 
-	/// <summary>Removes the visible terrain and all collision chunks owned by this instance.</summary>
+	/// <summary>Removes all visual and collision chunks owned by this instance.</summary>
 	public void Dispose()
 	{
 		if (_disposed)
 			return;
 
-		if (_renderEntity is not null)
-			_scene.Remove(_renderEntity);
+		List<Exception> failures = [];
 
-		foreach (Entity entity in _collisionChunks.Values)
-			_scene.Remove(entity);
+		foreach ((VisualChunkCoordinate coordinate, Entity entity) in _visualChunks.ToArray())
+		{
+			TryRemoveEntity(entity, failures);
+			if (!_scene.Entities.Contains(entity))
+				_visualChunks.Remove(coordinate);
+		}
 
-		_collisionChunks.Clear();
-		_renderEntity = null;
-		_disposed = true;
+		foreach ((ChunkCoordinate coordinate, Entity entity) in _collisionChunks.ToArray())
+		{
+			TryRemoveEntity(entity, failures);
+			if (!_scene.Entities.Contains(entity))
+				_collisionChunks.Remove(coordinate);
+		}
+
+		if (_visualChunks.Count == 0 && _collisionChunks.Count == 0)
+			_disposed = true;
+
+		ThrowFailures(
+			"One or more terrain entities failed during disposal.",
+			failures);
 	}
 
-	private Entity CreateRenderEntity(Mesh mesh, ChunkCoordinate center)
+	private void CreateMissingVisualChunks(
+		ChunkCoordinate center,
+		List<VisualChunkCoordinate> newlyCreated)
 	{
-		Entity entity = _scene.Add($"{_entityPrefix}_Render_{center.X}_{center.Z}");
+		(long minX, long maxX, long minZ, long maxZ) = GetVisualChunkRange(center);
 
-		try
+		for (long chunkZ = minZ; ; chunkZ++)
 		{
-			Transform transform = entity.Add<Transform>();
-			transform.Position = new DVector3(
-				checked(center.X - RenderDistance) * ChunkSize,
-				0.0,
-				checked(center.Z - RenderDistance) * ChunkSize);
+			for (long chunkX = minX; ; chunkX++)
+			{
+				VisualChunkCoordinate coordinate = new(chunkX, chunkZ);
+				if (!_visualChunks.ContainsKey(coordinate))
+				{
+					Entity entity = CreateVisualChunk(coordinate);
+					bool tracked = false;
 
-			MeshRenderer renderer = entity.Add<MeshRenderer>();
-			renderer.Mesh = mesh;
-			renderer.Material = _material;
-			renderer.Visible = true;
+					try
+					{
+						_visualChunks.Add(coordinate, entity);
+						tracked = true;
+						newlyCreated.Add(coordinate);
+					}
+					catch (Exception exception)
+					{
+						if (tracked)
+							_visualChunks.Remove(coordinate);
 
-			return entity;
-		}
-		catch
-		{
-			_scene.Remove(entity);
-			throw;
+						try
+						{
+							_scene.Remove(entity);
+						}
+						catch (Exception cleanupException)
+						{
+							throw new AggregateException(
+								$"Failed to track visual terrain chunk {coordinate} and then remove its Entity.",
+								exception,
+								cleanupException);
+						}
+
+						throw;
+					}
+				}
+
+				if (chunkX == maxX)
+					break;
+			}
+
+			if (chunkZ == maxZ)
+				break;
 		}
 	}
 
@@ -253,23 +296,79 @@ public sealed class Terrain : IDisposable
 		ChunkCoordinate center,
 		List<ChunkCoordinate> newlyCreated)
 	{
-		for (int offsetZ = -RenderDistance; offsetZ <= RenderDistance; offsetZ++)
+		long minX = checked(center.X - RenderDistance);
+		long maxX = checked(center.X + RenderDistance);
+		long minZ = checked(center.Z - RenderDistance);
+		long maxZ = checked(center.Z + RenderDistance);
+
+		for (long chunkZ = minZ; ; chunkZ++)
 		{
-			long chunkZ = checked(center.Z + offsetZ);
-
-			for (int offsetX = -RenderDistance; offsetX <= RenderDistance; offsetX++)
+			for (long chunkX = minX; ; chunkX++)
 			{
-				long chunkX = checked(center.X + offsetX);
 				ChunkCoordinate coordinate = new(chunkX, chunkZ);
+				if (!_collisionChunks.ContainsKey(coordinate))
+				{
+					Entity entity = CreateCollisionChunk(coordinate);
+					bool tracked = false;
 
-				if (_collisionChunks.ContainsKey(coordinate))
-					continue;
+					try
+					{
+						_collisionChunks.Add(coordinate, entity);
+						tracked = true;
+						newlyCreated.Add(coordinate);
+					}
+					catch (Exception exception)
+					{
+						if (tracked)
+							_collisionChunks.Remove(coordinate);
 
-				Entity entity = CreateCollisionChunk(coordinate);
-				_collisionChunks.Add(coordinate, entity);
-				newlyCreated.Add(coordinate);
+						try
+						{
+							_scene.Remove(entity);
+						}
+						catch (Exception cleanupException)
+						{
+							throw new AggregateException(
+								$"Failed to track collision terrain chunk {coordinate} and then remove its Entity.",
+								exception,
+								cleanupException);
+						}
+
+						throw;
+					}
+				}
+
+				if (chunkX == maxX)
+					break;
 			}
+
+			if (chunkZ == maxZ)
+				break;
 		}
+	}
+
+	private Entity CreateVisualChunk(VisualChunkCoordinate coordinate)
+	{
+		long firstSegmentX = checked(coordinate.X * VisualChunkSegmentSpan);
+		long firstSegmentZ = checked(coordinate.Z * VisualChunkSegmentSpan);
+		double originX = firstSegmentX * ChunkSize;
+		double originZ = firstSegmentZ * ChunkSize;
+		int cellsPerEdge = checked(VisualChunkSegmentSpan * Resolution);
+
+		Mesh mesh = BuildGridMesh(
+			originX,
+			originZ,
+			cellsPerEdge,
+			Resolution,
+			$"TerrainVisual_{coordinate.X}_{coordinate.Z}");
+
+		return CreateMeshEntity(
+			mesh,
+			$"{_entityPrefix}_Visual_{coordinate.X}_{coordinate.Z}",
+			originX,
+			originZ,
+			visible: true,
+			createCollider: false);
 	}
 
 	private Entity CreateCollisionChunk(ChunkCoordinate coordinate)
@@ -284,52 +383,189 @@ public sealed class Terrain : IDisposable
 			CollisionResolution,
 			$"TerrainCollision_{coordinate.X}_{coordinate.Z}");
 
-		Entity entity = _scene.Add(
-			$"{_entityPrefix}_Collision_{coordinate.X}_{coordinate.Z}");
+		return CreateMeshEntity(
+			collisionMesh,
+			$"{_entityPrefix}_Collision_{coordinate.X}_{coordinate.Z}",
+			originX,
+			originZ,
+			visible: false,
+			createCollider: true);
+	}
+
+	private Entity CreateMeshEntity(
+		Mesh mesh,
+		string entityName,
+		double originX,
+		double originZ,
+		bool visible,
+		bool createCollider)
+	{
+		Entity entity = _scene.Add(entityName);
 
 		try
 		{
 			Transform transform = entity.Add<Transform>();
 			transform.Position = new DVector3(originX, 0.0, originZ);
 
-			// Collider currently obtains its source geometry from MeshRenderer.MeshData.
-			// Keep this renderer hidden so collision chunks do not add visible draw calls.
 			MeshRenderer renderer = entity.Add<MeshRenderer>();
-			renderer.Mesh = collisionMesh;
+			renderer.Mesh = mesh;
 			renderer.Material = _material;
-			renderer.Visible = false;
+			renderer.Visible = visible;
 
-			Collider collider = entity.Add<Collider>();
-			collider.SimpleGeometry = false;
-			collider.CollisionQuality = CollisionQuality;
+			if (createCollider)
+			{
+				Collider collider = entity.Add<Collider>();
+				collider.SimpleGeometry = false;
+				collider.CollisionQuality = CollisionQuality;
+			}
 
 			return entity;
 		}
-		catch
+		catch (Exception creationException)
 		{
-			_scene.Remove(entity);
+			try
+			{
+				_scene.Remove(entity);
+			}
+			catch (Exception cleanupException)
+			{
+				throw new AggregateException(
+					$"Terrain Entity '{entityName}' creation failed and partial cleanup also failed.",
+					creationException,
+					cleanupException);
+			}
+
 			throw;
 		}
 	}
 
-	private void RemoveDistantCollisionChunks(ChunkCoordinate center)
+	private void RollbackVisualChunks(
+		List<VisualChunkCoordinate> newlyCreated,
+		List<Exception> failures)
 	{
+		for (int i = newlyCreated.Count - 1; i >= 0; i--)
+		{
+			VisualChunkCoordinate coordinate = newlyCreated[i];
+			if (_visualChunks.Remove(coordinate, out Entity? entity))
+				TryRemoveEntity(entity, failures);
+		}
+	}
+
+	private void RollbackCollisionChunks(
+		List<ChunkCoordinate> newlyCreated,
+		List<Exception> failures)
+	{
+		for (int i = newlyCreated.Count - 1; i >= 0; i--)
+		{
+			ChunkCoordinate coordinate = newlyCreated[i];
+			if (_collisionChunks.Remove(coordinate, out Entity? entity))
+				TryRemoveEntity(entity, failures);
+		}
+	}
+
+	private void RemoveDistantVisualChunks(
+		ChunkCoordinate center,
+		List<Exception> failures)
+	{
+		(long minX, long maxX, long minZ, long maxZ) = GetVisualChunkRange(center);
+		List<VisualChunkCoordinate> obsolete = [];
+
+		foreach (VisualChunkCoordinate coordinate in _visualChunks.Keys)
+		{
+			if (coordinate.X < minX || coordinate.X > maxX ||
+				coordinate.Z < minZ || coordinate.Z > maxZ)
+			{
+				obsolete.Add(coordinate);
+			}
+		}
+
+		foreach (VisualChunkCoordinate coordinate in obsolete)
+		{
+			if (_visualChunks.Remove(coordinate, out Entity? entity))
+				TryRemoveEntity(entity, failures);
+		}
+	}
+
+	private void RemoveDistantCollisionChunks(
+		ChunkCoordinate center,
+		List<Exception> failures)
+	{
+		long minX = checked(center.X - RenderDistance);
+		long maxX = checked(center.X + RenderDistance);
+		long minZ = checked(center.Z - RenderDistance);
+		long maxZ = checked(center.Z + RenderDistance);
 		List<ChunkCoordinate> obsolete = [];
 
 		foreach (ChunkCoordinate coordinate in _collisionChunks.Keys)
 		{
-			long distanceX = Math.Abs(coordinate.X - center.X);
-			long distanceZ = Math.Abs(coordinate.Z - center.Z);
-
-			if (distanceX > RenderDistance || distanceZ > RenderDistance)
+			if (coordinate.X < minX || coordinate.X > maxX ||
+				coordinate.Z < minZ || coordinate.Z > maxZ)
+			{
 				obsolete.Add(coordinate);
+			}
 		}
 
 		foreach (ChunkCoordinate coordinate in obsolete)
 		{
-			_scene.Remove(_collisionChunks[coordinate]);
-			_collisionChunks.Remove(coordinate);
+			if (_collisionChunks.Remove(coordinate, out Entity? entity))
+				TryRemoveEntity(entity, failures);
 		}
+	}
+
+	private void TryRemoveEntity(Entity entity, List<Exception> failures)
+	{
+		try
+		{
+			_scene.Remove(entity);
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+	}
+
+	private static void ThrowFailures(string message, List<Exception> failures)
+	{
+		if (failures.Count == 0)
+			return;
+
+		if (failures.Count == 1)
+			ExceptionDispatchInfo.Capture(failures[0]).Throw();
+
+		throw new AggregateException(message, failures);
+	}
+
+	private (long MinX, long MaxX, long MinZ, long MaxZ) GetVisualChunkRange(
+		ChunkCoordinate center)
+	{
+		long minSegmentX = checked(center.X - RenderDistance);
+		long maxSegmentX = checked(center.X + RenderDistance);
+		long minSegmentZ = checked(center.Z - RenderDistance);
+		long maxSegmentZ = checked(center.Z + RenderDistance);
+
+		return (
+			FloorDivide(minSegmentX, VisualChunkSegmentSpan),
+			FloorDivide(maxSegmentX, VisualChunkSegmentSpan),
+			FloorDivide(minSegmentZ, VisualChunkSegmentSpan),
+			FloorDivide(maxSegmentZ, VisualChunkSegmentSpan));
+	}
+
+	private static int GetVisualChunkSegmentSpan(long visibleSegmentDiameter)
+	{
+		if (visibleSegmentDiameter >= 12)
+			return 4;
+
+		if (visibleSegmentDiameter >= 5)
+			return 2;
+
+		return 1;
+	}
+
+	private static long FloorDivide(long value, int divisor)
+	{
+		long quotient = value / divisor;
+		long remainder = value % divisor;
+		return remainder < 0 ? checked(quotient - 1L) : quotient;
 	}
 
 	private Mesh BuildGridMesh(
@@ -562,6 +798,7 @@ public sealed class Terrain : IDisposable
 	}
 
 	private readonly record struct ChunkCoordinate(long X, long Z);
+	private readonly record struct VisualChunkCoordinate(long X, long Z);
 	private readonly record struct Hill(double CenterX, double CenterZ, double Radius, double Height);
 
 	private sealed class HillGrid

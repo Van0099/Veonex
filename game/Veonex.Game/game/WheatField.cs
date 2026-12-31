@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Veonex.Core;
@@ -51,6 +52,13 @@ public sealed class WheatFieldSettings
 	/// <summary>Hard cap for active plant instances across every LOD.</summary>
 	public int MaximumPlantCount { get; init; } = 180_000;
 
+	/// <summary>
+	/// Maximum estimated CPU memory reserved by background generation and completed
+	/// results waiting for the scene thread. Committed plant/far-cover geometry is
+	/// reported separately and is not included in this temporary build budget.
+	/// </summary>
+	public long MaximumBackgroundBuildBytes { get; init; } = 256L * 1024L * 1024L;
+
 	/// <summary>Whether the vegetation contributes to the directional shadow map. Disabled by default for low-cost foliage rendering.</summary>
 	public bool CastShadows { get; init; }
 
@@ -73,34 +81,32 @@ public sealed class WheatFieldSettings
 /// The spacing lattice is only a deterministic placement index; it is not a render chunk system.
 /// Call UpdateStreaming from the scene thread before RenderFrame.
 /// </summary>
-public sealed class WheatField : IDisposable
+public sealed class WheatField : IDisposable, IAsyncDisposable
 {
 	private const int HardMaximumLodCount = 8;
 	private const int HardMaximumFarCoverVertexCount = 1_048_576;
 	private const int HardMaximumPlantCount = 1_000_000;
-	private const double DegreesToRadians = Math.PI / 180.0;
 	private const int EstimatedInstanceGpuBytes = 112;
 	private const int EstimatedInstanceCpuBytes = 40;
+	private const long EstimatedPlantSeedBytes = 48;
+	private const long EstimatedArrayOverheadBytes = 64;
+	private const long EstimatedBuildObjectOverheadBytes = 4_096;
 
-	private const ulong PositionXSalt = 0xA24BAED4963EE407UL;
-	private const ulong PositionZSalt = 0x9FB21C651E98DF25UL;
-	private const ulong RotationSalt = 0xC13FA9A902A6328FUL;
-	private const ulong ScaleSalt = 0x91E10DA5C79E7B1DUL;
-	private const ulong EmptyCellSalt = 0xDB4F0B9175AE2165UL;
-	private const ulong LodDensitySalt = 0xB7E151628AED2A6BUL;
 
 	private readonly Scene _scene;
 	private readonly Terrain _terrain;
 	private readonly WheatFieldSettings _settings;
 	private readonly LodDefinition[] _lods;
+	private readonly WheatPlacement _placement;
 	private readonly MultiMeshRenderer _multiMeshRenderer;
 	private readonly Entity _fieldEntity;
 	private readonly Material? _farMaterial;
 	private readonly string _entityPrefix;
 	private readonly int _farResolution;
 	private readonly int[] _lodPlantCounts;
-	private readonly Dictionary<CellCoordinate, PlantRecord> _plants = new();
-	private readonly List<CellCoordinate> _removeScratch = new(1_024);
+	private readonly Dictionary<WheatCellCoordinate, PlantRecord> _plants = new();
+	private readonly List<WheatCellCoordinate> _removeScratch = new(1_024);
+	private readonly object _disposeSync = new();
 
 	private double _lodCenterX;
 	private double _lodCenterZ;
@@ -114,11 +120,12 @@ public sealed class WheatField : IDisposable
 	private double _pruneCenterZ;
 	private bool _hasPruneCenter;
 
-	private Task<PlantSeed[]?>? _plantBuildTask;
+	private Task<WheatPlantSeed[]?>? _plantBuildTask;
 	private CancellationTokenSource? _plantBuildCancellation;
+	private BuildMemoryReservation? _plantBuildReservation;
 	private double _plantBuildCenterX;
 	private double _plantBuildCenterZ;
-	private PlantSeed[]? _pendingPlantSeeds;
+	private WheatPlantSeed[]? _pendingPlantSeeds;
 	private int _pendingPlantSeedIndex;
 
 	private Entity? _farCoverEntity;
@@ -132,10 +139,17 @@ public sealed class WheatField : IDisposable
 
 	private Task<FarCoverBuildResult?>? _farCoverBuildTask;
 	private CancellationTokenSource? _farCoverBuildCancellation;
+	private BuildMemoryReservation? _farCoverBuildReservation;
 	private long _farCoverBuildCenterX;
 	private long _farCoverBuildCenterZ;
 
 	private bool _disposed;
+	private Task? _disposeTask;
+
+	private long _reservedBuildBytes;
+	private long _inFlightBuildBytes;
+	private long _pendingBuildBytes;
+	private long _pendingReleaseBuildBytes;
 
 	public int PlantCount => _plants.Count;
 
@@ -170,9 +184,31 @@ public sealed class WheatField : IDisposable
 	public long EstimatedGpuGeometryBytes =>
 		checked((long)PlantCount * EstimatedInstanceGpuBytes + _farCoverGpuBytes + _sourceGpuBytes);
 
-	/// <summary>One active worker for instance placement and an optional far-cover worker.</summary>
+	/// <summary>Number of worker tasks whose result has not yet been consumed by the scene thread.</summary>
 	public int ActiveBuildCount =>
 		(_plantBuildTask is null ? 0 : 1) + (_farCoverBuildTask is null ? 0 : 1);
+
+	/// <summary>Number of build jobs still holding an in-flight or pending-release reservation.</summary>
+	public int InFlightBuildCount => ActiveBuildCount;
+
+	/// <summary>Budget reserved for work accepted but not yet started.</summary>
+	public long ReservedBuildBytes => _reservedBuildBytes;
+
+	/// <summary>Estimated temporary CPU bytes retained by worker tasks until their results are consumed.</summary>
+	public long InFlightBuildBytes => _inFlightBuildBytes;
+
+	/// <summary>Estimated CPU bytes held by completed results awaiting scene-thread commit.</summary>
+	public long PendingBuildBytes => _pendingBuildBytes;
+
+	/// <summary>Estimated CPU bytes retained by cancelled workers until they finish.</summary>
+	public long PendingReleaseBuildBytes => _pendingReleaseBuildBytes;
+
+	/// <summary>Configured upper bound for temporary background-build memory.</summary>
+	public long MaximumBackgroundBuildBytes => _settings.MaximumBackgroundBuildBytes;
+
+	/// <summary>Total temporary build memory currently charged against the configured budget.</summary>
+	public long AccountedBuildBytes => checked(
+		_reservedBuildBytes + _inFlightBuildBytes + _pendingBuildBytes + _pendingReleaseBuildBytes);
 
 	private readonly long _sourceCpuBytes;
 	private readonly long _sourceGpuBytes;
@@ -198,6 +234,10 @@ public sealed class WheatField : IDisposable
 
 		ValidateSettings(_settings);
 		_lods = CreateLodDefinitions(meshes, material, _settings, out long sourceCpuBytes, out long sourceGpuBytes);
+		WheatPlacementLod[] placementLods = new WheatPlacementLod[_lods.Length];
+		for (int i = 0; i < _lods.Length; i++)
+			placementLods[i] = new WheatPlacementLod(_lods[i].StartDistance, _lods[i].Density);
+		_placement = new WheatPlacement(_settings, placementLods);
 		_sourceCpuBytes = sourceCpuBytes;
 		_sourceGpuBytes = sourceGpuBytes;
 
@@ -205,10 +245,11 @@ public sealed class WheatField : IDisposable
 		VerticesPerPlant = _lods[0].VerticesPerPlant;
 		TrianglesPerPlant = _lods[0].TrianglesPerPlant;
 		_lodPlantCounts = new int[_lods.Length];
-		_plants.EnsureCapacity(_settings.MaximumPlantCount);
 		_farResolution = _settings.FarCoverResolution > 0
 			? _settings.FarCoverResolution
 			: terrain.Resolution;
+		ValidateBuildMemorySettings();
+		_plants.EnsureCapacity(_settings.MaximumPlantCount);
 		_farMaterial = _settings.EnableFarCover
 			? _settings.FarMaterial ?? new Material("WheatFieldFarMaterial", "Basic", _settings.FarColor)
 			: null;
@@ -258,6 +299,7 @@ public sealed class WheatField : IDisposable
 		if (!_hasLodCenter)
 			UpdateLodCenter(targetPosition.X, targetPosition.Z);
 
+		CancelObsoletePlantBuild(targetPosition.X, targetPosition.Z);
 		ProcessPlantBuild();
 		bool hadPendingSeeds = _pendingPlantSeeds is not null;
 		CommitPendingPlantSeeds(targetPosition.X, targetPosition.Z);
@@ -285,27 +327,76 @@ public sealed class WheatField : IDisposable
 			throw new ObjectDisposedException(nameof(WheatField));
 	}
 
-	public void Dispose()
+	private void CancelObsoletePlantBuild(double targetX, double targetZ)
+	{
+		if (_plantBuildTask is null && _pendingPlantSeeds is null)
+			return;
+
+		double dx = targetX - _plantBuildCenterX;
+		double dz = targetZ - _plantBuildCenterZ;
+		double threshold = _settings.StreamingUpdateDistance;
+		if (dx * dx + dz * dz < threshold * threshold)
+			return;
+
+		if (_plantBuildTask is not null && _plantBuildCancellation is not null)
+			CancelWorker(_plantBuildCancellation, _plantBuildReservation);
+		if (_pendingPlantSeeds is not null)
+			DiscardPendingPlantSeeds();
+	}
+
+	/// <summary>
+	/// Stops new work, cancels and awaits every worker, then releases scene-owned
+	/// entities. Call from the scene-owning thread. The synchronous scene cleanup
+	/// is performed before the first asynchronous wait so no worker can commit to
+	/// the Scene and no continuation needs to mutate it from another thread.
+	/// </summary>
+	public ValueTask DisposeAsync()
+	{
+		lock (_disposeSync)
+		{
+			Task disposeTask = _disposeTask ??= DisposeAsyncCore();
+			return new ValueTask(disposeTask);
+		}
+	}
+
+	/// <summary>
+	/// Synchronously completes the same shutdown contract and keeps the caller on
+	/// the Scene-owning thread for subsequent resource teardown. This blocks until
+	/// all background workers have stopped.
+	/// </summary>
+	public void Dispose() => DisposeAsync().AsTask().GetAwaiter().GetResult();
+
+	private async Task DisposeAsyncCore()
 	{
 		if (_disposed)
 			return;
 
 		_disposed = true;
-		CancelWorker(_plantBuildTask, _plantBuildCancellation);
-		CancelWorker(_farCoverBuildTask, _farCoverBuildCancellation);
 
-		_plantBuildTask = null;
-		_plantBuildCancellation = null;
-		_farCoverBuildTask = null;
-		_farCoverBuildCancellation = null;
-		_pendingPlantSeeds = null;
-		_pendingPlantSeedIndex = 0;
+		Task<WheatPlantSeed[]?>? plantTask = _plantBuildTask;
+		CancellationTokenSource? plantCancellation = _plantBuildCancellation;
+		BuildMemoryReservation? plantReservation = _plantBuildReservation;
 
-		if (_farCoverEntity is not null)
-			_scene.Remove(_farCoverEntity);
+		Task<FarCoverBuildResult?>? farCoverTask = _farCoverBuildTask;
+		CancellationTokenSource? farCoverCancellation = _farCoverBuildCancellation;
+		BuildMemoryReservation? farCoverReservation = _farCoverBuildReservation;
+
+		List<Exception> failures = [];
+		TryCancelWorker(plantCancellation, plantReservation, failures);
+		TryCancelWorker(farCoverCancellation, farCoverReservation, failures);
+		try
+		{
+			DiscardPendingPlantSeeds();
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+
+		TryRemoveEntity(_farCoverEntity, failures);
 		_farCoverEntity = null;
+		TryRemoveEntity(_fieldEntity, failures);
 
-		_scene.Remove(_fieldEntity);
 		_plants.Clear();
 		Array.Clear(_lodPlantCounts, 0, _lodPlantCounts.Length);
 		_removeScratch.Clear();
@@ -313,23 +404,118 @@ public sealed class WheatField : IDisposable
 		_farCoverTriangleCount = 0;
 		_farCoverCpuBytes = 0;
 		_farCoverGpuBytes = 0;
+
+		List<Task> workers = [];
+		if (plantTask is not null)
+			workers.Add(plantTask);
+		if (farCoverTask is not null)
+			workers.Add(farCoverTask);
+
+		if (workers.Count > 0)
+		{
+			try
+			{
+				await Task.WhenAll(workers).ConfigureAwait(false);
+			}
+			catch
+			{
+				// Every worker is observed below so multiple failures are not lost.
+			}
+		}
+
+		CollectWorkerFailure(plantTask, failures);
+		CollectWorkerFailure(farCoverTask, failures);
+
+		TryReleaseBuildReservation(plantReservation, failures);
+		TryReleaseBuildReservation(farCoverReservation, failures);
+		TryDisposeCancellation(plantCancellation, failures);
+		TryDisposeCancellation(farCoverCancellation, failures);
+
+		_plantBuildTask = null;
+		_plantBuildCancellation = null;
+		_plantBuildReservation = null;
+		_farCoverBuildTask = null;
+		_farCoverBuildCancellation = null;
+		_farCoverBuildReservation = null;
+		_pendingPlantSeeds = null;
+		_pendingPlantSeedIndex = 0;
+
+		if (AccountedBuildBytes != 0)
+		{
+			failures.Add(new InvalidOperationException(
+				$"WheatField shutdown left {AccountedBuildBytes} bytes charged to the background-build budget."));
+		}
+
+		if (failures.Count == 1)
+			ExceptionDispatchInfo.Capture(failures[0]).Throw();
+		if (failures.Count > 1)
+			throw new AggregateException("WheatField shutdown encountered multiple failures.", failures);
 	}
 
-	private static void CancelWorker<T>(Task<T>? task, CancellationTokenSource? cancellation)
+	private void TryCancelWorker(
+		CancellationTokenSource? cancellation,
+		BuildMemoryReservation? reservation,
+		List<Exception> failures)
 	{
-		if (task is null || cancellation is null)
+		try
+		{
+			CancelWorker(cancellation, reservation);
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+	}
+
+	private void TryReleaseBuildReservation(
+		BuildMemoryReservation? reservation,
+		List<Exception> failures)
+	{
+		try
+		{
+			ReleaseBuildReservation(reservation);
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+	}
+
+	private static void TryDisposeCancellation(
+		CancellationTokenSource? cancellation,
+		List<Exception> failures)
+	{
+		try
+		{
+			cancellation?.Dispose();
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+	}
+
+	private void TryRemoveEntity(Entity? entity, List<Exception> failures)
+	{
+		if (entity is null)
 			return;
 
-		cancellation.Cancel();
-		_ = task.ContinueWith(
-			completed =>
-			{
-				_ = completed.Exception;
-				cancellation.Dispose();
-			},
-			CancellationToken.None,
-			TaskContinuationOptions.ExecuteSynchronously,
-			TaskScheduler.Default);
+		try
+		{
+			_scene.Remove(entity);
+		}
+		catch (Exception exception)
+		{
+			failures.Add(exception);
+		}
+	}
+
+	private static void CollectWorkerFailure(Task? task, List<Exception> failures)
+	{
+		if (task?.IsFaulted != true || task.Exception is not AggregateException aggregate)
+			return;
+
+		failures.AddRange(aggregate.Flatten().InnerExceptions);
 	}
 
 	// -------------------------------------------------------------------------
@@ -359,46 +545,66 @@ public sealed class WheatField : IDisposable
 		double oldCenterZ,
 		bool hasOldCoverage)
 	{
-		CancellationTokenSource cancellation = new();
-		_plantBuildCancellation = cancellation;
-		_plantBuildCenterX = centerX;
-		_plantBuildCenterZ = centerZ;
+		long reservationBytes = EstimatePlantBuildReservationBytes();
+		if (!TryReserveBuildMemory(reservationBytes, "plant placement", out BuildMemoryReservation reservation))
+			return;
+
+		CancellationTokenSource? cancellation = null;
 
 		try
 		{
+			cancellation = new CancellationTokenSource();
+			CancellationToken cancellationToken = cancellation.Token;
+			_plantBuildCancellation = cancellation;
+			_plantBuildReservation = reservation;
+			_plantBuildCenterX = centerX;
+			_plantBuildCenterZ = centerZ;
+			MoveBuildReservation(reservation, BuildMemoryState.InFlight, reservation.Bytes);
+
 			// The token is observed by the worker. It is deliberately not passed to Task.Run,
 			// so cancellation completes through the same result path as a normal build.
-			_plantBuildTask = Task.Run(() => BuildPlantSeeds(
+			int maximumCandidateCount = checked((int)EstimatePlantCandidateUpperBound());
+			_plantBuildTask = Task.Run(() => WheatSeedGenerator.Build(
+				_terrain,
+				_placement,
 				centerX,
 				centerZ,
 				oldCenterX,
 				oldCenterZ,
 				hasOldCoverage,
-				cancellation.Token));
+				_settings.LoadDistance,
+				Math.Min(_settings.MaximumPlantCount, 32_768),
+				maximumCandidateCount,
+				cancellationToken));
 		}
 		catch
 		{
 			_plantBuildTask = null;
 			_plantBuildCancellation = null;
-			cancellation.Dispose();
+			_plantBuildReservation = null;
+			cancellation?.Dispose();
+			ReleaseBuildReservation(reservation);
 			throw;
 		}
 	}
 
 	private void ProcessPlantBuild()
 	{
-		Task<PlantSeed[]?>? task = _plantBuildTask;
+		Task<WheatPlantSeed[]?>? task = _plantBuildTask;
 		if (task is null || !task.IsCompleted)
 			return;
 
 		CancellationTokenSource cancellation = _plantBuildCancellation!;
+		BuildMemoryReservation reservation = _plantBuildReservation!;
 		_plantBuildTask = null;
 		_plantBuildCancellation = null;
+		_plantBuildReservation = null;
 
-		PlantSeed[]? result = null;
+		WheatPlantSeed[]? result = null;
+		bool cancellationRequested = cancellation.IsCancellationRequested;
 		try
 		{
-			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
+			if (!task.IsCanceled)
 				result = task.GetAwaiter().GetResult();
 		}
 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -407,6 +613,7 @@ public sealed class WheatField : IDisposable
 		}
 		catch (Exception exception)
 		{
+			ReleaseBuildReservation(reservation);
 			throw new InvalidOperationException(
 				$"Wheat instance streaming build around ({_plantBuildCenterX:F1}, {_plantBuildCenterZ:F1}) failed.",
 				exception);
@@ -416,8 +623,25 @@ public sealed class WheatField : IDisposable
 			cancellation.Dispose();
 		}
 
-		if (result is null)
+		if (result is null || cancellationRequested)
+		{
+			result = null;
+			ReleaseBuildReservation(reservation);
 			return;
+		}
+
+		long pendingBytes = EstimatePlantSeedsBytes(result.Length);
+		try
+		{
+			MoveBuildReservation(reservation, BuildMemoryState.PendingCommit, pendingBytes);
+		}
+		catch
+		{
+			result = null;
+			ReleaseBuildReservation(reservation);
+			throw;
+		}
+		_plantBuildReservation = reservation;
 
 		_pendingPlantSeeds = result;
 		_pendingPlantSeedIndex = 0;
@@ -425,195 +649,62 @@ public sealed class WheatField : IDisposable
 
 	private void CommitPendingPlantSeeds(double targetX, double targetZ)
 	{
-		PlantSeed[]? seeds = _pendingPlantSeeds;
+		WheatPlantSeed[]? seeds = _pendingPlantSeeds;
 		if (seeds is null)
 			return;
 
-		int processed = 0;
-		while (_pendingPlantSeedIndex < seeds.Length && processed < _settings.MaximumPlantAddsPerFrame)
+		try
 		{
-			PlantSeed seed = seeds[_pendingPlantSeedIndex];
-			if (_plants.ContainsKey(seed.Cell))
+			int processed = 0;
+			while (_pendingPlantSeedIndex < seeds.Length && processed < _settings.MaximumPlantAddsPerFrame)
 			{
-				_pendingPlantSeedIndex++;
-				processed++;
-				continue;
-			}
-
-			double dx = seed.WorldX - targetX;
-			double dz = seed.WorldZ - targetZ;
-			if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance)
-			{
-				_pendingPlantSeedIndex++;
-				processed++;
-				continue;
-			}
-
-			if (!TryGetLod(seed.Cell, seed.WorldX, seed.WorldZ, _lodCenterX, _lodCenterZ, out int lodIndex))
-			{
-				_pendingPlantSeedIndex++;
-				processed++;
-				continue;
-			}
-
-			if (_plants.Count >= _settings.MaximumPlantCount)
-				break;
-
-			AddPlant(seed, lodIndex);
-			_pendingPlantSeedIndex++;
-			processed++;
-		}
-
-		if (_pendingPlantSeedIndex < seeds.Length)
-			return;
-
-		_coverageCenterX = _plantBuildCenterX;
-		_coverageCenterZ = _plantBuildCenterZ;
-		_hasCoverageCenter = true;
-		_pendingPlantSeeds = null;
-		_pendingPlantSeedIndex = 0;
-	}
-
-	private PlantSeed[]? BuildPlantSeeds(
-		double centerX,
-		double centerZ,
-		double oldCenterX,
-		double oldCenterZ,
-		bool hasOldCoverage,
-		CancellationToken cancellationToken)
-	{
-		List<PlantSeed> seeds = new(Math.Min(_settings.MaximumPlantCount, 32_768));
-		int visited = 0;
-		VisitNewCoverageCells(
-			centerX,
-			centerZ,
-			oldCenterX,
-			oldCenterZ,
-			hasOldCoverage,
-			cell =>
-			{
-				if ((visited++ & 511) == 0 && cancellationToken.IsCancellationRequested)
-					return;
-
-				GetCellWorldPosition(cell, out double worldX, out double worldZ);
-				if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out _))
-					return;
-
-				double scale = Lerp(
-					_settings.MinimumScale,
-					_settings.MaximumScale,
-					Hash01(cell.X, cell.Z, ScaleSalt));
-				double yaw = Lerp(
-					_settings.MinimumYaw,
-					_settings.MaximumYaw,
-					Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
-				double groundY = _terrain.GetHeight(worldX, worldZ);
-				seeds.Add(new PlantSeed(
-					cell,
-					worldX,
-					worldZ,
-					groundY,
-					(float)scale,
-					(float)yaw));
-			},
-			cancellationToken);
-
-		if (cancellationToken.IsCancellationRequested)
-			return null;
-
-		seeds.Sort(new PlantSeedDistanceComparer(centerX, centerZ));
-		return seeds.ToArray();
-	}
-
-	private void VisitNewCoverageCells(
-		double centerX,
-		double centerZ,
-		double oldCenterX,
-		double oldCenterZ,
-		bool hasOldCoverage,
-		Action<CellCoordinate> visitor,
-		CancellationToken cancellationToken)
-	{
-		double radius = _settings.LoadDistance;
-		double radiusSquared = radius * radius;
-		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
-
-		long minX = MinimumCellIndex(centerX - radius, jitterBound, _settings.CenterX) - 1;
-		long maxX = MaximumCellIndex(centerX + radius, jitterBound, _settings.CenterX) + 1;
-
-		for (long cellX = minX; cellX <= maxX; cellX++)
-		{
-			if (((cellX - minX) & 63) == 0 && cancellationToken.IsCancellationRequested)
-				return;
-
-			double worldX = GetCellWorldX(cellX);
-			double dxNew = worldX - centerX;
-			double dxNewSquared = dxNew * dxNew;
-			if (dxNewSquared > radiusSquared)
-				continue;
-
-			double newHalf = Math.Sqrt(Math.Max(0.0, radiusSquared - dxNewSquared));
-			long minZ = MinimumCellIndex(centerZ - newHalf, jitterBound, _settings.CenterZ) - 1;
-			long maxZ = MaximumCellIndex(centerZ + newHalf, jitterBound, _settings.CenterZ) + 1;
-			long certainOldMin = 1;
-			long certainOldMax = 0;
-
-			if (hasOldCoverage)
-			{
-				double dxOld = worldX - oldCenterX;
-				double dxOldSquared = dxOld * dxOld;
-				if (dxOldSquared < radiusSquared)
+				WheatPlantSeed seed = seeds[_pendingPlantSeedIndex];
+				if (_plants.ContainsKey(seed.Cell))
 				{
-					double oldHalf = Math.Sqrt(radiusSquared - dxOldSquared);
-					certainOldMin = MinimumCellIndex(oldCenterZ - oldHalf + jitterBound, 0.0, _settings.CenterZ);
-					certainOldMax = MaximumCellIndex(oldCenterZ + oldHalf - jitterBound, 0.0, _settings.CenterZ);
+					_pendingPlantSeedIndex++;
+					processed++;
+					continue;
 				}
+
+				double dx = seed.WorldX - targetX;
+				double dz = seed.WorldZ - targetZ;
+				if (dx * dx + dz * dz > _settings.LoadDistance * _settings.LoadDistance)
+				{
+					_pendingPlantSeedIndex++;
+					processed++;
+					continue;
+				}
+
+				if (!_placement.TryGetLod(seed.Cell.X, seed.Cell.Z, seed.WorldX, seed.WorldZ, _lodCenterX, _lodCenterZ, out int lodIndex))
+				{
+					_pendingPlantSeedIndex++;
+					processed++;
+					continue;
+				}
+
+				if (_plants.Count >= _settings.MaximumPlantCount)
+					break;
+
+				AddPlant(seed, lodIndex);
+				_pendingPlantSeedIndex++;
+				processed++;
 			}
 
-			VisitNewCoverageZRange(cellX, worldX, minZ, Math.Min(maxZ, certainOldMin - 1),
-				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
-			VisitNewCoverageZRange(cellX, worldX, Math.Max(minZ, certainOldMax + 1), maxZ,
-				centerX, centerZ, oldCenterX, oldCenterZ, hasOldCoverage, radiusSquared, visitor, cancellationToken);
-		}
-	}
-
-	private void VisitNewCoverageZRange(
-		long cellX,
-		double worldX,
-		long minZ,
-		long maxZ,
-		double centerX,
-		double centerZ,
-		double oldCenterX,
-		double oldCenterZ,
-		bool hasOldCoverage,
-		double radiusSquared,
-		Action<CellCoordinate> visitor,
-		CancellationToken cancellationToken)
-	{
-		if (minZ > maxZ)
-			return;
-
-		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
-		{
-			if ((cellZ & 127) == 0 && cancellationToken.IsCancellationRequested)
+			if (_pendingPlantSeedIndex < seeds.Length)
 				return;
 
-			GetCellWorldZ(cellZ, out double worldZ);
-			double dxNew = worldX - centerX;
-			double dzNew = worldZ - centerZ;
-			if (dxNew * dxNew + dzNew * dzNew > radiusSquared)
-				continue;
-
-			if (hasOldCoverage)
-			{
-				double dxOld = worldX - oldCenterX;
-				double dzOld = worldZ - oldCenterZ;
-				if (dxOld * dxOld + dzOld * dzOld <= radiusSquared)
-					continue;
-			}
-
-			visitor(new CellCoordinate(cellX, cellZ));
+			_coverageCenterX = _plantBuildCenterX;
+			_coverageCenterZ = _plantBuildCenterZ;
+			_hasCoverageCenter = true;
+			_pendingPlantSeeds = null;
+			_pendingPlantSeedIndex = 0;
+			ReleaseBuildReservation(_plantBuildReservation);
+			_plantBuildReservation = null;
+		}
+		catch
+		{
+			DiscardPendingPlantSeeds();
+			throw;
 		}
 	}
 
@@ -664,15 +755,14 @@ public sealed class WheatField : IDisposable
 		if (movement >= fullRefreshDistance)
 		{
 			_removeScratch.Clear();
-			foreach (CellCoordinate cell in _plants.Keys)
+			foreach (WheatCellCoordinate cell in _plants.Keys)
 				_removeScratch.Add(cell);
 
 			for (int i = 0; i < _removeScratch.Count; i++)
 				ReevaluatePlant(_removeScratch[i], targetX, targetZ);
 
-			_plantBuildCancellation?.Cancel();
-			_pendingPlantSeeds = null;
-			_pendingPlantSeedIndex = 0;
+			CancelWorker(_plantBuildCancellation, _plantBuildReservation);
+			DiscardPendingPlantSeeds();
 			_hasCoverageCenter = false;
 			return;
 		}
@@ -696,36 +786,36 @@ public sealed class WheatField : IDisposable
 		double centerZ,
 		double innerRadius,
 		double outerRadius,
-		Action<CellCoordinate> visitor)
+		Action<WheatCellCoordinate> visitor)
 	{
 		if (outerRadius <= 0.0 || innerRadius > outerRadius)
 			return;
 
 		double outerSquared = outerRadius * outerRadius;
 		double innerSquared = innerRadius * innerRadius;
-		double jitterBound = _settings.Jitter * _settings.Spacing * 0.5;
-		long minX = MinimumCellIndex(centerX - outerRadius, jitterBound, _settings.CenterX) - 1;
-		long maxX = MaximumCellIndex(centerX + outerRadius, jitterBound, _settings.CenterX) + 1;
+		double jitterBound = _placement.Jitter * _placement.Spacing * 0.5;
+		long minX = _placement.MinimumCellIndex(centerX - outerRadius, jitterBound, _settings.CenterX) - 1;
+		long maxX = _placement.MaximumCellIndex(centerX + outerRadius, jitterBound, _settings.CenterX) + 1;
 
 		for (long cellX = minX; cellX <= maxX; cellX++)
 		{
-			double worldX = GetCellWorldX(cellX);
+			double worldX = _placement.GetCellWorldX(cellX);
 			double dx = worldX - centerX;
 			double dxSquared = dx * dx;
 			if (dxSquared > outerSquared)
 				continue;
 
 			double outerHalf = Math.Sqrt(Math.Max(0.0, outerSquared - dxSquared));
-			long minZ = MinimumCellIndex(centerZ - outerHalf, jitterBound, _settings.CenterZ) - 1;
-			long maxZ = MaximumCellIndex(centerZ + outerHalf, jitterBound, _settings.CenterZ) + 1;
+			long minZ = _placement.MinimumCellIndex(centerZ - outerHalf, jitterBound, _settings.CenterZ) - 1;
+			long maxZ = _placement.MaximumCellIndex(centerZ + outerHalf, jitterBound, _settings.CenterZ) + 1;
 			long certainInnerMin = 1;
 			long certainInnerMax = 0;
 
 			if (innerRadius > 0.0 && dxSquared < innerSquared)
 			{
 				double innerHalf = Math.Sqrt(innerSquared - dxSquared);
-				certainInnerMin = MinimumCellIndex(centerZ - innerHalf + jitterBound, 0.0, _settings.CenterZ);
-				certainInnerMax = MaximumCellIndex(centerZ + innerHalf - jitterBound, 0.0, _settings.CenterZ);
+				certainInnerMin = _placement.MinimumCellIndex(centerZ - innerHalf + jitterBound, 0.0, _settings.CenterZ);
+				certainInnerMax = _placement.MaximumCellIndex(centerZ + innerHalf - jitterBound, 0.0, _settings.CenterZ);
 			}
 
 			VisitAnnulusZRange(cellX, worldX, minZ, Math.Min(maxZ, certainInnerMin - 1),
@@ -744,29 +834,29 @@ public sealed class WheatField : IDisposable
 		double centerZ,
 		double innerSquared,
 		double outerSquared,
-		Action<CellCoordinate> visitor)
+		Action<WheatCellCoordinate> visitor)
 	{
 		if (minZ > maxZ)
 			return;
 
 		for (long cellZ = minZ; cellZ <= maxZ; cellZ++)
 		{
-			GetCellWorldZ(cellZ, out double worldZ);
+			double worldZ = _placement.GetCellWorldZ(cellZ);
 			double dx = worldX - centerX;
 			double dz = worldZ - centerZ;
 			double distanceSquared = dx * dx + dz * dz;
 			if (distanceSquared < innerSquared || distanceSquared > outerSquared)
 				continue;
 
-			visitor(new CellCoordinate(cellX, cellZ));
+			visitor(new WheatCellCoordinate(cellX, cellZ));
 		}
 	}
 
-	private void ReevaluatePlant(CellCoordinate cell, double centerX, double centerZ)
+	private void ReevaluatePlant(WheatCellCoordinate cell, double centerX, double centerZ)
 	{
-		GetCellWorldPosition(cell, out double worldX, out double worldZ);
+		_placement.GetCellWorldPosition(cell, out double worldX, out double worldZ);
 		bool hasCurrent = _plants.TryGetValue(cell, out PlantRecord current);
-		if (!TryGetLod(cell, worldX, worldZ, centerX, centerZ, out int desiredLod))
+		if (!_placement.TryGetLod(cell.X, cell.Z, worldX, worldZ, centerX, centerZ, out int desiredLod))
 		{
 			if (hasCurrent)
 				RemovePlant(cell);
@@ -790,26 +880,20 @@ public sealed class WheatField : IDisposable
 			return;
 		}
 
-		double scale = Lerp(
-			_settings.MinimumScale,
-			_settings.MaximumScale,
-			Hash01(cell.X, cell.Z, ScaleSalt));
-		double yaw = Lerp(
-			_settings.MinimumYaw,
-			_settings.MaximumYaw,
-			Hash01(cell.X, cell.Z, RotationSalt)) * DegreesToRadians;
+		double scale = _placement.GetScale(cell.X, cell.Z);
+		double yaw = _placement.GetYawRadians(cell.X, cell.Z);
 		double groundY = _terrain.GetHeight(worldX, worldZ);
-		AddPlant(new PlantSeed(cell, worldX, worldZ, groundY, (float)scale, (float)yaw), desiredLod);
+		AddPlant(new WheatPlantSeed(cell, worldX, worldZ, groundY, (float)scale, (float)yaw), desiredLod);
 	}
 
-	private void MovePlant(CellCoordinate cell, PlantRecord current, int destinationLod)
+	private void MovePlant(WheatCellCoordinate cell, PlantRecord current, int destinationLod)
 	{
 		LodDefinition oldLod = _lods[current.LodIndex];
 		MultiMeshInstance oldInstance = oldLod.Batches[0].Instances[current.InstanceIndex];
 		float scale = oldInstance.Scale.Y;
 		double groundY = oldInstance.Position.Y + oldLod.MinimumModelY * scale;
-		GetCellWorldPosition(cell, out double worldX, out double worldZ);
-		PlantSeed seed = new(cell, worldX, worldZ, groundY, scale, 0f);
+		_placement.GetCellWorldPosition(cell, out double worldX, out double worldZ);
+		WheatPlantSeed seed = new(cell, worldX, worldZ, groundY, scale, 0f);
 		RemovePlant(cell);
 		AddPlant(seed, destinationLod, oldInstance.Rotation, oldInstance.Scale);
 	}
@@ -841,9 +925,9 @@ public sealed class WheatField : IDisposable
 		double unloadSquared = _settings.UnloadDistance * _settings.UnloadDistance;
 		_removeScratch.Clear();
 
-		foreach (CellCoordinate cell in _plants.Keys)
+		foreach (WheatCellCoordinate cell in _plants.Keys)
 		{
-			GetCellWorldPosition(cell, out double worldX, out double worldZ);
+			_placement.GetCellWorldPosition(cell, out double worldX, out double worldZ);
 			double dx = worldX - targetX;
 			double dz = worldZ - targetZ;
 			if (dx * dx + dz * dz > unloadSquared)
@@ -854,13 +938,13 @@ public sealed class WheatField : IDisposable
 			RemovePlant(_removeScratch[i]);
 	}
 
-	private void AddPlant(PlantSeed seed, int lodIndex)
+	private void AddPlant(WheatPlantSeed seed, int lodIndex)
 	{
 		AddPlant(seed, lodIndex, Quaternion.CreateFromAxisAngle(Vector3.UnitY, seed.YawRadians), new Vector3(seed.Scale));
 	}
 
 	private void AddPlant(
-		PlantSeed seed,
+		WheatPlantSeed seed,
 		int lodIndex,
 		Quaternion rotation,
 		Vector3 scale)
@@ -896,7 +980,7 @@ public sealed class WheatField : IDisposable
 		_lodPlantCounts[lodIndex]++;
 	}
 
-	private void RemovePlant(CellCoordinate cell)
+	private void RemovePlant(WheatCellCoordinate cell)
 	{
 		if (!_plants.Remove(cell, out PlantRecord record))
 			return;
@@ -922,111 +1006,12 @@ public sealed class WheatField : IDisposable
 		if (!moved)
 			return;
 
-		CellCoordinate movedCell = GetCellCoordinate(movedInstance.Position.X, movedInstance.Position.Z);
+		WheatCellCoordinate movedCell = _placement.GetCellCoordinate(movedInstance.Position.X, movedInstance.Position.Z);
 		if (!_plants.TryGetValue(movedCell, out PlantRecord movedRecord) || movedRecord.LodIndex != record.LodIndex)
 			throw new InvalidOperationException("MultiMesh swap-back could not resolve the displaced wheat instance.");
 
 		_plants[movedCell] = movedRecord with { InstanceIndex = record.InstanceIndex };
 	}
-
-	private bool TryGetLod(
-		CellCoordinate cell,
-		double worldX,
-		double worldZ,
-		double centerX,
-		double centerZ,
-		out int lodIndex)
-	{
-		if (Hash01(cell.X, cell.Z, EmptyCellSalt) < _settings.EmptyCellProbability)
-		{
-			lodIndex = -1;
-			return false;
-		}
-
-		double dx = worldX - centerX;
-		double dz = worldZ - centerZ;
-		lodIndex = FindPlantLod(dx * dx + dz * dz);
-		return Hash01(cell.X, cell.Z, LodDensitySalt) < _lods[lodIndex].Density;
-	}
-
-	private int FindPlantLod(double distanceSquared)
-	{
-		int result = 0;
-		for (int i = 1; i < _lods.Length; i++)
-		{
-			double boundary = _lods[i].StartDistance;
-			if (distanceSquared < boundary * boundary)
-				break;
-			result = i;
-		}
-		return result;
-	}
-
-	private void GetCellWorldPosition(CellCoordinate cell, out double worldX, out double worldZ)
-	{
-		double jitterX = (Hash01(cell.X, 0, PositionXSalt) - 0.5) * _settings.Jitter;
-		double jitterZ = (Hash01(0, cell.Z, PositionZSalt) - 0.5) * _settings.Jitter;
-		worldX = _settings.CenterX + (cell.X + 0.5 + jitterX) * _settings.Spacing;
-		worldZ = _settings.CenterZ + (cell.Z + 0.5 + jitterZ) * _settings.Spacing;
-	}
-
-	private double GetCellWorldX(long cellX)
-	{
-		double jitter = (Hash01(cellX, 0, PositionXSalt) - 0.5) * _settings.Jitter;
-		return _settings.CenterX + (cellX + 0.5 + jitter) * _settings.Spacing;
-	}
-
-	private void GetCellWorldZ(long cellZ, out double worldZ)
-	{
-		double jitter = (Hash01(0, cellZ, PositionZSalt) - 0.5) * _settings.Jitter;
-		worldZ = _settings.CenterZ + (cellZ + 0.5 + jitter) * _settings.Spacing;
-	}
-
-	private long MinimumCellIndex(double worldMinimum, double jitterBound, double origin)
-	{
-		return checked((long)Math.Ceiling(
-			(worldMinimum - jitterBound - origin) / _settings.Spacing - 0.5));
-	}
-
-	private long MaximumCellIndex(double worldMaximum, double jitterBound, double origin)
-	{
-		return checked((long)Math.Floor(
-			(worldMaximum + jitterBound - origin) / _settings.Spacing - 0.5));
-	}
-
-	private CellCoordinate GetCellCoordinate(float localX, float localZ)
-	{
-		return new CellCoordinate(
-			checked((long)Math.Floor(localX / _settings.Spacing)),
-			checked((long)Math.Floor(localZ / _settings.Spacing)));
-	}
-
-
-	private double Hash01(long x, long z, ulong salt)
-	{
-		ulong value = HashBits(x, z, salt);
-		return (value >> 11) * (1.0 / 9007199254740992.0);
-	}
-
-	private ulong HashBits(long x, long z, ulong salt)
-	{
-		unchecked
-		{
-			ulong value = (ulong)x * 0x9E3779B185EBCA87UL;
-			value ^= (ulong)z * 0xC2B2AE3D27D4EB4FUL;
-			value ^= _settings.Seed;
-			value ^= salt;
-			value ^= value >> 30;
-			value *= 0xBF58476D1CE4E5B9UL;
-			value ^= value >> 27;
-			value *= 0x94D049BB133111EBUL;
-			value ^= value >> 31;
-			return value;
-		}
-	}
-
-	private static double Lerp(double minimum, double maximum, double amount) =>
-		minimum + (maximum - minimum) * amount;
 
 	private static long ToChunkCoordinate(double worldCoordinate, double chunkSize) =>
 		checked((long)Math.Floor(worldCoordinate / chunkSize));
@@ -1041,6 +1026,224 @@ public sealed class WheatField : IDisposable
 		(hasUvs ? (long)vertexCount * sizeof(float) * 2L : 0L) +
 		(long)indexCount * sizeof(uint));
 
+	private void ValidateBuildMemorySettings()
+	{
+		long plantReservation = EstimatePlantBuildReservationBytes();
+		if (plantReservation > _settings.MaximumBackgroundBuildBytes)
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(_settings.MaximumBackgroundBuildBytes),
+				$"The plant build requires an estimated reservation of {plantReservation:N0} bytes, " +
+				$"but MaximumBackgroundBuildBytes is {_settings.MaximumBackgroundBuildBytes:N0}.");
+		}
+
+		if (_settings.EnableFarCover)
+		{
+			long farCoverReservation = EstimateFarCoverBuildReservationBytes();
+			if (farCoverReservation > _settings.MaximumBackgroundBuildBytes)
+			{
+				throw new ArgumentOutOfRangeException(
+					nameof(_settings.MaximumBackgroundBuildBytes),
+					$"The far-cover build requires an estimated reservation of {farCoverReservation:N0} bytes, " +
+					$"but MaximumBackgroundBuildBytes is {_settings.MaximumBackgroundBuildBytes:N0}.");
+			}
+		}
+	}
+
+	private long EstimatePlantBuildReservationBytes()
+	{
+		long maximumCandidateCount = EstimatePlantCandidateUpperBound();
+		long initialCapacity = Math.Min(_settings.MaximumPlantCount, 32_768);
+		long maximumListCapacity = initialCapacity;
+		while (maximumListCapacity < maximumCandidateCount)
+			maximumListCapacity = checked(maximumListCapacity * 2L);
+		if (maximumListCapacity > int.MaxValue)
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(_settings.LoadDistance),
+				$"The plant build may require a list capacity of {maximumListCapacity:N0}, which exceeds the supported array length.");
+		}
+
+		long previousListCapacity = maximumListCapacity > initialCapacity
+			? maximumListCapacity / 2
+			: 0;
+
+		// List<T> can temporarily retain both arrays while growing. ToArray then
+		// allocates a second array while the final List<T> backing array is alive.
+		long growthPeakEntries = checked(maximumListCapacity + previousListCapacity);
+		long resultCopyPeakEntries = checked(maximumListCapacity + maximumCandidateCount);
+		long peakEntries = Math.Max(growthPeakEntries, resultCopyPeakEntries);
+
+		return checked(
+			peakEntries * EstimatedPlantSeedBytes +
+			2L * EstimatedArrayOverheadBytes + EstimatedBuildObjectOverheadBytes);
+	}
+
+	private long EstimatePlantCandidateUpperBound()
+	{
+		// Each accepted jittered point is within LoadDistance of the build center.
+		// Its unjittered lattice point is therefore within an additional
+		// Jitter * Spacing / sqrt(2). A spacing-sized cell around each lattice
+		// point fits inside a further Spacing / sqrt(2) expansion. The expanded
+		// circle area bounds the number of lattice points without scanning them.
+		double expandedRadius = _settings.LoadDistance +
+			(1.0 + _settings.Jitter) * _settings.Spacing / Math.Sqrt(2.0);
+		double spacingSquared = _settings.Spacing * _settings.Spacing;
+		double candidateCount = Math.PI * expandedRadius * expandedRadius / spacingSquared;
+		if (!double.IsFinite(candidateCount) || candidateCount > int.MaxValue - 16.0)
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(_settings.LoadDistance),
+				"The configured plant coverage is too large for a single managed seed array.");
+		}
+
+		// Small fixed margin covers lattice points on the expanded-circle boundary
+		// and floating-point rounding in the geometric upper bound.
+		return checked((long)Math.Ceiling(candidateCount) + 16L);
+	}
+
+	private long EstimateFarCoverBuildReservationBytes()
+	{
+		long segmentsPerSide = checked(_terrain.RenderDistance * 2L + 1L);
+		long cellsPerEdge = checked(segmentsPerSide * _farResolution);
+		long vertexSide = checked(cellsPerEdge + 1L);
+		long vertexCount = checked(vertexSide * vertexSide);
+		if (vertexCount > HardMaximumFarCoverVertexCount)
+		{
+			throw new ArgumentOutOfRangeException(
+				nameof(_settings.FarCoverResolution),
+				$"The far-cover build requires {vertexCount:N0} vertices. " +
+				$"The hard limit is {HardMaximumFarCoverVertexCount:N0}.");
+		}
+
+		long maximumIndexCount = checked(cellsPerEdge * cellsPerEdge * 6L);
+		long paddedSide = checked(cellsPerEdge + 3L);
+		long paddedHeightCount = checked(paddedSide * paddedSide);
+
+		// Output arrays: positions, normals, UVs and a worst-case full index grid.
+		// The padded height array remains live while those output arrays are built.
+		return checked(
+			vertexCount * (sizeof(double) * 8L) +
+			maximumIndexCount * sizeof(uint) +
+			paddedHeightCount * sizeof(double) +
+			EstimatedBuildObjectOverheadBytes);
+	}
+
+	private bool TryReserveBuildMemory(
+		long bytes,
+		string description,
+		out BuildMemoryReservation reservation)
+	{
+		if (bytes <= 0)
+			throw new ArgumentOutOfRangeException(nameof(bytes));
+
+		if (bytes > _settings.MaximumBackgroundBuildBytes)
+		{
+			throw new InvalidOperationException(
+				$"The {description} build requires {bytes:N0} estimated CPU bytes, exceeding " +
+				$"MaximumBackgroundBuildBytes ({_settings.MaximumBackgroundBuildBytes:N0}).");
+		}
+
+		long accounted = AccountedBuildBytes;
+		if (accounted > _settings.MaximumBackgroundBuildBytes - bytes)
+		{
+			reservation = null!;
+			return false;
+		}
+
+		reservation = new BuildMemoryReservation(bytes);
+		_reservedBuildBytes = checked(_reservedBuildBytes + bytes);
+		return true;
+	}
+
+	private void MoveBuildReservation(
+		BuildMemoryReservation reservation,
+		BuildMemoryState destination,
+		long bytes)
+	{
+		ArgumentNullException.ThrowIfNull(reservation);
+		if (reservation.State == BuildMemoryState.Released)
+			throw new InvalidOperationException("A released build-memory reservation cannot be moved.");
+		if (bytes < 0 || bytes > reservation.Bytes)
+		{
+			throw new InvalidOperationException(
+				$"A build result requires {bytes:N0} bytes, exceeding its {reservation.Bytes:N0}-byte reservation.");
+		}
+
+		AdjustBuildMemoryCounter(reservation.State, -reservation.Bytes);
+		reservation.Bytes = bytes;
+		reservation.State = destination;
+		AdjustBuildMemoryCounter(destination, bytes);
+	}
+
+	private void ReleaseBuildReservation(BuildMemoryReservation? reservation)
+	{
+		if (reservation is null || reservation.State == BuildMemoryState.Released)
+			return;
+
+		AdjustBuildMemoryCounter(reservation.State, -reservation.Bytes);
+		reservation.Bytes = 0;
+		reservation.State = BuildMemoryState.Released;
+	}
+
+	private void AdjustBuildMemoryCounter(BuildMemoryState state, long delta)
+	{
+		switch (state)
+		{
+			case BuildMemoryState.Reserved:
+				_reservedBuildBytes = checked(_reservedBuildBytes + delta);
+				if (_reservedBuildBytes < 0)
+					throw new InvalidOperationException("The Reserved build-memory counter became negative.");
+				break;
+			case BuildMemoryState.InFlight:
+				_inFlightBuildBytes = checked(_inFlightBuildBytes + delta);
+				if (_inFlightBuildBytes < 0)
+					throw new InvalidOperationException("The InFlight build-memory counter became negative.");
+				break;
+			case BuildMemoryState.PendingCommit:
+				_pendingBuildBytes = checked(_pendingBuildBytes + delta);
+				if (_pendingBuildBytes < 0)
+					throw new InvalidOperationException("The PendingCommit build-memory counter became negative.");
+				break;
+			case BuildMemoryState.PendingRelease:
+				_pendingReleaseBuildBytes = checked(_pendingReleaseBuildBytes + delta);
+				if (_pendingReleaseBuildBytes < 0)
+					throw new InvalidOperationException("The PendingRelease build-memory counter became negative.");
+				break;
+			default:
+				throw new InvalidOperationException("Released reservations do not have a memory counter.");
+		}
+	}
+
+	private void CancelWorker(
+		CancellationTokenSource? cancellation,
+		BuildMemoryReservation? reservation)
+	{
+		if (cancellation is null)
+			return;
+
+		if (!cancellation.IsCancellationRequested)
+			cancellation.Cancel();
+
+		if (reservation is { State: BuildMemoryState.InFlight })
+			MoveBuildReservation(reservation, BuildMemoryState.PendingRelease, reservation.Bytes);
+	}
+
+	private void DiscardPendingPlantSeeds()
+	{
+		_pendingPlantSeeds = null;
+		_pendingPlantSeedIndex = 0;
+
+		if (_plantBuildReservation is { State: BuildMemoryState.PendingCommit } reservation)
+		{
+			ReleaseBuildReservation(reservation);
+			_plantBuildReservation = null;
+		}
+	}
+
+	private static long EstimatePlantSeedsBytes(int count) => checked(
+		EstimatedArrayOverheadBytes + (long)count * EstimatedPlantSeedBytes);
+
 	// -------------------------------------------------------------------------
 	// Distant cover: one terrain-following mesh, never per-plant geometry
 	// -------------------------------------------------------------------------
@@ -1054,7 +1257,7 @@ public sealed class WheatField : IDisposable
 		if (_farCoverBuildTask is not null)
 		{
 			if (_farCoverBuildCenterX != centerX || _farCoverBuildCenterZ != centerZ)
-				_farCoverBuildCancellation?.Cancel();
+				CancelWorker(_farCoverBuildCancellation, _farCoverBuildReservation);
 			return;
 		}
 
@@ -1066,21 +1269,32 @@ public sealed class WheatField : IDisposable
 
 	private void StartFarCoverBuild(long centerX, long centerZ)
 	{
-		CancellationTokenSource cancellation = new();
-		_farCoverBuildCenterX = centerX;
-		_farCoverBuildCenterZ = centerZ;
-		_farCoverBuildCancellation = cancellation;
+		long reservationBytes = EstimateFarCoverBuildReservationBytes();
+		if (!TryReserveBuildMemory(reservationBytes, "far-cover mesh", out BuildMemoryReservation reservation))
+			return;
+
+		CancellationTokenSource? cancellation = null;
 
 		try
 		{
+			cancellation = new CancellationTokenSource();
+			CancellationToken cancellationToken = cancellation.Token;
+			_farCoverBuildCenterX = centerX;
+			_farCoverBuildCenterZ = centerZ;
+			_farCoverBuildCancellation = cancellation;
+			_farCoverBuildReservation = reservation;
+			MoveBuildReservation(reservation, BuildMemoryState.InFlight, reservation.Bytes);
+
 			_farCoverBuildTask = Task.Run(
-				() => BuildFarCoverData(centerX, centerZ, cancellation.Token));
+				() => BuildFarCoverData(centerX, centerZ, cancellationToken));
 		}
 		catch
 		{
 			_farCoverBuildTask = null;
 			_farCoverBuildCancellation = null;
-			cancellation.Dispose();
+			_farCoverBuildReservation = null;
+			cancellation?.Dispose();
+			ReleaseBuildReservation(reservation);
 			throw;
 		}
 	}
@@ -1092,14 +1306,16 @@ public sealed class WheatField : IDisposable
 			return;
 
 		CancellationTokenSource cancellation = _farCoverBuildCancellation!;
+		BuildMemoryReservation reservation = _farCoverBuildReservation!;
 		_farCoverBuildTask = null;
 		_farCoverBuildCancellation = null;
+		_farCoverBuildReservation = null;
 		FarCoverBuildResult? result = null;
 		bool canceled = cancellation.IsCancellationRequested || task.IsCanceled;
 
 		try
 		{
-			if (!task.IsCanceled && !cancellation.IsCancellationRequested)
+			if (!task.IsCanceled)
 				result = task.GetAwaiter().GetResult();
 		}
 		catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -1108,6 +1324,7 @@ public sealed class WheatField : IDisposable
 		}
 		catch (Exception exception)
 		{
+			ReleaseBuildReservation(reservation);
 			throw new InvalidOperationException(
 				$"Asynchronous far-cover build ({_farCoverBuildCenterX}, {_farCoverBuildCenterZ}) failed.",
 				exception);
@@ -1117,10 +1334,21 @@ public sealed class WheatField : IDisposable
 			cancellation.Dispose();
 		}
 
-		if (!canceled && result is not null &&
-			result.CenterX == targetCenterX && result.CenterZ == targetCenterZ)
+		if (canceled || result is null ||
+			result.CenterX != targetCenterX || result.CenterZ != targetCenterZ)
 		{
+			ReleaseBuildReservation(reservation);
+			return;
+		}
+
+		try
+		{
+			MoveBuildReservation(reservation, BuildMemoryState.PendingCommit, result.CpuBytes);
 			CommitFarCoverBuild(result);
+		}
+		finally
+		{
+			ReleaseBuildReservation(reservation);
 		}
 	}
 
@@ -1467,14 +1695,7 @@ public sealed class WheatField : IDisposable
 		for (int i = 0; i < data.VertexCount; i++)
 		{
 			DVector3 normal = data.Normals[i];
-			double inverseLength = 1.0 / Math.Sqrt(
-				normal.X * normal.X + normal.Y * normal.Y + normal.Z * normal.Z);
-			double heightWeight = Math.Clamp(data.Positions[i].Y + 0.5, 0.0, 1.0);
-			double encodedScale = 1.0 + heightWeight;
-			encodedNormals[i] = new DVector3(
-				normal.X * inverseLength * encodedScale,
-				normal.Y * inverseLength * encodedScale,
-				normal.Z * inverseLength * encodedScale);
+			encodedNormals[i] = WheatVertexEncoding.EncodeNormal(normal, data.Positions[i].Y);
 		}
 
 		// Only the normal stream is derived. Position/index/UV arrays remain shared with the source.
@@ -1564,6 +1785,8 @@ public sealed class WheatField : IDisposable
 			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantAddsPerFrame));
 		if (settings.MaximumPlantCount < 1 || settings.MaximumPlantCount > HardMaximumPlantCount)
 			throw new ArgumentOutOfRangeException(nameof(settings.MaximumPlantCount));
+		if (settings.MaximumBackgroundBuildBytes < 1)
+			throw new ArgumentOutOfRangeException(nameof(settings.MaximumBackgroundBuildBytes));
 
 		if (settings.Lods is null)
 			throw new ArgumentNullException(nameof(settings.Lods));
@@ -1613,6 +1836,27 @@ public sealed class WheatField : IDisposable
 			throw new ArgumentOutOfRangeException(parameterName);
 	}
 
+	private enum BuildMemoryState : byte
+	{
+		Reserved,
+		InFlight,
+		PendingCommit,
+		PendingRelease,
+		Released
+	}
+
+	private sealed class BuildMemoryReservation
+	{
+		public long Bytes { get; set; }
+		public BuildMemoryState State { get; set; }
+
+		public BuildMemoryReservation(long bytes)
+		{
+			Bytes = bytes;
+			State = BuildMemoryState.Reserved;
+		}
+	}
+
 	private sealed class LodDefinition
 	{
 		public string Name { get; }
@@ -1649,37 +1893,7 @@ public sealed class WheatField : IDisposable
 		}
 	}
 
-	private readonly record struct CellCoordinate(long X, long Z);
 	private readonly record struct PlantRecord(int LodIndex, int InstanceIndex);
-	private readonly record struct PlantSeed(
-		CellCoordinate Cell,
-		double WorldX,
-		double WorldZ,
-		double GroundY,
-		float Scale,
-		float YawRadians);
-
-	private sealed class PlantSeedDistanceComparer : IComparer<PlantSeed>
-	{
-		private readonly double _centerX;
-		private readonly double _centerZ;
-
-		public PlantSeedDistanceComparer(double centerX, double centerZ)
-		{
-			_centerX = centerX;
-			_centerZ = centerZ;
-		}
-
-		public int Compare(PlantSeed left, PlantSeed right)
-		{
-			double leftX = left.WorldX - _centerX;
-			double leftZ = left.WorldZ - _centerZ;
-			double rightX = right.WorldX - _centerX;
-			double rightZ = right.WorldZ - _centerZ;
-			return (leftX * leftX + leftZ * leftZ).CompareTo(rightX * rightX + rightZ * rightZ);
-		}
-	}
-
 	private sealed record FarCoverGeometry(
 		DVector3[] Positions,
 		uint[] Indices,

@@ -8,6 +8,7 @@
   <Project Path="src/Veonex.Render/Veonex.Render.csproj" />
   <Project Path="src/Veonex.UI/Veonex.UI.csproj" Id="32dffd02-242a-4443-8336-b1a9aea01ede" />
   <Project Path="tests/Veonex.Core.Tests/Veonex.Core.Tests.csproj" Id="f0c4a18e-c554-443c-afc7-4d0863235907" />
+  <Project Path="tests/Veonex.Game.Tests/Veonex.Game.Tests.csproj" />
   <Project Path="tests/Veonex.Mathematics.Tests/Veonex.Mathematics.Tests.csproj" />
   <Project Path="tests/Veonex.Physics.Tests/Veonex.Physics.Tests.csproj" Id="2918f53f-d845-4e1f-acd8-e33658b3b103" />
 </Solution>

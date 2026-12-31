@@ -16,6 +16,10 @@
 	</PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Veonex.Game.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\Veonex.Assets\Veonex.Assets.csproj" />
     <ProjectReference Include="..\..\src\Veonex.Core\Veonex.Core.csproj" />
     <ProjectReference Include="..\..\src\Veonex.Input\Veonex.Input.csproj" />

@@ -94,7 +94,32 @@ The mesh cache is the cache with the explicit per-mesh release and fence-based r
 
 Material, texture, and shader caches do not use the mesh reference-count/pending-disposal contract. Their current cleanup boundary is backend disposal; a general per-item eviction or content-invalidation policy is not established by M3. Resource-set replacement safety against in-flight GPU work and cache invalidation for changed content remain separate renderer tasks.
 
-## 7. Diagnostics
+## 7. Specialized Wheat vertex convention
+
+The generic renderer vertex layout remains Position, Normal, and UV. `MeshData` and
+`MeshBuffer` do not expose an optional custom vertex stream as part of this stabilization
+work.
+
+`WheatField` prepares its source meshes through the internal `WheatVertexEncoding`
+convention. The source normal is normalized, then scaled by a magnitude that stores the
+normalized blade-height weight:
+
+```text
+heightWeight = clamp(localY + 0.5, 0, 1)
+encodedNormal = normalize(sourceNormal) * (1 + heightWeight)
+```
+
+The `Wheat.ves` vertex shader decodes the weight with
+`clamp(length(Normal) - 1, 0, 1)`, applies the existing `pow(weight, 1.35)` blade response,
+and normalizes the vector before using it as a normal. The encoded magnitude is therefore
+not a general-purpose normal value.
+
+This convention is valid only for meshes prepared by `WheatField` and rendered with the
+matching `Wheat` shader. It must not be reused as an ordinary shading normal stream or
+assumed by unrelated materials. Adding a generic custom vertex attribute remains a
+separate renderer API decision.
+
+## 8. Diagnostics
 
 When `VEONEX_RENDER_DIAGNOSTICS` is defined, `RenderBackend.LastFrameStatistics` exposes the most recently completed frame's counters and CPU-side timing measurements. The render project enables this symbol by default unless `VeonexRenderDiagnostics` is overridden. The game can also compile its HUD/session diagnostics under the same symbol.
 
@@ -113,7 +138,7 @@ The resource and buffer counts are logical cache counts. Estimated mesh-buffer b
 
 Frame timing values are CPU-side durations. In particular, `SubmitCommands` and `SwapBuffers` measure the duration of those CPU calls, not GPU execution time. `FramePreparation` includes scene collection, transparent sorting, and instance packing; these substage timings must not be added to the enclosing frame-preparation value.
 
-## 8. Current constraints and open work
+## 9. Current constraints and open work
 
 The following limitations are intentional boundaries of the current implementation and must not be mistaken for completed renderer features:
 
